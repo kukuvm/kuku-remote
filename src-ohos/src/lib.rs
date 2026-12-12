@@ -1532,6 +1532,7 @@ impl OhosRemoteRuntime {
                     "application_id": "com.kukuvm.remote.hm",
                     "supports_controller_ui": true,
                     "supports_agent_target": self.agent_backend.is_runtime_capture_ready(),
+                    "supports_trackpad_gestures": true,
                     "os_platform": os_platform,
                     "policy": policy,
                 }))
@@ -3382,8 +3383,32 @@ impl OhosRemoteRuntime {
                     .unwrap_or(true);
                 let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                 let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let phase_flags = args
+                    .get("phaseFlags")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u8;
                 self.get_client(host_id)?
-                    .send_wheel_scroll(line_units, dx, dy)?;
+                    .send_wheel_scroll_with_phase(line_units, dx, dy, phase_flags)?;
+                Ok(Value::Null)
+            }
+            "send_remote_trackpad_gesture" => {
+                let host_id = args
+                    .get("hostId")
+                    .and_then(Value::as_str)
+                    .ok_or("missing hostId")?;
+                let kind_raw = args.get("kind").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let phase_raw = args.get("phase").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let value = args.get("value").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let aux_value = args
+                    .get("auxValue")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                let kind = kuku_proto::TrackpadGestureKind::from_u8(kind_raw)
+                    .ok_or_else(|| format!("unknown trackpad gesture kind {kind_raw}"))?;
+                let phase = kuku_proto::TrackpadGesturePhase::from_u8(phase_raw)
+                    .unwrap_or(kuku_proto::TrackpadGesturePhase::None);
+                self.get_client(host_id)?
+                    .send_trackpad_gesture(kind, phase, value, aux_value)?;
                 Ok(Value::Null)
             }
             "send_remote_gamepad" => {
@@ -3576,6 +3601,7 @@ impl OhosRemoteRuntime {
                     .to_ascii_lowercase()
                     .as_str()
                 {
+                    "original" => (kuku_proto::StreamQualityPreset::Original, None),
                     "p4k" => (kuku_proto::StreamQualityPreset::Ultra, Some(2160)),
                     "p2k" => (kuku_proto::StreamQualityPreset::Ultra, Some(1440)),
                     "ultra" => (kuku_proto::StreamQualityPreset::Ultra, None),
@@ -3592,7 +3618,7 @@ impl OhosRemoteRuntime {
                     .map(|v| v as u32)
                     .filter(|&h| h > 0)
                     .or(implied_height)
-                    .map(|h| h.clamp(720, 2160));
+                    .map(|h| h.clamp(720, 4320));
                 let bitrate_kbps = args
                     .get("bitrateKbps")
                     .and_then(Value::as_u64)

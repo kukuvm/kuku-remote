@@ -38,10 +38,15 @@ import {
 } from "./UpdateAndAnnouncementCenter";
 import { WebLocalStateCard } from "./WebLocalStateCard";
 import {
+  AddSelfHostedRelayModal,
+  SelfHostedRelayQuickDeployCard,
+} from "./SelfHostedRelayDeployModal";
+import {
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
+  type MobileStageOrientationMode,
   type StageShortcutPreferences,
 } from "../utils/stageViewportPreferences";
 
@@ -107,6 +112,8 @@ interface SettingsCenterViewProps {
     launchAtLogin?: boolean;
     closeToTray?: boolean;
     silentAutostart?: boolean;
+    lanOnlyMode?: boolean;
+    guardBannerMode?: string;
   }) => void;
   onOpenMobileAutostartWizard?: () => void;
   onRequestCapturePerm: () => void;
@@ -136,6 +143,14 @@ interface SettingsCenterViewProps {
   onRefreshAgentStatus: () => void;
   onRemoveSelfHostedRelay: (id: string) => void;
   onUpdateSelfHostedRelayLinkMode?: (id: string, linkMode: RelayLinkMode) => void;
+  onAddSelfHostedRelay?: (params: {
+    name: string;
+    wsUrl: string;
+    accessToken: string;
+    serverPubkeyHex: string;
+    linkMode: RelayLinkMode;
+  }) => Promise<void>;
+  onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
   settingsBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
@@ -225,6 +240,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRefreshAgentStatus,
     onRemoveSelfHostedRelay,
     onUpdateSelfHostedRelayLinkMode,
+    onAddSelfHostedRelay,
+    onShowToast,
     onOpenAddModal,
     onOpenAboutFeedback,
     settingsBackHandlerRef,
@@ -234,6 +251,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   } = props;
 
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(initialMenuSection);
+  const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection ? props.initialMenuSection : null
   );
@@ -1569,6 +1587,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </button>
                       )}
                     </div>
+                    <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                      <summary className="kr-details-toggle">
+                        <span style={{ fontSize: 11.5 }}>{t("relayDeploy.inlineToggleTitle")}</span>
+                        <span>▾</span>
+                      </summary>
+                      <div style={{ marginTop: 8 }}>
+                        <SelfHostedRelayQuickDeployCard
+                          t={t}
+                          language={language}
+                          syncedAccessKey={privateKeyInput}
+                          onSyncAccessKey={setPrivateKeyInput}
+                          onShowToast={onShowToast}
+                          compact
+                        />
+                      </div>
+                    </details>
                   </>
                 )}
               </div>
@@ -1576,7 +1610,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meRelaySection")}</span>
-                  <button className="kr-btn" onClick={onOpenAddModal}>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    onClick={() => setAddSelfHostedModalOpen(true)}
+                  >
                     + {t("hosts.addSelfHostedBtn")}
                   </button>
                 </div>
@@ -1892,6 +1930,98 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                         </div>
                       )}
+
+                      {(() => {
+                        const lanPort = agentHostStatus.krp_port || 17582;
+                        const lanIps = (agentHostStatus.local_lan_ips ?? []).filter((ip) =>
+                          Boolean(ip && ip.trim())
+                        );
+                        const primaryLanAddr = lanIps.length > 0 ? `${lanIps[0]}:${lanPort}` : "";
+                        const extraLanAddrs =
+                          lanIps.length > 1
+                            ? lanIps
+                                .slice(1)
+                                .map((ip) => `${ip}:${lanPort}`)
+                                .join(" / ")
+                            : "";
+                        const hostNameStr = agentHostStatus.host_name?.trim() || "";
+                        if (!primaryLanAddr && !hostNameStr) return null;
+                        const copyTarget =
+                          primaryLanAddr || (hostNameStr ? `${hostNameStr}:${lanPort}` : "");
+                        return (
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              padding: "8px 10px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  color: "var(--text-secondary)",
+                                }}
+                              >
+                                {t("kuku.lanDirectInfoLabel")}
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: 600,
+                                  fontVariantNumeric: "tabular-nums",
+                                  color: "var(--text-strong)",
+                                  marginTop: 2,
+                                  wordBreak: "break-all",
+                                }}
+                              >
+                                {primaryLanAddr && hostNameStr
+                                  ? t("kuku.lanDirectInfoValue", {
+                                      addr: primaryLanAddr,
+                                      host: hostNameStr,
+                                    })
+                                  : primaryLanAddr
+                                  ? primaryLanAddr
+                                  : t("kuku.lanDirectHostOnlyValue", {
+                                      host: hostNameStr,
+                                      port: lanPort,
+                                    })}
+                              </div>
+                              {extraLanAddrs && (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--text-muted)",
+                                    marginTop: 2,
+                                    wordBreak: "break-all",
+                                  }}
+                                >
+                                  {extraLanAddrs}
+                                </div>
+                              )}
+                            </div>
+                            {copyTarget && (
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ flexShrink: 0 }}
+                                onClick={() => {
+                                  void copyTextSafe(copyTarget);
+                                  onShowToast?.(t("kuku.lanDirectCopiedToast"));
+                                }}
+                              >
+                                {t("kuku.lanDirectCopyBtn")}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {!agentHostStatus.listening && missingPerms.length > 0 && (
                         <div style={{ fontSize: 11.5, color: "#d97706", lineHeight: 1.45 }}>
@@ -2789,8 +2919,86 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           />
                         </label>
 
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("kuku.lanOnlyModeTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("kuku.lanOnlyModeDesc")}
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(agentHostStatus.lan_only_mode)}
+                            onChange={(e) => {
+                              const next = e.target.checked;
+                              if (onUpdateHostPreferences) {
+                                onUpdateHostPreferences({ lanOnlyMode: next });
+                              } else {
+                                void remoteApi
+                                  .setAgentHostPreferences({ lanOnlyMode: next })
+                                  .then(() => onRefreshAgentStatus());
+                              }
+                            }}
+                          />
+                        </label>
+
                         {!isMobile ? (
                           <>
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 6,
+                                padding: "8px 10px",
+                                borderRadius: 9,
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.guardBannerModeTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                                  {t("kuku.guardBannerModeDesc")}
+                                </div>
+                              </div>
+                              <select
+                                className="kr-input"
+                                style={{ height: 32, fontSize: 12.5 }}
+                                value={agentHostStatus.guard_banner_mode || "lan_silent"}
+                                onChange={(e) => {
+                                  const nextMode = e.target.value;
+                                  if (onUpdateHostPreferences) {
+                                    onUpdateHostPreferences({ guardBannerMode: nextMode });
+                                  } else {
+                                    void remoteApi
+                                      .setAgentHostPreferences({ guardBannerMode: nextMode })
+                                      .then(() => onRefreshAgentStatus());
+                                  }
+                                }}
+                              >
+                                <option value="lan_silent">
+                                  {t("kuku.guardBannerModeLanSilent")}
+                                </option>
+                                <option value="always_show">
+                                  {t("kuku.guardBannerModeAlwaysShow")}
+                                </option>
+                                <option value="always_silent">
+                                  {t("kuku.guardBannerModeAlwaysSilent")}
+                                </option>
+                              </select>
+                            </div>
                             <label
                               style={{
                                 display: "flex",
@@ -3578,6 +3786,172 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       />
                     </label>
                   )}
+
+                  {isMobile && (() => {
+                    const currentOrientMode: MobileStageOrientationMode =
+                      stagePrefs.mobileDefaultOrientation ?? "auto_landscape";
+                    const orientOptions: Array<{
+                      mode: MobileStageOrientationMode;
+                      label: string;
+                    }> = [
+                      { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
+                      { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
+                      { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.mobileDefaultOrientTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("kuku.mobileDefaultOrientDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("kuku.mobileDefaultOrientTitle")}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {orientOptions.map((opt) => {
+                            const active = currentOrientMode === opt.mode;
+                            return (
+                              <button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    mobileDefaultOrientation: opt.mode,
+                                  });
+                                }}
+                                style={{
+                                  height: 30,
+                                  borderRadius: 6,
+                                  border: active
+                                    ? "1px solid var(--border-subtle)"
+                                    : "1px solid transparent",
+                                  background: active ? "var(--bg-surface)" : "transparent",
+                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
+                                  fontSize: 12,
+                                  fontWeight: active ? 600 : 500,
+                                  cursor: "pointer",
+                                  boxShadow: active ? "var(--shadow-sm)" : "none",
+                                  whiteSpace: "nowrap",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  padding: "0 6px",
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {(() => {
+                    const currentImeBarMode =
+                      (
+                        stagePrefs as {
+                          mobileImeShortcutBarMode?: "always" | "landscape_auto" | "never";
+                        }
+                      ).mobileImeShortcutBarMode ?? "landscape_auto";
+                    const imeBarOptions: Array<{
+                      mode: "always" | "landscape_auto" | "never";
+                      label: string;
+                    }> = [
+                      { mode: "always", label: t("kuku.imeShortcutBarAlways") },
+                      { mode: "landscape_auto", label: t("kuku.imeShortcutBarLandscapeAuto") },
+                      { mode: "never", label: t("kuku.imeShortcutBarNever") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.imeShortcutBarTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("kuku.imeShortcutBarDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("kuku.imeShortcutBarTitle")}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {imeBarOptions.map((opt) => {
+                            const active = currentImeBarMode === opt.mode;
+                            return (
+                              <button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    mobileImeShortcutBarMode: opt.mode,
+                                  } as Partial<StageShortcutPreferences>);
+                                }}
+                                style={{
+                                  height: 30,
+                                  borderRadius: 6,
+                                  border: active
+                                    ? "1px solid var(--border-subtle)"
+                                    : "1px solid transparent",
+                                  background: active ? "var(--bg-surface)" : "transparent",
+                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
+                                  fontSize: 12,
+                                  fontWeight: active ? 600 : 500,
+                                  cursor: "pointer",
+                                  boxShadow: active ? "var(--shadow-sm)" : "none",
+                                  whiteSpace: "nowrap",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  padding: "0 6px",
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {!isMobile && (
@@ -3627,6 +4001,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       />
                     </label>
                   )}
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefTrackpadPassthroughTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("stage.prefTrackpadPassthroughDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={stagePrefs.trackpadGesturePassthrough}
+                      onChange={(e) =>
+                        updateStagePrefs({ trackpadGesturePassthrough: e.target.checked })
+                      }
+                    />
+                  </label>
 
                   <label
                     style={{
@@ -3849,6 +4249,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           )}
         </div>
       </div>
+
+      <AddSelfHostedRelayModal
+        open={addSelfHostedModalOpen}
+        onClose={() => setAddSelfHostedModalOpen(false)}
+        t={t}
+        language={language}
+        onShowToast={onShowToast}
+        onSubmit={async (params) => {
+          if (onAddSelfHostedRelay) {
+            await onAddSelfHostedRelay(params);
+            return;
+          }
+          const next = await remoteApi.addSelfHostedRelay(
+            params.name,
+            params.wsUrl,
+            params.accessToken,
+            params.serverPubkeyHex,
+            params.linkMode
+          );
+          if (next.length > 0) {
+            setSelectedSelfHostedId(next[next.length - 1].id);
+          }
+          onRefreshAgentStatus();
+          onShowToast?.(t("relayDeploy.addedNodeToast"));
+        }}
+      />
     </div>
   );
 }

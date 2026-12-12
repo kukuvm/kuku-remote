@@ -26,24 +26,24 @@ pub(crate) const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const LLKHF_INJECTED: u32 = 0x10;
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LCTRL: u8 = 1 << 0;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_RCTRL: u8 = 1 << 1;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LSHIFT: u8 = 1 << 2;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_RSHIFT: u8 = 1 << 3;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LALT: u8 = 1 << 4;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_RALT: u8 = 1 << 5;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LWIN: u8 = 1 << 6;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_RWIN: u8 = 1 << 7;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSystemKeyPayload {
@@ -57,6 +57,22 @@ pub struct NativeSystemKeyPayload {
     pub meta: bool,
     pub caps_lock: bool,
     pub num_lock: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTrackpadGesturePayload {
+    pub window_label: String,
+    /// `0` = continuous scroll phase enrichment, `1..=10` = `TrackpadGestureKind`.
+    pub kind: u8,
+    /// Packed `WheelScroll.phase_flags` when `kind == 0`, else `TrackpadGesturePhase as u8`.
+    pub phase: u8,
+    pub value: f32,
+    pub aux_value: f32,
+    pub alt_key: bool,
+    pub client_x: f64,
+    pub client_y: f64,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -508,38 +524,46 @@ mod imp {
         Some(top as isize)
     }
 
+    #[inline]
+    fn current_input_desktop_is_default() -> bool {
+        unsafe {
+            let h_desk = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
+            if h_desk.is_null() {
+                return false;
+            }
+            let _ = CloseDesktop(h_desk);
+            true
+        }
+    }
+
     fn active_armed_foreground_hwnd() -> Option<isize> {
         if ARMED_COUNT.load(Ordering::Acquire) == 0 {
             return None;
         }
         unsafe {
-            let h_desk = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
-            if h_desk.is_null() {
-                return None;
-            }
-            let _ = CloseDesktop(h_desk);
-
             let fg = GetForegroundWindow();
             if fg.is_null() {
                 return None;
             }
             let root = GetAncestor(fg, GA_ROOT);
             let top = if root.is_null() { fg } else { root };
-            if top.is_null() || IsIconic(top) != 0 {
+            if top.is_null() {
                 return None;
             }
             let top_val = top as isize;
+            let mut matched = false;
             for slot in &ARMED_TOP_HWNDS {
                 let cur = slot.load(Ordering::Acquire);
-                if cur == 0 {
-                    continue;
-                }
-                if cur == top_val {
-                    LAST_ACTIVE_TOP_HWND.store(top_val, Ordering::Release);
-                    return Some(top_val);
+                if cur != 0 && cur == top_val {
+                    matched = true;
+                    break;
                 }
             }
-            None
+            if !matched || IsIconic(top) != 0 || !current_input_desktop_is_default() {
+                return None;
+            }
+            LAST_ACTIVE_TOP_HWND.store(top_val, Ordering::Release);
+            Some(top_val)
         }
     }
 
@@ -770,6 +794,14 @@ mod imp {
         Ok(enabled && count > 0)
     }
 
+    pub fn set_trackpad_capture(
+        window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let _ = (window, enabled);
+        Ok(false)
+    }
+
     pub fn clear_window_capture(window_label: &str) {
         if cfg!(test) {
             return;
@@ -797,9 +829,716 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn modifier_bit_for_macos_keycode(keycode: u16) -> u8 {
+    match keycode {
+        0x3B => MOD_LCTRL,
+        0x3E => MOD_RCTRL,
+        0x38 => MOD_LSHIFT,
+        0x3C => MOD_RSHIFT,
+        0x3A => MOD_LALT,
+        0x3D => MOD_RALT,
+        0x37 => MOD_LWIN,
+        0x36 => MOD_RWIN,
+        _ => 0,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_keycode_to_dom_code(keycode: u16) -> Option<&'static str> {
+    let code = match keycode {
+        0x00 => "KeyA",
+        0x01 => "KeyS",
+        0x02 => "KeyD",
+        0x03 => "KeyF",
+        0x04 => "KeyH",
+        0x05 => "KeyG",
+        0x06 => "KeyZ",
+        0x07 => "KeyX",
+        0x08 => "KeyC",
+        0x09 => "KeyV",
+        0x0A => "IntlBackslash",
+        0x0B => "KeyB",
+        0x0C => "KeyQ",
+        0x0D => "KeyW",
+        0x0E => "KeyE",
+        0x0F => "KeyR",
+        0x10 => "KeyY",
+        0x11 => "KeyT",
+        0x12 => "Digit1",
+        0x13 => "Digit2",
+        0x14 => "Digit3",
+        0x15 => "Digit4",
+        0x16 => "Digit6",
+        0x17 => "Digit5",
+        0x18 => "Equal",
+        0x19 => "Digit9",
+        0x1A => "Digit7",
+        0x1B => "Minus",
+        0x1C => "Digit8",
+        0x1D => "Digit0",
+        0x1E => "BracketRight",
+        0x1F => "KeyO",
+        0x20 => "KeyU",
+        0x21 => "BracketLeft",
+        0x22 => "KeyI",
+        0x23 => "KeyP",
+        0x24 => "Enter",
+        0x25 => "KeyL",
+        0x26 => "KeyJ",
+        0x27 => "Quote",
+        0x28 => "KeyK",
+        0x29 => "Semicolon",
+        0x2A => "Backslash",
+        0x2B => "Comma",
+        0x2C => "Slash",
+        0x2D => "KeyN",
+        0x2E => "KeyM",
+        0x2F => "Period",
+        0x30 => "Tab",
+        0x31 => "Space",
+        0x32 => "Backquote",
+        0x33 => "Backspace",
+        0x35 => "Escape",
+        0x36 => "MetaRight",
+        0x37 => "MetaLeft",
+        0x38 => "ShiftLeft",
+        0x39 => "CapsLock",
+        0x3A => "AltLeft",
+        0x3B => "ControlLeft",
+        0x3C => "ShiftRight",
+        0x3D => "AltRight",
+        0x3E => "ControlRight",
+        0x3F => "Fn",
+        0x40 => "F17",
+        0x41 => "NumpadDecimal",
+        0x43 => "NumpadMultiply",
+        0x45 => "NumpadAdd",
+        0x47 => "NumLock",
+        0x48 => "AudioVolumeUp",
+        0x49 => "AudioVolumeDown",
+        0x4A => "AudioVolumeMute",
+        0x4B => "NumpadDivide",
+        0x4C => "NumpadEnter",
+        0x4E => "NumpadSubtract",
+        0x4F => "F18",
+        0x50 => "F19",
+        0x51 => "NumpadEqual",
+        0x52 => "Numpad0",
+        0x53 => "Numpad1",
+        0x54 => "Numpad2",
+        0x55 => "Numpad3",
+        0x56 => "Numpad4",
+        0x57 => "Numpad5",
+        0x58 => "Numpad6",
+        0x59 => "Numpad7",
+        0x5A => "F20",
+        0x5B => "Numpad8",
+        0x5C => "Numpad9",
+        0x5F => "Comma",
+        0x60 => "F5",
+        0x61 => "F6",
+        0x62 => "F7",
+        0x63 => "F3",
+        0x64 => "F8",
+        0x65 => "F9",
+        0x67 => "F11",
+        0x69 => "F13",
+        0x6A => "F16",
+        0x6B => "F14",
+        0x6D => "F10",
+        0x6E => "ContextMenu",
+        0x6F => "F12",
+        0x71 => "F15",
+        0x72 => "Insert",
+        0x73 => "Home",
+        0x74 => "PageUp",
+        0x75 => "Delete",
+        0x76 => "F4",
+        0x77 => "End",
+        0x78 => "F2",
+        0x79 => "PageDown",
+        0x7A => "F1",
+        0x7B => "ArrowLeft",
+        0x7C => "ArrowRight",
+        0x7D => "ArrowDown",
+        0x7E => "ArrowUp",
+        _ => return None,
+    };
+    Some(code)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_nx_media_key_to_dom_code(nx_key_type: i32) -> Option<&'static str> {
+    match nx_key_type {
+        0 => Some("AudioVolumeUp"),
+        1 => Some("AudioVolumeDown"),
+        2 => Some("BrightnessUp"),
+        3 => Some("BrightnessDown"),
+        7 => Some("AudioVolumeMute"),
+        14 => Some("Eject"),
+        16 => Some("MediaPlayPause"),
+        17 | 19 => Some("MediaTrackNext"),
+        18 | 20 => Some("MediaTrackPrevious"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct MacSystemKeyFilter {
+    pub(crate) phys_mods: u8,
+    swallowed_kcs: [u64; 4],
+    held_kcs: [u64; 4],
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacSystemKeyFilter {
+    pub(crate) const fn new() -> Self {
+        Self {
+            phys_mods: 0,
+            swallowed_kcs: [0; 4],
+            held_kcs: [0; 4],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset(&mut self) {
+        self.phys_mods = 0;
+        self.swallowed_kcs = [0; 4];
+        self.held_kcs = [0; 4];
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_any_swallowed(&self) -> bool {
+        (self.swallowed_kcs[0]
+            | self.swallowed_kcs[1]
+            | self.swallowed_kcs[2]
+            | self.swallowed_kcs[3])
+            != 0
+    }
+
+    #[inline]
+    fn is_bit_set(words: &[u64; 4], kc: usize) -> bool {
+        (words[kc >> 6] & (1u64 << (kc & 63))) != 0
+    }
+
+    #[inline]
+    fn set_bit(words: &mut [u64; 4], kc: usize) {
+        words[kc >> 6] |= 1u64 << (kc & 63);
+    }
+
+    #[inline]
+    fn clear_bit(words: &mut [u64; 4], kc: usize) -> bool {
+        let mask = 1u64 << (kc & 63);
+        let word = &mut words[kc >> 6];
+        let was = (*word & mask) != 0;
+        *word &= !mask;
+        was
+    }
+
+    /// Reconciles `phys_mods` against live `CGEventFlags` so modifiers pressed before our window
+    /// gained focus are reflected accurately when evaluating `Cmd+Tab` / `Ctrl+Arrow` chords.
+    fn sync_mods_from_cg_flags(base: u8, cg_flags: u64) -> u8 {
+        let mut m = base;
+        if (cg_flags & 0x0004_0000) == 0 {
+            m &= !(MOD_LCTRL | MOD_RCTRL);
+        } else if (m & (MOD_LCTRL | MOD_RCTRL)) == 0 {
+            m |= MOD_LCTRL;
+        }
+        if (cg_flags & 0x0002_0000) == 0 {
+            m &= !(MOD_LSHIFT | MOD_RSHIFT);
+        } else if (m & (MOD_LSHIFT | MOD_RSHIFT)) == 0 {
+            m |= MOD_LSHIFT;
+        }
+        if (cg_flags & 0x0008_0000) == 0 {
+            m &= !(MOD_LALT | MOD_RALT);
+        } else if (m & (MOD_LALT | MOD_RALT)) == 0 {
+            m |= MOD_LALT;
+        }
+        if (cg_flags & 0x0010_0000) == 0 {
+            m &= !(MOD_LMETA_ALIAS | MOD_RMETA_ALIAS);
+        } else if (m & (MOD_LMETA_ALIAS | MOD_RMETA_ALIAS)) == 0 {
+            m |= MOD_LMETA_ALIAS;
+        }
+        m
+    }
+
+    pub(crate) fn process_key(
+        &mut self,
+        keycode: u16,
+        cg_flags: u64,
+        is_down: bool,
+        is_autorepeat: bool,
+        stage_focused: bool,
+    ) -> (bool, Option<(&'static str, bool, u8)>) {
+        if keycode >= 256 {
+            return (false, None);
+        }
+        let kc = keycode as usize;
+        let mod_bit = modifier_bit_for_macos_keycode(keycode);
+        let was_held = Self::is_bit_set(&self.held_kcs, kc);
+        if is_down {
+            Self::set_bit(&mut self.held_kcs, kc);
+        } else {
+            Self::clear_bit(&mut self.held_kcs, kc);
+        }
+
+        let raw_next_mods = if is_down {
+            self.phys_mods | mod_bit
+        } else {
+            self.phys_mods & !mod_bit
+        };
+        let next_mods = if cg_flags != 0 || mod_bit == 0 {
+            Self::sync_mods_from_cg_flags(raw_next_mods, cg_flags)
+        } else {
+            raw_next_mods
+        };
+
+        if !is_down {
+            self.phys_mods = next_mods;
+            if Self::clear_bit(&mut self.swallowed_kcs, kc) {
+                let emit =
+                    macos_keycode_to_dom_code(keycode).map(|code| (code, false, self.phys_mods));
+                return (true, emit);
+            }
+            return (false, None);
+        }
+
+        if !stage_focused {
+            self.phys_mods = next_mods;
+            return (false, None);
+        }
+
+        let Some(code) = macos_keycode_to_dom_code(keycode) else {
+            self.phys_mods = next_mods;
+            return (false, None);
+        };
+
+        let any_cmd = (next_mods & (MOD_LMETA_ALIAS | MOD_RMETA_ALIAS)) != 0;
+        let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
+        let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
+
+        let should_swallow = Self::is_bit_set(&self.swallowed_kcs, kc)
+            || matches!(
+                keycode,
+                0x3F
+                    | 0x40
+                    | 0x48..=0x4A
+                    | 0x4F..=0x51
+                    | 0x5A
+                    | 0x60
+                    | 0x61
+                    | 0x63
+                    | 0x67
+                    | 0x69..=0x6B
+                    | 0x6F
+                    | 0x71
+                    | 0x76
+            )
+            || (any_cmd
+                && matches!(
+                    keycode,
+                    0x30 | 0x31 | 0x0C | 0x0D | 0x04 | 0x2E | 0x2B | 0x32
+                ))
+            || (any_cmd && any_alt && keycode == 0x35)
+            || (any_cmd && any_ctrl && matches!(keycode, 0x03 | 0x0C | 0x31))
+            || (any_ctrl && !any_cmd && (keycode == 0x31 || matches!(keycode, 0x7B..=0x7E)))
+            || (any_ctrl && !any_alt && !any_cmd && keycode == 0x30);
+
+        self.phys_mods = next_mods;
+        if should_swallow {
+            Self::set_bit(&mut self.swallowed_kcs, kc);
+            let repeat = is_autorepeat || was_held;
+            (true, Some((code, repeat, self.phys_mods)))
+        } else {
+            (false, None)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MOD_LMETA_ALIAS: u8 = MOD_LWIN;
+#[cfg(any(target_os = "macos", test))]
+const MOD_RMETA_ALIAS: u8 = MOD_RWIN;
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::collections::HashMap;
+    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::{Mutex, OnceLock};
+
+    use tauri::Emitter;
+
+    use super::{
+        MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT, MOD_RCTRL, MOD_RSHIFT, MOD_RWIN,
+        MacSystemKeyFilter, NativeSystemKeyPayload, NativeTrackpadGesturePayload,
+        macos_nx_media_key_to_dom_code,
+    };
+
+    type KukuMacKeyHookCb = extern "C" fn(usize, u16, i32, i32, u64, i32) -> i32;
+    type KukuMacMediaKeyHookCb = extern "C" fn(usize, i32, i32);
+    type KukuMacTrackpadHookCb = extern "C" fn(usize, u8, u8, f32, f32, i32, f64, f64);
+
+    unsafe extern "C" {
+        fn kuku_macos_register_controller_input_callbacks(
+            key_cb: KukuMacKeyHookCb,
+            media_cb: KukuMacMediaKeyHookCb,
+            trackpad_cb: KukuMacTrackpadHookCb,
+        );
+        fn kuku_macos_set_window_input_capture(
+            ns_window_ptr: usize,
+            system_keys_enabled: i32,
+            trackpad_enabled: i32,
+        );
+        fn kuku_macos_clear_window_input_capture(ns_window_ptr: usize);
+    }
+
+    struct MacWindowCaptureEntry {
+        ns_win: usize,
+        window: tauri::WebviewWindow,
+        sys_keys: bool,
+        trackpad: bool,
+    }
+
+    enum MacEmitEvent {
+        Key {
+            ns_win: usize,
+            code: &'static str,
+            down: bool,
+            repeat: bool,
+            mods: u8,
+            caps_lock: bool,
+        },
+        Trackpad {
+            ns_win: usize,
+            kind: u8,
+            phase: u8,
+            value: f32,
+            aux_value: f32,
+            alt_key: bool,
+            client_x: f64,
+            client_y: f64,
+        },
+    }
+
+    static MAC_WINDOWS: OnceLock<Mutex<HashMap<String, MacWindowCaptureEntry>>> = OnceLock::new();
+    static MAC_KEY_FILTER: OnceLock<Mutex<MacSystemKeyFilter>> = OnceLock::new();
+    static MAC_EMIT_TX: OnceLock<SyncSender<MacEmitEvent>> = OnceLock::new();
+
+    fn mac_windows_map() -> &'static Mutex<HashMap<String, MacWindowCaptureEntry>> {
+        MAC_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn mac_key_filter() -> &'static Mutex<MacSystemKeyFilter> {
+        MAC_KEY_FILTER.get_or_init(|| Mutex::new(MacSystemKeyFilter::new()))
+    }
+
+    extern "C" fn on_mac_key_hook(
+        ns_window_ptr: usize,
+        mac_keycode: u16,
+        is_down: i32,
+        is_repeat: i32,
+        cg_modifier_flags: u64,
+        _from_cgevent_tap: i32,
+    ) -> i32 {
+        let Ok(mut filter) = mac_key_filter().lock() else {
+            return 0;
+        };
+        let stage_focused = ns_window_ptr != 0;
+        let (swallow, emit_opt) = filter.process_key(
+            mac_keycode,
+            cg_modifier_flags,
+            is_down != 0,
+            is_repeat != 0,
+            stage_focused,
+        );
+        drop(filter);
+
+        if let Some((code, repeat, mods)) = emit_opt
+            && ns_window_ptr != 0
+            && let Some(tx) = MAC_EMIT_TX.get()
+        {
+            let caps_lock = (cg_modifier_flags & 0x0001_0000) != 0;
+            let _ = tx.try_send(MacEmitEvent::Key {
+                ns_win: ns_window_ptr,
+                code,
+                down: is_down != 0,
+                repeat,
+                mods,
+                caps_lock,
+            });
+        }
+        i32::from(swallow)
+    }
+
+    extern "C" fn on_mac_media_key_hook(ns_window_ptr: usize, nx_key_type: i32, is_down: i32) {
+        if ns_window_ptr == 0 {
+            return;
+        }
+        let Some(code) = macos_nx_media_key_to_dom_code(nx_key_type) else {
+            return;
+        };
+        let mods = mac_key_filter().lock().map(|f| f.phys_mods).unwrap_or(0);
+        if let Some(tx) = MAC_EMIT_TX.get() {
+            let _ = tx.try_send(MacEmitEvent::Key {
+                ns_win: ns_window_ptr,
+                code,
+                down: is_down != 0,
+                repeat: false,
+                mods,
+                caps_lock: false,
+            });
+        }
+    }
+
+    extern "C" fn on_mac_trackpad_hook(
+        ns_window_ptr: usize,
+        kind: u8,
+        phase_or_flags: u8,
+        value: f32,
+        aux_value: f32,
+        alt_held: i32,
+        client_x: f64,
+        client_y: f64,
+    ) {
+        if ns_window_ptr == 0 {
+            return;
+        }
+        if let Some(tx) = MAC_EMIT_TX.get() {
+            let _ = tx.try_send(MacEmitEvent::Trackpad {
+                ns_win: ns_window_ptr,
+                kind,
+                phase: phase_or_flags,
+                value,
+                aux_value,
+                alt_key: alt_held != 0,
+                client_x,
+                client_y,
+            });
+        }
+    }
+
+    fn ensure_mac_input_bridge_started() {
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<MacEmitEvent>(512);
+            let _ = MAC_EMIT_TX.set(tx);
+            let _ = std::thread::Builder::new()
+                .name("kuku-mac-input-emit".into())
+                .spawn(move || {
+                    while let Ok(ev) = rx.recv() {
+                        match ev {
+                            MacEmitEvent::Key {
+                                ns_win,
+                                code,
+                                down,
+                                repeat,
+                                mods,
+                                caps_lock,
+                            } => {
+                                let target = mac_windows_map().lock().ok().and_then(|map| {
+                                    map.iter().find_map(|(lbl, entry)| {
+                                        (entry.ns_win == ns_win)
+                                            .then(|| (lbl.clone(), entry.window.clone()))
+                                    })
+                                });
+                                if let Some((label, win)) = target {
+                                    let payload = NativeSystemKeyPayload {
+                                        window_label: label,
+                                        code,
+                                        down,
+                                        repeat,
+                                        ctrl: (mods & (MOD_LCTRL | MOD_RCTRL)) != 0,
+                                        shift: (mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0,
+                                        alt: (mods & (MOD_LALT | MOD_RALT)) != 0,
+                                        meta: (mods & (MOD_LWIN | MOD_RWIN)) != 0,
+                                        caps_lock,
+                                        num_lock: true,
+                                    };
+                                    let _ = win.emit("native-system-key-event", payload);
+                                }
+                            }
+                            MacEmitEvent::Trackpad {
+                                ns_win,
+                                kind,
+                                phase,
+                                value,
+                                aux_value,
+                                alt_key,
+                                client_x,
+                                client_y,
+                            } => {
+                                let target = mac_windows_map().lock().ok().and_then(|map| {
+                                    map.iter().find_map(|(lbl, entry)| {
+                                        (entry.ns_win == ns_win)
+                                            .then(|| (lbl.clone(), entry.window.clone()))
+                                    })
+                                });
+                                if let Some((label, win)) = target {
+                                    let payload = NativeTrackpadGesturePayload {
+                                        window_label: label,
+                                        kind,
+                                        phase,
+                                        value,
+                                        aux_value,
+                                        alt_key,
+                                        client_x,
+                                        client_y,
+                                    };
+                                    let _ = win.emit("native-trackpad-gesture-event", payload);
+                                }
+                            }
+                        }
+                    }
+                });
+
+            unsafe {
+                kuku_macos_register_controller_input_callbacks(
+                    on_mac_key_hook,
+                    on_mac_media_key_hook,
+                    on_mac_trackpad_hook,
+                );
+            }
+        });
+    }
+
+    fn update_window_flags(
+        window: &tauri::WebviewWindow,
+        sys_keys_patch: Option<bool>,
+        trackpad_patch: Option<bool>,
+    ) -> Result<bool, String> {
+        if cfg!(test) {
+            return Ok(sys_keys_patch.or(trackpad_patch).unwrap_or(false));
+        }
+        let ns_win = window.ns_window().map_err(|e| e.to_string())? as usize;
+        if ns_win == 0 {
+            return Ok(false);
+        }
+        ensure_mac_input_bridge_started();
+
+        let label = window.label().to_owned();
+        let (sys_keys, trackpad) = {
+            let mut map = mac_windows_map()
+                .lock()
+                .map_err(|_| "mac_windows_map poisoned".to_owned())?;
+            let cur_sys = map.get(&label).is_some_and(|e| e.sys_keys);
+            let cur_tp = map.get(&label).is_some_and(|e| e.trackpad);
+            let next_sys = sys_keys_patch.unwrap_or(cur_sys);
+            let next_tp = trackpad_patch.unwrap_or(cur_tp);
+            if !next_sys && !next_tp {
+                map.remove(&label);
+            } else {
+                map.insert(
+                    label,
+                    MacWindowCaptureEntry {
+                        ns_win,
+                        window: window.clone(),
+                        sys_keys: next_sys,
+                        trackpad: next_tp,
+                    },
+                );
+            }
+            (next_sys, next_tp)
+        };
+
+        unsafe {
+            kuku_macos_set_window_input_capture(ns_win, i32::from(sys_keys), i32::from(trackpad));
+        }
+        Ok(sys_keys_patch
+            .map(|_| sys_keys)
+            .or(trackpad_patch.map(|_| trackpad))
+            .unwrap_or(false))
+    }
+
+    pub fn set_system_key_capture(
+        window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        update_window_flags(window, Some(enabled), None)
+    }
+
+    pub fn set_trackpad_capture(
+        window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        update_window_flags(window, None, Some(enabled))
+    }
+
+    pub fn clear_window_capture(window_label: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let trimmed = window_label.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let removed_ptr = mac_windows_map()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(trimmed).map(|e| e.ns_win));
+        if let Some(ns_win) = removed_ptr
+            && ns_win != 0
+        {
+            unsafe {
+                kuku_macos_clear_window_input_capture(ns_win);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod imp {
+    unsafe extern "C" {
+        fn kuku_ios_set_hardware_key_capture(enabled: bool);
+        fn kuku_ios_set_trackpad_gesture_capture(enabled: bool);
+    }
+
+    pub fn set_system_key_capture(
+        _window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        if !cfg!(test) {
+            unsafe {
+                kuku_ios_set_hardware_key_capture(enabled);
+            }
+        }
+        Ok(enabled)
+    }
+
+    pub fn set_trackpad_capture(
+        _window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        if !cfg!(test) {
+            unsafe {
+                kuku_ios_set_trackpad_gesture_capture(enabled);
+            }
+        }
+        Ok(enabled)
+    }
+
+    pub fn clear_window_capture(_window_label: &str) {
+        if !cfg!(test) {
+            unsafe {
+                kuku_ios_set_hardware_key_capture(false);
+                kuku_ios_set_trackpad_gesture_capture(false);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
 mod imp {
     pub fn set_system_key_capture(
+        window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let _ = (window, enabled);
+        Ok(false)
+    }
+
+    pub fn set_trackpad_capture(
         window: &tauri::WebviewWindow,
         enabled: bool,
     ) -> Result<bool, String> {
@@ -813,12 +1552,20 @@ mod imp {
 }
 
 /// Arms (`enabled == true`) or disarms (`enabled == false`) OS-level system shortcut capture
-/// (`WH_KEYBOARD_LL` on Windows) for `window` while it is the active foreground window.
+/// (`WH_KEYBOARD_LL` on Windows, `CGEventTap` + AppKit `NSEvent` monitor on macOS, `UIPress`
+/// Magic Keyboard responder bridge on iPadOS) for `window` while it is the active foreground window.
 pub fn set_system_key_capture(
     window: &tauri::WebviewWindow,
     enabled: bool,
 ) -> Result<bool, String> {
     imp::set_system_key_capture(window, enabled)
+}
+
+/// Arms (`enabled == true`) or disarms (`enabled == false`) native trackpad multi-touch gesture &
+/// continuous scroll-phase capture (`NSEvent` + indirect `NSTouch` on macOS, indirect trackpad
+/// gesture recognizers on iPadOS) for `window`.
+pub fn set_trackpad_capture(window: &tauri::WebviewWindow, enabled: bool) -> Result<bool, String> {
+    imp::set_trackpad_capture(window, enabled)
 }
 
 /// Removes `window_label` from the armed system-shortcut capture set on window close/destroy.
@@ -952,6 +1699,92 @@ mod tests {
         );
         f.reset();
         assert_eq!(f.phys_mods, 0);
+        assert!(!f.has_any_swallowed());
+    }
+
+    #[test]
+    fn mac_magic_keyboard_cmd_tab_cmd_q_ctrl_arrows_and_globe_swallowed_cleanly() {
+        let mut f = MacSystemKeyFilter::new();
+        // 1. Left Command (`0x37`) passes through to WebKit, tracked passively in `phys_mods`
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, true),
+            (false, None)
+        );
+        assert_eq!(f.phys_mods, MOD_LWIN);
+
+        // 2. `Cmd + Tab` (`0x30`) is swallowed for remote Mac App Switcher!
+        assert_eq!(
+            f.process_key(0x30, 0x0010_0008, true, false, true),
+            (true, Some(("Tab", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x30, 0x0010_0008, false, false, true),
+            (true, Some(("Tab", false, MOD_LWIN)))
+        );
+
+        // 3. `Cmd + Q` (`0x0C`) is swallowed so local `KuKu Remote.app` never quits accidentally!
+        assert_eq!(
+            f.process_key(0x0C, 0x0010_0008, true, false, true),
+            (true, Some(("KeyQ", false, MOD_LWIN)))
+        );
+        // Even if Command is released before `Q`, `Q` keyUp is still swallowed 1-to-1:
+        assert_eq!(f.process_key(0x37, 0, false, false, true), (false, None));
+        assert_eq!(
+            f.process_key(0x0C, 0, false, false, true),
+            (true, Some(("KeyQ", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
+        // 4. `Cmd + V` (`0x09`) passes through to WebKit `onKeyDown` so clipboard pre-sync runs!
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, true),
+            (false, None)
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0010_0008, true, false, true),
+            (false, None)
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0010_0008, false, false, true),
+            (false, None)
+        );
+        assert_eq!(f.process_key(0x37, 0, false, false, true), (false, None));
+
+        // 5. `Ctrl + Right` (`0x7C`) and Magic Keyboard `Fn/Globe` (`0x3F`) + `NumpadEqual` (`0x51`)
+        assert_eq!(
+            f.process_key(0x3B, 0x0004_0001, true, false, true),
+            (false, None)
+        );
+        assert_eq!(
+            f.process_key(0x7C, 0x0084_0001, true, false, true),
+            (true, Some(("ArrowRight", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x7C, 0x0084_0001, false, false, true),
+            (true, Some(("ArrowRight", false, MOD_LCTRL)))
+        );
+        assert_eq!(f.process_key(0x3B, 0, false, false, true), (false, None));
+
+        assert_eq!(
+            f.process_key(0x3F, 0x0080_0000, true, false, true),
+            (true, Some(("Fn", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x3F, 0, false, false, true),
+            (true, Some(("Fn", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x51, 0x0020_0000, true, false, true),
+            (true, Some(("NumpadEqual", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x51, 0x0020_0000, false, false, true),
+            (true, Some(("NumpadEqual", false, 0)))
+        );
+
+        assert_eq!(macos_nx_media_key_to_dom_code(16), Some("MediaPlayPause"));
+        assert_eq!(macos_nx_media_key_to_dom_code(2), Some("BrightnessUp"));
+        f.reset();
         assert!(!f.has_any_swallowed());
     }
 }

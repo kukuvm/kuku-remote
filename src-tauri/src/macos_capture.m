@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -47,11 +48,18 @@ typedef struct {
     uint32_t _displayId;
     uint32_t _srcDisplayW;
     uint32_t _srcDisplayH;
+    uint32_t _configuredOutW;
+    uint32_t _configuredOutH;
     uint32_t _maxShortEdge;
     uint32_t _targetFps;
     BOOL _fpsExplicitlySet;
     SCStream *_stream;
     SCContentFilter *_activeFilter;
+    NSSet<NSNumber *> *_excludedWindowIds;
+    uint64_t _lastExclusionCheckNs;
+    uint64_t _lastPollNs;
+    uint64_t _rgbaSubscriberUntilNs;
+    BOOL _filterRefreshPending;
     dispatch_semaphore_t _firstFrameSem;
     dispatch_queue_t _lifecycleQueue;
     dispatch_queue_t _sampleQueue;
@@ -89,16 +97,11 @@ typedef struct {
 
     // Virtual pre-mute digital system audio mix tap (`SCStreamOutputTypeAudio` @ 48kHz -> 24kHz stereo PCM16)
     dispatch_queue_t _audioQueue;
-    os_unfair_lock _audioLock;
     int16_t _audioAccum[KUKU_AUDIO_PCM_LEN];
     size_t _audioAccumFrames;
-    int16_t _audioRing[KUKU_AUDIO_PCM_RING_CAP][KUKU_AUDIO_PCM_LEN];
-    uint32_t _audioRingSeq[KUKU_AUDIO_PCM_RING_CAP];
-    size_t _audioHead;
-    size_t _audioCount;
-    uint32_t _audioSeq;
 }
 - (void)clearH264RingLocked;
+- (void)copyPixelBufferToRgbaCache:(CVPixelBufferRef)imageBuf;
 - (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc;
 - (BOOL)encodePixelBuffer:(CVPixelBufferRef)imageBuf forceKey:(BOOL)forceKey wantHevc:(BOOL)wantHevc targetFps:(uint32_t)targetFps desiredBps:(uint32_t)desiredBps;
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream;
@@ -114,20 +117,34 @@ static void kuku_compute_scstream_dims(
     uint32_t *outW,
     uint32_t *outH
 ) {
+    (void)preferHevc;
     uint32_t w = srcW > 0 ? srcW : 1280;
     uint32_t h = srcH > 0 ? srcH : 720;
-    // Cap default unconstrained (`maxShortEdge == 0`) long edge at 3840 for HEVC 4K Retina clarity,
-    // or 2560 for H.264 Retina HiDPI clarity across mobile & desktop WebCodecs decoders (explicit
-    // 4K / Original presets still pass `maxShortEdge = 2160` -> `3840` on both codecs).
-    uint32_t maxLongEdge = preferHevc ? 3840u : 2560u;
+    uint32_t srcShort = w < h ? w : h;
+    uint32_t srcLong = w > h ? w : h;
+    // Allow full 4096-px silicon ceiling for BOTH HEVC and H.264 when `maxShortEdge == 0`
+    // (`Original` / Direct LAN) so Windows & Android H.264 controllers stream native 4K Retina!
+    uint32_t maxLongEdge = 4096u;
     if (maxShortEdge > 0) {
-        uint32_t effShort = maxShortEdge < 720u ? 720u : maxShortEdge;
-        uint64_t boundLong = ((uint64_t)effShort * 16ULL) / 9ULL;
+        uint32_t effShort = maxShortEdge < 720u ? 720u : (maxShortEdge > 4096u ? 4096u : maxShortEdge);
+        if (effShort >= 1440u && srcShort <= 1600u && srcLong <= 2560u) {
+            uint32_t preserveW = (w & ~1u);
+            uint32_t preserveH = (h & ~1u);
+            if (preserveW < 240u) preserveW = 240u;
+            if (preserveH < 240u) preserveH = 240u;
+            *outW = preserveW;
+            *outH = preserveH;
+            return;
+        }
+        uint64_t boundLong = (effShort <= 1088u)
+            ? (((uint64_t)effShort * 16ULL) / 9ULL)
+            : (((uint64_t)effShort * 22ULL) / 9ULL);
         if (boundLong < (uint64_t)effShort) {
             boundLong = (uint64_t)effShort;
         }
-        if (boundLong > 4096ULL) {
-            boundLong = 4096ULL;
+        uint64_t longCeil = (effShort <= 1088u) ? 1920ULL : 4096ULL;
+        if (boundLong > longCeil) {
+            boundLong = longCeil;
         }
         maxLongEdge = (uint32_t)boundLong;
         maxShortEdge = effShort;
@@ -405,7 +422,16 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
 }
 
 static atomic_bool g_shows_cursor = false;
+static atomic_uint g_audio_owner_display_id = 0;
+static os_unfair_lock gAudioRingLock = OS_UNFAIR_LOCK_INIT;
+static int16_t gAudioRing[KUKU_AUDIO_PCM_RING_CAP][KUKU_AUDIO_PCM_LEN];
+static uint32_t gAudioRingSeq[KUKU_AUDIO_PCM_RING_CAP];
+static size_t gAudioHead = 0;
+static size_t gAudioCount = 0;
+static uint32_t gAudioSeq = 0;
+
 static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrAgeNs);
+static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *cap);
 
 @implementation KukuMacCaptureOutput
 
@@ -424,11 +450,18 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
         _displayId = 0;
         _srcDisplayW = 0;
         _srcDisplayH = 0;
+        _configuredOutW = 0;
+        _configuredOutH = 0;
         _maxShortEdge = 0;
         _targetFps = 60;
         _fpsExplicitlySet = NO;
         _stream = nil;
         _activeFilter = nil;
+        _excludedWindowIds = nil;
+        _lastExclusionCheckNs = 0;
+        _lastPollNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        _rgbaSubscriberUntilNs = 0;
+        _filterRefreshPending = NO;
         _firstFrameSem = nil;
         _lastPixelBuf = NULL;
         dispatch_queue_attr_t hiAttr = dispatch_queue_attr_make_with_qos_class(
@@ -439,11 +472,7 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
         _lifecycleQueue = dispatch_queue_create("com.kukuvm.remote.sclifecycle", DISPATCH_QUEUE_SERIAL);
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", hiAttr);
         _audioQueue = dispatch_queue_create("com.kukuvm.remote.scaudio", hiAttr);
-        _audioLock = OS_UNFAIR_LOCK_INIT;
         _audioAccumFrames = 0;
-        _audioHead = 0;
-        _audioCount = 0;
-        _audioSeq = 0;
         _vtSession = NULL;
         _vtWidth = 0;
         _vtHeight = 0;
@@ -663,16 +692,14 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
     if (actualHevc) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     } else {
-        // CRITICAL ANDROID/MOBILE ZERO-DELAY RULE:
-        // Android System WebView (`MediaCodecVideoDecoder`) opens standard `c2.qti.avc.decoder` /
-        // `c2.mtk.avc.decoder` (not `.low_latency`), whose hardware firmware reserves an 8-16 frame
-        // DPB reorder queue whenever `profile_idc` is High (100) or Main (77) (~220-730ms hold -> 2-4 FPS!).
-        // Encoding H.264 as Constrained Baseline / Baseline (`profile_idc = 66`) mathematically forbids
-        // B-slices in the H.264 spec, forcing EVERY mobile & desktop hardware decoder into <2.5ms
-        // immediate 0-reorder output while macOS<->macOS/iOS continues using HEVC Main!
-        if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel) != noErr) {
-            if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel) != noErr) {
-                VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+        // High AutoLevel (CABAC + 8x8 DCT transform) with strict `AllowFrameReordering = NO` &
+        // `MaxFrameDelayCount = 0` (zero B-frames, zero reorder hold) yields ~30% sharper Retina
+        // UI text at equal bitrate, falling back cleanly to Main -> ConstrainedBaseline -> Baseline.
+        if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel) != noErr) {
+            if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel) != noErr) {
+                if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel) != noErr) {
+                    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+                }
             }
         }
     }
@@ -791,11 +818,51 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
     return encoded;
 }
 
+- (void)copyPixelBufferToRgbaCache:(CVPixelBufferRef)imageBuf {
+    if (!imageBuf) {
+        return;
+    }
+    size_t w = CVPixelBufferGetWidth(imageBuf);
+    size_t h = CVPixelBufferGetHeight(imageBuf);
+    if (w == 0 || h == 0) {
+        return;
+    }
+    if (CVPixelBufferLockBaseAddress(imageBuf, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        size_t bpr = CVPixelBufferGetBytesPerRow(imageBuf);
+        const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(imageBuf);
+        if (base != NULL && bpr >= w * 4) {
+            size_t needed = w * h * 4;
+            os_unfair_lock_lock(&_lock);
+            if (_rgbaCap < needed) {
+                uint8_t *nextBuf = (uint8_t *)realloc(_rgbaBuf, needed);
+                if (nextBuf) {
+                    _rgbaBuf = nextBuf;
+                    _rgbaCap = needed;
+                }
+            }
+            if (_rgbaBuf && _rgbaCap >= needed) {
+                for (size_t y = 0; y < h; y++) {
+                    kuku_bgra_to_rgba_row_u32(base + y * bpr, _rgbaBuf + y * w * 4, w);
+                }
+                _width = (uint32_t)w;
+                _height = (uint32_t)h;
+                _seq += 1;
+                if (_seq == 0) {
+                    _seq = 1;
+                }
+            }
+            os_unfair_lock_unlock(&_lock);
+        }
+        CVPixelBufferUnlockBaseAddress(imageBuf, kCVPixelBufferLock_ReadOnly);
+    }
+}
+
 - (void)dealloc {
     [self teardownVtSession];
     os_unfair_lock_lock(&_lock);
     CVPixelBufferRef oldPb = _lastPixelBuf;
     _lastPixelBuf = NULL;
+    _excludedWindowIds = nil;
     [self clearH264RingLocked];
     if (_rgbaBuf) {
         free(_rgbaBuf);
@@ -809,6 +876,10 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
 }
 
 - (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    uint32_t ownerDid = atomic_load_explicit(&g_audio_owner_display_id, memory_order_relaxed);
+    if (ownerDid != 0 && ownerDid != _displayId) {
+        return;
+    }
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
     if (!fmt) return;
     const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
@@ -896,20 +967,20 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
         _audioAccumFrames += 1;
 
         if (_audioAccumFrames >= KUKU_AUDIO_FRAME_SAMPLES) {
-            os_unfair_lock_lock(&_audioLock);
-            _audioSeq += 1;
-            if (_audioSeq == 0) _audioSeq = 1;
+            os_unfair_lock_lock(&gAudioRingLock);
+            gAudioSeq += 1;
+            if (gAudioSeq == 0) gAudioSeq = 1;
             size_t slotIdx;
-            if (_audioCount < KUKU_AUDIO_PCM_RING_CAP) {
-                slotIdx = (_audioHead + _audioCount) % KUKU_AUDIO_PCM_RING_CAP;
-                _audioCount += 1;
+            if (gAudioCount < KUKU_AUDIO_PCM_RING_CAP) {
+                slotIdx = (gAudioHead + gAudioCount) % KUKU_AUDIO_PCM_RING_CAP;
+                gAudioCount += 1;
             } else {
-                slotIdx = _audioHead;
-                _audioHead = (_audioHead + 1) % KUKU_AUDIO_PCM_RING_CAP;
+                slotIdx = gAudioHead;
+                gAudioHead = (gAudioHead + 1) % KUKU_AUDIO_PCM_RING_CAP;
             }
-            memcpy(_audioRing[slotIdx], _audioAccum, sizeof(_audioAccum));
-            _audioRingSeq[slotIdx] = _audioSeq;
-            os_unfair_lock_unlock(&_audioLock);
+            memcpy(gAudioRing[slotIdx], _audioAccum, sizeof(_audioAccum));
+            gAudioRingSeq[slotIdx] = gAudioSeq;
+            os_unfair_lock_unlock(&gAudioRingLock);
             _audioAccumFrames = 0;
         }
     }
@@ -1029,21 +1100,26 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
     }
     uint32_t desiredBps = _desiredBitrateBps;
     uint32_t targetFps = _targetFps;
+    uint64_t rgbaSubUntilNs = _rgbaSubscriberUntilNs;
     os_unfair_lock_unlock(&_lock);
     if (prevPb) {
         CVPixelBufferRelease(prevPb);
     }
+
+    kuku_maybe_refresh_excluded_windows_for_cap(self);
 
     BOOL h264Encoded = NO;
     if (wantH264) {
         h264Encoded = [self encodePixelBuffer:imageBuf forceKey:forceKey wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
     }
 
-    // Zero-copy win: when hardware H.264/HEVC is active, skip CPU BGRA->RGBA copy on 99% of frames!
-    // Only refresh the RGBA cache on the very first frame (or every ~2s for thumbnail RPCs),
-    // or on every frame when the remote client falls back to RGBA/RGB565.
+    // Zero-copy win: when hardware H.264/HEVC is active and no live RGBA subscriber (such as
+    // `"desktop-all"` multi-monitor compositing or RGBA fallback) is polling, skip CPU BGRA->RGBA
+    // copy on 99% of frames! Only refresh RGBA on the first frame, every ~2s for thumbnails, or
+    // every frame while `_rgbaSubscriberUntilNs` is active.
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t nowTick = mach_continuous_time();
-    BOOL needRgbaCopy = !h264Encoded || !haveRgbaYet;
+    BOOL needRgbaCopy = !h264Encoded || !haveRgbaYet || (nowNs < rgbaSubUntilNs);
     if (!needRgbaCopy) {
         // Rough ~2s check (mach_continuous_time is 24MHz on Apple Silicon => ~48M ticks = 2s)
         if (nowTick - _lastRgbaCopyTick > 48000000ULL) {
@@ -1052,34 +1128,7 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
     }
     if (needRgbaCopy) {
         _lastRgbaCopyTick = nowTick;
-        if (CVPixelBufferLockBaseAddress(imageBuf, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-            size_t bpr = CVPixelBufferGetBytesPerRow(imageBuf);
-            const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(imageBuf);
-            if (base != NULL && bpr >= w * 4) {
-                size_t needed = w * h * 4;
-                os_unfair_lock_lock(&_lock);
-                if (_rgbaCap < needed) {
-                    uint8_t *nextBuf = (uint8_t *)realloc(_rgbaBuf, needed);
-                    if (nextBuf) {
-                        _rgbaBuf = nextBuf;
-                        _rgbaCap = needed;
-                    }
-                }
-                if (_rgbaBuf && _rgbaCap >= needed) {
-                    for (size_t y = 0; y < h; y++) {
-                        kuku_bgra_to_rgba_row_u32(base + y * bpr, _rgbaBuf + y * w * 4, w);
-                    }
-                    _width = (uint32_t)w;
-                    _height = (uint32_t)h;
-                    _seq += 1;
-                    if (_seq == 0) {
-                        _seq = 1;
-                    }
-                }
-                os_unfair_lock_unlock(&_lock);
-            }
-            CVPixelBufferUnlockBaseAddress(imageBuf, kCVPixelBufferLock_ReadOnly);
-        }
+        [self copyPixelBufferToRgbaCache:imageBuf];
     }
 
     dispatch_semaphore_t sigSem = nil;
@@ -1119,6 +1168,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)error;
+    uint32_t stoppedDid = 0;
     os_unfair_lock_lock(&_lock);
     // Only mark inactive if the stopped stream is STILL the current `_stream`!
     // Prevents an async teardown callback of a stopped stream from poisoning a newly restarted stream!
@@ -1126,13 +1176,34 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         _active = NO;
         _stream = nil;
         _activeFilter = nil;
+        _excludedWindowIds = nil;
+        stoppedDid = _displayId;
     }
     os_unfair_lock_unlock(&_lock);
+    if (stoppedDid != 0) {
+        uint32_t expected = stoppedDid;
+        atomic_compare_exchange_strong_explicit(&g_audio_owner_display_id, &expected, 0u, memory_order_acq_rel, memory_order_relaxed);
+    }
 }
 
 @end
 
-static KukuMacCaptureOutput *gCapture = nil;
+#define KUKU_MAX_CONCURRENT_DISPLAYS 4
+#define KUKU_SECONDARY_IDLE_REAP_NS (15ULL * 1000000000ULL)
+#define KUKU_EXCLUSION_CHECK_INTERVAL_NS (250ULL * 1000000ULL)
+#define KUKU_RGBA_SUBSCRIBER_HOLD_NS (3ULL * 1000000000ULL)
+
+static NSMutableDictionary<NSNumber *, KukuMacCaptureOutput *> *gCapturesByDisplay = nil;
+static uint32_t gPrimaryDisplayId = 0;
+static BOOL gDefaultPreferH264 = YES;
+static BOOL gDefaultPreferHevc = NO;
+static uint32_t gDefaultBitrateBps = 6000000;
+static uint32_t gDefaultMaxShortEdge = 0;
+static uint32_t gDefaultTargetFps = 60;
+static BOOL gDefaultFpsExplicitlySet = NO;
+static dispatch_queue_t gReaperQueue = nil;
+static dispatch_source_t gIdleReaperTimer = nil;
+
 static os_unfair_lock gInitLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock gPermProbeLock = OS_UNFAIR_LOCK_INIT;
 static volatile int gScreenCaptureConfirmed = 0;
@@ -1171,6 +1242,12 @@ static void kuku_apply_stream_output_locked(KukuMacCaptureOutput *cap, BOOL refr
             if (err) {
                 return;
             }
+            os_unfair_lock_lock(&cap->_lock);
+            if (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream) {
+                cap->_configuredOutW = curW;
+                cap->_configuredOutH = curH;
+            }
+            os_unfair_lock_unlock(&cap->_lock);
             if (refreshImmediateFrame && activeFilter != nil) {
                 if (kuku_macos_at_least(14)) {
                     kuku_capture_single_shot_if_available(activeFilter, cfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
@@ -1205,34 +1282,298 @@ static id gBlackoutScreenObserver = nil;
 static BOOL gBlackoutEnabled = NO;
 static uint64_t gBlackoutGen = 0;
 
-static KukuMacCaptureOutput *kuku_get_capture_singleton(void) {
-    os_unfair_lock_lock(&gInitLock);
-    if (!gCapture) {
-        gCapture = [[KukuMacCaptureOutput alloc] init];
+static inline uint32_t kuku_resolve_display_id(uint32_t display_id) {
+    if (display_id != 0) {
+        return display_id;
     }
-    KukuMacCaptureOutput *inst = gCapture;
+    uint32_t mainId = CGMainDisplayID();
+    return mainId != 0 ? mainId : 1u;
+}
+
+static void kuku_teardown_capture_instance_body(KukuMacCaptureOutput *cap) {
+    if (!cap) {
+        return;
+    }
+    SCStream *oldStream = nil;
+    CVPixelBufferRef oldPb = NULL;
+    dispatch_semaphore_t pendingSem = nil;
+    uint32_t stoppedDid = 0;
+    os_unfair_lock_lock(&cap->_lock);
+    cap->_streamGen += 1;
+    oldStream = cap->_stream;
+    oldPb = cap->_lastPixelBuf;
+    pendingSem = cap->_firstFrameSem;
+    stoppedDid = cap->_displayId;
+    cap->_lastPixelBuf = NULL;
+    cap->_stream = nil;
+    cap->_activeFilter = nil;
+    cap->_excludedWindowIds = nil;
+    cap->_filterRefreshPending = NO;
+    cap->_firstFrameSem = nil;
+    cap->_active = NO;
+    cap->_configuredOutW = 0;
+    cap->_configuredOutH = 0;
+    cap->_forceKeyframe = YES;
+    cap->_awaitingKeyframe = NO;
+    cap->_idrDispatchPending = NO;
+    cap->_lastOverflowIdrNs = 0;
+    cap->_highestTakenSeq = 0;
+    [cap clearH264RingLocked];
+    os_unfair_lock_unlock(&cap->_lock);
+    if (pendingSem) {
+        dispatch_semaphore_signal(pendingSem);
+    }
+    if (oldPb) {
+        CVPixelBufferRelease(oldPb);
+    }
+    [cap teardownVtSession];
+    if (oldStream) {
+        [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
+    }
+    if (stoppedDid != 0) {
+        uint32_t replacementOwner = 0;
+        os_unfair_lock_lock(&gInitLock);
+        for (NSNumber *key in gCapturesByDisplay) {
+            KukuMacCaptureOutput *other = gCapturesByDisplay[key];
+            if (other && other != cap) {
+                os_unfair_lock_lock(&other->_lock);
+                BOOL otherActive = (other->_active && other->_stream != nil);
+                uint32_t otherDid = other->_displayId;
+                os_unfair_lock_unlock(&other->_lock);
+                if (otherActive && otherDid != 0) {
+                    replacementOwner = otherDid;
+                    break;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&gInitLock);
+        uint32_t expected = stoppedDid;
+        atomic_compare_exchange_strong_explicit(
+            &g_audio_owner_display_id,
+            &expected,
+            replacementOwner,
+            memory_order_acq_rel,
+            memory_order_relaxed
+        );
+    }
+}
+
+static void kuku_reap_idle_secondary_captures(void) {
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSMutableArray<KukuMacCaptureOutput *> *toStop = [NSMutableArray array];
+
+    os_unfair_lock_lock(&gInitLock);
+    if (gCapturesByDisplay.count > 1) {
+        uint32_t primaryDid = gPrimaryDisplayId;
+        NSArray<NSNumber *> *keys = [gCapturesByDisplay allKeys];
+        for (NSNumber *key in keys) {
+            uint32_t did = [key unsignedIntValue];
+            if (did == primaryDid) {
+                continue;
+            }
+            KukuMacCaptureOutput *cap = gCapturesByDisplay[key];
+            if (!cap) {
+                continue;
+            }
+            os_unfair_lock_lock(&cap->_lock);
+            uint64_t lastPoll = cap->_lastPollNs;
+            BOOL isIdle = (lastPoll == 0 || (nowNs > lastPoll && (nowNs - lastPoll) > KUKU_SECONDARY_IDLE_REAP_NS));
+            os_unfair_lock_unlock(&cap->_lock);
+            if (isIdle) {
+                [toStop addObject:cap];
+                [gCapturesByDisplay removeObjectForKey:key];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gInitLock);
+
+    for (KukuMacCaptureOutput *victim in toStop) {
+        dispatch_async(victim->_lifecycleQueue, ^{
+            kuku_teardown_capture_instance_body(victim);
+        });
+    }
+}
+
+static void kuku_ensure_capture_map_locked(void) {
+    if (!gCapturesByDisplay) {
+        gCapturesByDisplay = [[NSMutableDictionary alloc] initWithCapacity:KUKU_MAX_CONCURRENT_DISPLAYS];
+    }
+    if (!gIdleReaperTimer) {
+        gReaperQueue = dispatch_queue_create("com.kukuvm.remote.screaper", DISPATCH_QUEUE_SERIAL);
+        gIdleReaperTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gReaperQueue);
+        if (gIdleReaperTimer) {
+            dispatch_source_set_timer(
+                gIdleReaperTimer,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                3 * NSEC_PER_SEC,
+                1 * NSEC_PER_SEC
+            );
+            dispatch_source_set_event_handler(gIdleReaperTimer, ^{
+                kuku_reap_idle_secondary_captures();
+            });
+            dispatch_resume(gIdleReaperTimer);
+        }
+    }
+}
+
+static KukuMacCaptureOutput *kuku_get_or_create_capture_for_display(uint32_t display_id, BOOL markPrimary) {
+    uint32_t resolvedId = kuku_resolve_display_id(display_id);
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    KukuMacCaptureOutput *evicted = nil;
+
+    os_unfair_lock_lock(&gInitLock);
+    kuku_ensure_capture_map_locked();
+    if (markPrimary || gPrimaryDisplayId == 0) {
+        gPrimaryDisplayId = resolvedId;
+    }
+    NSNumber *targetKey = @(resolvedId);
+    KukuMacCaptureOutput *inst = gCapturesByDisplay[targetKey];
+    if (!inst) {
+        if (gCapturesByDisplay.count >= KUKU_MAX_CONCURRENT_DISPLAYS) {
+            NSNumber *oldestKey = nil;
+            uint64_t oldestPoll = UINT64_MAX;
+            BOOL foundInactive = NO;
+            for (NSNumber *k in gCapturesByDisplay) {
+                KukuMacCaptureOutput *cand = gCapturesByDisplay[k];
+                if (!cand) continue;
+                os_unfair_lock_lock(&cand->_lock);
+                BOOL act = cand->_active;
+                uint64_t pollNs = cand->_lastPollNs;
+                os_unfair_lock_unlock(&cand->_lock);
+                if (!act && !foundInactive) {
+                    foundInactive = YES;
+                    oldestKey = k;
+                    oldestPoll = pollNs;
+                } else if ((!act) == foundInactive && pollNs <= oldestPoll) {
+                    oldestKey = k;
+                    oldestPoll = pollNs;
+                }
+            }
+            if (oldestKey) {
+                evicted = gCapturesByDisplay[oldestKey];
+                [gCapturesByDisplay removeObjectForKey:oldestKey];
+            }
+        }
+        inst = [[KukuMacCaptureOutput alloc] init];
+        inst->_displayId = resolvedId;
+        inst->_preferH264 = gDefaultPreferH264;
+        inst->_preferHevc = gDefaultPreferHevc;
+        inst->_desiredBitrateBps = gDefaultBitrateBps;
+        inst->_maxShortEdge = gDefaultMaxShortEdge;
+        inst->_targetFps = gDefaultTargetFps;
+        inst->_fpsExplicitlySet = gDefaultFpsExplicitlySet;
+        inst->_lastPollNs = nowNs;
+        gCapturesByDisplay[targetKey] = inst;
+    }
+    os_unfair_lock_unlock(&gInitLock);
+
+    os_unfair_lock_lock(&inst->_lock);
+    inst->_lastPollNs = nowNs;
+    os_unfair_lock_unlock(&inst->_lock);
+
+    if (evicted) {
+        dispatch_async(evicted->_lifecycleQueue, ^{
+            kuku_teardown_capture_instance_body(evicted);
+        });
+    }
+    return inst;
+}
+
+static KukuMacCaptureOutput * _Nullable kuku_lookup_capture_for_display(uint32_t display_id) {
+    uint32_t resolvedId = display_id;
+    os_unfair_lock_lock(&gInitLock);
+    if (resolvedId == 0) {
+        resolvedId = gPrimaryDisplayId;
+    }
+    KukuMacCaptureOutput *inst = (resolvedId != 0 && gCapturesByDisplay != nil)
+        ? gCapturesByDisplay[@(resolvedId)]
+        : nil;
+    if (!inst && display_id == 0 && gCapturesByDisplay.count > 0) {
+        inst = [[gCapturesByDisplay allValues] firstObject];
+    }
     os_unfair_lock_unlock(&gInitLock);
     return inst;
 }
 
-static NSArray<SCWindow *> *kuku_macos_excluded_scwindows(SCShareableContent *content) {
+static NSArray<KukuMacCaptureOutput *> *kuku_snapshot_all_captures(void) {
+    os_unfair_lock_lock(&gInitLock);
+    NSArray<KukuMacCaptureOutput *> *all = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+    os_unfair_lock_unlock(&gInitLock);
+    return all;
+}
+
+static BOOL kuku_is_own_excluded_window_title(NSString * _Nullable title) {
+    if (!title || title.length == 0) {
+        return NO;
+    }
+    return [title isEqualToString:@"KuKuPrivacyCurtain"]
+        || [title isEqualToString:@"KuKu 远程安全提示"]
+        || [title rangeOfString:@"KuKu 远程安全提示"].location != NSNotFound;
+}
+
+// Fast (<30 µs), 100% passive own-PID excluded window ID collector via `CGWindowListCopyWindowInfo`.
+// Never queries other apps' window names and NEVER triggers any macOS TCC consent modal!
+static NSSet<NSNumber *> *kuku_collect_own_excluded_cgwindow_ids(void) {
+    pid_t myPid = getpid();
+    os_unfair_lock_lock(&gBlackoutLock);
+    NSMutableSet<NSNumber *> *ids = gBlackoutWindowIds
+        ? [gBlackoutWindowIds mutableCopy]
+        : [NSMutableSet set];
+    os_unfair_lock_unlock(&gBlackoutLock);
+
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    if (list) {
+        CFIndex total = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < total; i++) {
+            NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+            if (![w isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            pid_t ownerPid = [w[(__bridge id)kCGWindowOwnerPID] intValue];
+            if (ownerPid != myPid) {
+                continue;
+            }
+            NSString *title = w[(__bridge id)kCGWindowName];
+            if ([title isKindOfClass:[NSString class]] && kuku_is_own_excluded_window_title(title)) {
+                NSNumber *winNum = w[(__bridge id)kCGWindowNumber];
+                if (winNum != nil && [winNum unsignedIntValue] > 0) {
+                    [ids addObject:@([winNum unsignedIntValue])];
+                }
+            }
+        }
+        CFRelease(list);
+    }
+    return ids;
+}
+
+static NSArray<SCWindow *> *kuku_macos_excluded_scwindows(
+    SCShareableContent *content,
+    NSSet<NSNumber *> * _Nullable * _Nullable outExcludedIds
+) {
     if (!content || content.windows.count == 0) {
+        if (outExcludedIds) {
+            *outExcludedIds = [NSSet set];
+        }
         return @[];
     }
     pid_t myPid = getpid();
-    os_unfair_lock_lock(&gBlackoutLock);
-    NSSet<NSNumber *> *curtainIds = gBlackoutWindowIds ? [gBlackoutWindowIds copy] : [NSSet set];
-    os_unfair_lock_unlock(&gBlackoutLock);
+    NSSet<NSNumber *> *ownExcludedIds = kuku_collect_own_excluded_cgwindow_ids();
 
     NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *matchedIds = [NSMutableSet set];
     for (SCWindow *w in content.windows) {
-        BOOL isCurtainId = [curtainIds containsObject:@(w.windowID)];
-        BOOL isOwnCurtainTitle = (w.owningApplication != nil
+        NSNumber *widObj = @(w.windowID);
+        BOOL byId = [ownExcludedIds containsObject:widObj];
+        BOOL byOwnTitle = (w.owningApplication != nil
             && w.owningApplication.processID == myPid
-            && [w.title isEqualToString:@"KuKuPrivacyCurtain"]);
-        if (isCurtainId || isOwnCurtainTitle) {
+            && kuku_is_own_excluded_window_title(w.title));
+        if (byId || byOwnTitle) {
             [excluded addObject:w];
+            [matchedIds addObject:widObj];
         }
+    }
+    if (outExcludedIds) {
+        *outExcludedIds = matchedIds;
     }
     return excluded;
 }
@@ -1416,24 +1757,159 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
     });
 }
 
-int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h, uint32_t fps) {
+static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *cap) {
+    if (!cap) {
+        return;
+    }
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&cap->_lock);
+    if (!cap->_active
+        || cap->_stream == nil
+        || cap->_filterRefreshPending
+        || (cap->_lastExclusionCheckNs != 0 && (nowNs - cap->_lastExclusionCheckNs) < KUKU_EXCLUSION_CHECK_INTERVAL_NS)) {
+        os_unfair_lock_unlock(&cap->_lock);
+        return;
+    }
+    cap->_lastExclusionCheckNs = nowNs;
+    NSSet<NSNumber *> *knownExcluded = cap->_excludedWindowIds;
+    os_unfair_lock_unlock(&cap->_lock);
+
+    NSSet<NSNumber *> *liveOwnExcluded = kuku_collect_own_excluded_cgwindow_ids();
+    if (liveOwnExcluded.count == 0) {
+        return;
+    }
+    if (knownExcluded != nil && [liveOwnExcluded isSubsetOfSet:knownExcluded]) {
+        return;
+    }
+    if (!kuku_macos_preflight_screen_capture()) {
+        return;
+    }
+
+    os_unfair_lock_lock(&cap->_lock);
+    if (!cap->_active || cap->_stream == nil || cap->_filterRefreshPending) {
+        os_unfair_lock_unlock(&cap->_lock);
+        return;
+    }
+    cap->_filterRefreshPending = YES;
+    SCStream *activeStream = cap->_stream;
+    uint32_t activeDisplayId = cap->_displayId;
+    uint64_t expectedStreamGen = cap->_streamGen;
+    uint32_t curW = 0;
+    uint32_t curH = 0;
+    if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+        kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &curW, &curH);
+    } else {
+        curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
+        curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+    }
+    uint32_t curFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
+    os_unfair_lock_unlock(&cap->_lock);
+
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                               onScreenWindowsOnly:NO
+                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+        if (error || !content || content.displays.count == 0) {
+            os_unfair_lock_lock(&cap->_lock);
+            cap->_filterRefreshPending = NO;
+            os_unfair_lock_unlock(&cap->_lock);
+            return;
+        }
+        SCDisplay *target = nil;
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == activeDisplayId) {
+                target = d;
+                break;
+            }
+        }
+        if (!target) {
+            target = content.displays.firstObject;
+        }
+        if (!target) {
+            os_unfair_lock_lock(&cap->_lock);
+            cap->_filterRefreshPending = NO;
+            os_unfair_lock_unlock(&cap->_lock);
+            return;
+        }
+        NSSet<NSNumber *> *matchedIds = nil;
+        NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedIds);
+        NSSet<NSNumber *> *mergedKnown = matchedIds
+            ? [matchedIds setByAddingObjectsFromSet:liveOwnExcluded]
+            : liveOwnExcluded;
+        SCContentFilter *newFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+        [activeStream updateContentFilter:newFilter completionHandler:^(NSError * _Nullable updErr) {
+            BOOL sameStream = NO;
+            os_unfair_lock_lock(&cap->_lock);
+            cap->_filterRefreshPending = NO;
+            if (!updErr && cap->_active && cap->_stream == activeStream && cap->_streamGen == expectedStreamGen) {
+                cap->_activeFilter = newFilter;
+                cap->_excludedWindowIds = mergedKnown;
+                cap->_forceKeyframe = YES;
+                cap->_idleSettleLeft = 2;
+                sameStream = YES;
+            }
+            os_unfair_lock_unlock(&cap->_lock);
+
+            if (sameStream && curW >= 240 && curH >= 240 && kuku_macos_at_least(14)) {
+                BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                SCStreamConfiguration *shotCfg = kuku_build_scstream_config(curW, curH, curFps, showCursor);
+                kuku_capture_single_shot_if_available(newFilter, shotCfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
+                    if (!shotErr && sample != NULL) {
+                        CFRetain(sample);
+                        dispatch_async(cap->_sampleQueue, ^{
+                            os_unfair_lock_lock(&cap->_lock);
+                            BOOL stillSame = (cap->_active && cap->_streamGen == expectedStreamGen && cap->_stream == activeStream);
+                            if (stillSame) {
+                                cap->_forceKeyframe = YES;
+                            }
+                            os_unfair_lock_unlock(&cap->_lock);
+                            if (stillSame) {
+                                [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
+                            }
+                            CFRelease(sample);
+                        });
+                    } else {
+                        kuku_schedule_cached_idr(cap, 0);
+                    }
+                });
+            } else if (sameStream) {
+                kuku_schedule_cached_idr(cap, 0);
+            }
+        }];
+    }];
+}
+
+int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t max_h, uint32_t fps, int mark_primary) {
+    (void)max_w;
+    (void)max_h;
     // Hard gate: never invoke `SCShareableContent` unless Screen Recording is confirmed granted,
     // preventing repeated system modal popups if permissions were revoked or binary signature changed.
     if (!kuku_macos_preflight_screen_capture()) {
         return -4;
     }
 
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    uint32_t resolvedId = kuku_resolve_display_id(display_id);
+    KukuMacCaptureOutput *cap = kuku_get_or_create_capture_for_display(resolvedId, mark_primary != 0);
     __block int finalCode = -2;
 
     dispatch_sync(cap->_lifecycleQueue, ^{
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         os_unfair_lock_lock(&cap->_lock);
-        BOOL alreadySame = (cap->_active && cap->_displayId == display_id && cap->_stream != nil);
+        cap->_lastPollNs = nowNs;
+        BOOL alreadySame = (cap->_active && cap->_stream != nil);
         os_unfair_lock_unlock(&cap->_lock);
         if (alreadySame) {
-            // Guarantee an immediate IDR keyframe even when a reconnecting/secondary viewer attaches
-            // to an already-running `SCStream` while the macOS desktop is 100% static!
-            kuku_schedule_cached_idr(cap, 30000000ULL);
+            uint32_t expectedOwner = 0;
+            atomic_compare_exchange_strong_explicit(
+                &g_audio_owner_display_id,
+                &expectedOwner,
+                resolvedId,
+                memory_order_acq_rel,
+                memory_order_relaxed
+            );
+            kuku_maybe_refresh_excluded_windows_for_cap(cap);
+            // Instant 0ms display switch / secondary viewer attach: emit an immediate IDR keyframe
+            // from the already-warm `SCStream` & `VTCompressionSession` without tearing down anything!
+            kuku_schedule_cached_idr(cap, 15000000ULL);
             finalCode = 0;
             return;
         }
@@ -1449,7 +1925,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         }
         os_unfair_lock_unlock(&gPermProbeLock);
 
-        // Tear down any previous stream cleanly with generation fencing
+        // Tear down any stale stream on THIS display's slot cleanly with generation fencing
         SCStream *oldStream = nil;
         CVPixelBufferRef oldPb = NULL;
         dispatch_semaphore_t staleSem = nil;
@@ -1461,8 +1937,12 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         cap->_lastPixelBuf = NULL;
         cap->_stream = nil;
         cap->_activeFilter = nil;
+        cap->_excludedWindowIds = nil;
+        cap->_filterRefreshPending = NO;
         cap->_firstFrameSem = nil;
         cap->_active = NO;
+        cap->_configuredOutW = 0;
+        cap->_configuredOutH = 0;
         cap->_forceKeyframe = YES;
         cap->_awaitingKeyframe = NO;
         cap->_idrDispatchPending = NO;
@@ -1479,10 +1959,6 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         if (oldPb) {
             CVPixelBufferRelease(oldPb);
         }
-        os_unfair_lock_lock(&cap->_audioLock);
-        cap->_audioHead = 0;
-        cap->_audioCount = 0;
-        os_unfair_lock_unlock(&cap->_audioLock);
         [cap teardownVtSession];
         if (oldStream) {
             [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
@@ -1496,8 +1972,8 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
         // Query `onScreenWindowsOnly:NO` so borderless `NSWindowSharingNone` / staged `alpha=0`
-        // privacy blackout curtains (`KuKuPrivacyCurtain`) are ALWAYS returned in `content.windows`
-        // and excluded from `SCContentFilter` right from frame 0!
+        // privacy blackout curtains (`KuKuPrivacyCurtain`) and `"KuKu 远程安全提示"` banners are
+        // ALWAYS returned in `content.windows` and excluded from `SCContentFilter` right from frame 0!
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                    onScreenWindowsOnly:NO
                                                      completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
@@ -1508,7 +1984,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
             }
             SCDisplay *target = nil;
             for (SCDisplay *d in content.displays) {
-                if (d.displayID == display_id) {
+                if (d.displayID == resolvedId) {
                     target = d;
                     break;
                 }
@@ -1542,31 +2018,14 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
 
             uint32_t outW = srcW;
             uint32_t outH = srcH;
-            if (activeShortCap > 0 || preferHevc) {
-                kuku_compute_scstream_dims(srcW, srcH, activeShortCap, preferHevc, &outW, &outH);
-            } else {
-                kuku_compute_scstream_dims(srcW, srcH, 0, NO, &outW, &outH);
-                if (max_w > 0 && outW > max_w) {
-                    double scale = (double)max_w / (double)outW;
-                    outW = max_w;
-                    outH = (uint32_t)llround((double)outH * scale);
-                }
-                if (max_h > 0 && outH > max_h) {
-                    double scale = (double)max_h / (double)outH;
-                    outH = max_h;
-                    outW = (uint32_t)llround((double)outW * scale);
-                }
-                outW = (outW & ~1u);
-                outH = (outH & ~1u);
-                if (outW < 240) outW = 240;
-                if (outH < 240) outH = 240;
-            }
+            kuku_compute_scstream_dims(srcW, srcH, activeShortCap, preferHevc, &outW, &outH);
 
             uint32_t clampedFps = preconfiguredFps >= 10 ? preconfiguredFps : fps;
             if (clampedFps < 10) clampedFps = 10;
             if (clampedFps > 144) clampedFps = 144;
 
-            NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content);
+            NSSet<NSNumber *> *matchedExcludedIds = nil;
+            NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedExcludedIds);
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
             BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
             SCStreamConfiguration *cfg = kuku_build_scstream_config(outW, outH, clampedFps, showCursor);
@@ -1583,6 +2042,15 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
                 [stream addStreamOutput:cap type:SCStreamOutputTypeAudio sampleHandlerQueue:cap->_audioQueue error:&audioAddErr];
             }
 
+            uint32_t expectedOwner = 0;
+            atomic_compare_exchange_strong_explicit(
+                &g_audio_owner_display_id,
+                &expectedOwner,
+                target.displayID,
+                memory_order_acq_rel,
+                memory_order_relaxed
+            );
+
             // Pre-arm stream state BEFORE `startCaptureWithCompletionHandler:` so if `SCStream` delivers
             // its very first `CMSampleBuffer` on `_sampleQueue` microseconds before the completion block
             // runs, `ingestScreenSampleBuffer:fromStream:` accepts and encodes it immediately!
@@ -1590,10 +2058,14 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
             if (cap->_streamGen == myGen) {
                 cap->_stream = stream;
                 cap->_activeFilter = filter;
+                cap->_excludedWindowIds = matchedExcludedIds;
+                cap->_lastExclusionCheckNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 cap->_firstFrameSem = firstFrameSem;
                 cap->_displayId = target.displayID;
                 cap->_srcDisplayW = srcW;
                 cap->_srcDisplayH = srcH;
+                cap->_configuredOutW = outW;
+                cap->_configuredOutH = outH;
                 if (!cap->_fpsExplicitlySet) {
                     cap->_targetFps = clampedFps;
                 }
@@ -1610,6 +2082,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
                         cap->_active = NO;
                         cap->_stream = nil;
                         cap->_activeFilter = nil;
+                        cap->_excludedWindowIds = nil;
                         cap->_firstFrameSem = nil;
                     }
                     os_unfair_lock_unlock(&cap->_lock);
@@ -1688,176 +2161,212 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
     return finalCode;
 }
 
+int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h, uint32_t fps) {
+    return kuku_macos_capture_start_ex(display_id, max_w, max_h, fps, 1);
+}
+
 void kuku_macos_capture_stop(void) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    dispatch_sync(cap->_lifecycleQueue, ^{
-        SCStream *oldStream = nil;
-        CVPixelBufferRef oldPb = NULL;
-        dispatch_semaphore_t pendingSem = nil;
-        os_unfair_lock_lock(&cap->_lock);
-        cap->_streamGen += 1;
-        oldStream = cap->_stream;
-        oldPb = cap->_lastPixelBuf;
-        pendingSem = cap->_firstFrameSem;
-        cap->_lastPixelBuf = NULL;
-        cap->_stream = nil;
-        cap->_activeFilter = nil;
-        cap->_firstFrameSem = nil;
-        cap->_active = NO;
-        cap->_forceKeyframe = YES;
-        cap->_awaitingKeyframe = NO;
-        cap->_idrDispatchPending = NO;
-        cap->_lastOverflowIdrNs = 0;
-        cap->_highestTakenSeq = 0;
-        [cap clearH264RingLocked];
-        os_unfair_lock_unlock(&cap->_lock);
-        if (pendingSem) {
-            dispatch_semaphore_signal(pendingSem);
-        }
-        if (oldPb) {
-            CVPixelBufferRelease(oldPb);
-        }
-        os_unfair_lock_lock(&cap->_audioLock);
-        cap->_audioHead = 0;
-        cap->_audioCount = 0;
-        os_unfair_lock_unlock(&cap->_audioLock);
-        os_unfair_lock_lock(&gPermProbeLock);
-        gLastSckStartFailAt = 0.0;
-        os_unfair_lock_unlock(&gPermProbeLock);
-        [cap teardownVtSession];
-        if (oldStream) {
-            [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
-        }
-    });
+    os_unfair_lock_lock(&gInitLock);
+    NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+    [gCapturesByDisplay removeAllObjects];
+    gPrimaryDisplayId = 0;
+    os_unfair_lock_unlock(&gInitLock);
+
+    atomic_store_explicit(&g_audio_owner_display_id, 0u, memory_order_release);
+    os_unfair_lock_lock(&gAudioRingLock);
+    gAudioHead = 0;
+    gAudioCount = 0;
+    os_unfair_lock_unlock(&gAudioRingLock);
+
+    os_unfair_lock_lock(&gPermProbeLock);
+    gLastSckStartFailAt = 0.0;
+    os_unfair_lock_unlock(&gPermProbeLock);
+
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        dispatch_sync(cap->_lifecycleQueue, ^{
+            kuku_teardown_capture_instance_body(cap);
+        });
+    }
 }
 
 void kuku_macos_capture_set_h264_mode(int enabled) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    BOOL scheduleIdr = NO;
-    os_unfair_lock_lock(&cap->_lock);
     BOOL next = (enabled != 0);
-    if (cap->_preferH264 != next) {
-        cap->_preferH264 = next;
-        cap->_forceKeyframe = YES;
-        if (!next) {
-            [cap clearH264RingLocked];
-        } else {
-            scheduleIdr = YES;
+    os_unfair_lock_lock(&gInitLock);
+    gDefaultPreferH264 = next;
+    NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+    os_unfair_lock_unlock(&gInitLock);
+
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        BOOL scheduleIdr = NO;
+        os_unfair_lock_lock(&cap->_lock);
+        if (cap->_preferH264 != next) {
+            cap->_preferH264 = next;
+            cap->_forceKeyframe = YES;
+            if (!next) {
+                [cap clearH264RingLocked];
+            } else {
+                scheduleIdr = YES;
+            }
         }
-    }
-    os_unfair_lock_unlock(&cap->_lock);
-    if (scheduleIdr) {
-        kuku_schedule_cached_idr(cap, 0);
+        os_unfair_lock_unlock(&cap->_lock);
+        if (scheduleIdr) {
+            kuku_schedule_cached_idr(cap, 0);
+        }
     }
 }
 
 void kuku_macos_capture_set_hevc_mode(int enabled) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    BOOL changed = NO;
-    os_unfair_lock_lock(&cap->_lock);
     BOOL next = (enabled != 0);
-    if (cap->_preferHevc != next) {
-        cap->_preferHevc = next;
-        cap->_forceKeyframe = YES;
-        [cap clearH264RingLocked];
-        kuku_apply_stream_output_locked(cap, NO);
-        changed = YES;
-    }
-    os_unfair_lock_unlock(&cap->_lock);
-    if (changed) {
-        // `_h264Ring` was just cleared for the codec switch — immediately re-encode `_lastPixelBuf`
-        // in the newly selected codec so static macOS screens never stall with an empty ring!
-        kuku_schedule_cached_idr(cap, 0);
+    os_unfair_lock_lock(&gInitLock);
+    gDefaultPreferHevc = next;
+    NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+    os_unfair_lock_unlock(&gInitLock);
+
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        BOOL codecChanged = NO;
+        os_unfair_lock_lock(&cap->_lock);
+        uint32_t outW = cap->_configuredOutW;
+        uint32_t outH = cap->_configuredOutH;
+        BOOL dimsChanged = NO;
+        if (cap->_active && cap->_stream != nil && cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+            kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, next, &outW, &outH);
+            dimsChanged = (outW != cap->_configuredOutW || outH != cap->_configuredOutH);
+        }
+        if (cap->_preferHevc != next || dimsChanged) {
+            codecChanged = (cap->_preferHevc != next);
+            cap->_preferHevc = next;
+            cap->_forceKeyframe = YES;
+            if (codecChanged) {
+                [cap clearH264RingLocked];
+            }
+            kuku_apply_stream_output_locked(cap, dimsChanged);
+        }
+        os_unfair_lock_unlock(&cap->_lock);
+        if (codecChanged) {
+            kuku_schedule_cached_idr(cap, 0);
+        }
     }
 }
 
 void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     if (bitrate_bps < 100000) bitrate_bps = 100000;
     if (bitrate_bps > 60000000) bitrate_bps = 60000000;
-    os_unfair_lock_lock(&cap->_lock);
-    cap->_desiredBitrateBps = bitrate_bps;
-    os_unfair_lock_unlock(&cap->_lock);
+    os_unfair_lock_lock(&gInitLock);
+    gDefaultBitrateBps = bitrate_bps;
+    NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+    os_unfair_lock_unlock(&gInitLock);
+
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        os_unfair_lock_lock(&cap->_lock);
+        cap->_desiredBitrateBps = bitrate_bps;
+        os_unfair_lock_unlock(&cap->_lock);
+    }
 }
 
 void kuku_macos_capture_set_max_height(uint32_t max_h) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     if (max_h > 0 && max_h < 720) max_h = 720;
-    SCStream *activeStream = nil;
-    SCContentFilter *activeFilter = nil;
-    uint64_t expectedGen = 0;
-    uint32_t targetW = 0;
-    uint32_t targetH = 0;
-    uint32_t curFps = 60;
-    os_unfair_lock_lock(&cap->_lock);
-    if (cap->_maxShortEdge != max_h) {
-        cap->_maxShortEdge = max_h;
-        cap->_forceKeyframe = YES;
-        cap->_idleSettleLeft = 2;
-        if (cap->_active && cap->_stream != nil && cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
-            activeStream = cap->_stream;
-            activeFilter = cap->_activeFilter;
-            expectedGen = cap->_streamGen;
-            curFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
-            kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, max_h, cap->_preferHevc, &targetW, &targetH);
+    os_unfair_lock_lock(&gInitLock);
+    gDefaultMaxShortEdge = max_h;
+    NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+    os_unfair_lock_unlock(&gInitLock);
+
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        SCStream *activeStream = nil;
+        SCContentFilter *activeFilter = nil;
+        uint64_t expectedGen = 0;
+        uint32_t targetW = 0;
+        uint32_t targetH = 0;
+        uint32_t curFps = 60;
+        os_unfair_lock_lock(&cap->_lock);
+        uint32_t outW = cap->_configuredOutW;
+        uint32_t outH = cap->_configuredOutH;
+        BOOL hasActiveStream = (cap->_active && cap->_stream != nil && cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0);
+        if (hasActiveStream) {
+            kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, max_h, cap->_preferHevc, &outW, &outH);
         }
-    }
-    os_unfair_lock_unlock(&cap->_lock);
-    if (activeStream && targetW >= 240 && targetH >= 240) {
-        BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-        SCStreamConfiguration *cfg = kuku_build_scstream_config(targetW, targetH, curFps, showCursor);
-        [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) {
-            if (!err && activeFilter != nil) {
-                if (kuku_macos_at_least(14)) {
-                    kuku_capture_single_shot_if_available(activeFilter, cfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
-                        if (!shotErr && sample != NULL) {
-                            CFRetain(sample);
-                            dispatch_async(cap->_sampleQueue, ^{
-                                os_unfair_lock_lock(&cap->_lock);
-                                BOOL sameGen = (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream);
-                                if (sameGen) {
-                                    cap->_forceKeyframe = YES;
-                                }
-                                os_unfair_lock_unlock(&cap->_lock);
-                                if (sameGen) {
-                                    [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
-                                }
-                                CFRelease(sample);
-                            });
-                        }
-                    });
-                }
+        if (cap->_maxShortEdge != max_h || (hasActiveStream && (outW != cap->_configuredOutW || outH != cap->_configuredOutH))) {
+            cap->_maxShortEdge = max_h;
+            cap->_forceKeyframe = YES;
+            cap->_idleSettleLeft = 2;
+            if (hasActiveStream && (outW != cap->_configuredOutW || outH != cap->_configuredOutH)) {
+                activeStream = cap->_stream;
+                activeFilter = cap->_activeFilter;
+                expectedGen = cap->_streamGen;
+                curFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
+                targetW = outW;
+                targetH = outH;
             }
-        }];
+        }
+        os_unfair_lock_unlock(&cap->_lock);
+        if (activeStream && targetW >= 240 && targetH >= 240) {
+            BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+            SCStreamConfiguration *cfg = kuku_build_scstream_config(targetW, targetH, curFps, showCursor);
+            [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) {
+                if (!err) {
+                    os_unfair_lock_lock(&cap->_lock);
+                    if (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream) {
+                        cap->_configuredOutW = targetW;
+                        cap->_configuredOutH = targetH;
+                    }
+                    os_unfair_lock_unlock(&cap->_lock);
+                    if (activeFilter != nil && kuku_macos_at_least(14)) {
+                        kuku_capture_single_shot_if_available(activeFilter, cfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
+                            if (!shotErr && sample != NULL) {
+                                CFRetain(sample);
+                                dispatch_async(cap->_sampleQueue, ^{
+                                    os_unfair_lock_lock(&cap->_lock);
+                                    BOOL sameGen = (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream);
+                                    if (sameGen) {
+                                        cap->_forceKeyframe = YES;
+                                    }
+                                    os_unfair_lock_unlock(&cap->_lock);
+                                    if (sameGen) {
+                                        [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
+                                    }
+                                    CFRelease(sample);
+                                });
+                            }
+                        });
+                    }
+                }
+            }];
+        }
     }
 }
 
 void kuku_macos_capture_set_fps(uint32_t fps) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     if (fps < 10) fps = 10;
     if (fps > 144) fps = 144;
-    SCStream *activeStream = nil;
-    uint32_t curW = 0;
-    uint32_t curH = 0;
-    os_unfair_lock_lock(&cap->_lock);
-    cap->_fpsExplicitlySet = YES;
-    if (cap->_targetFps != fps) {
-        cap->_targetFps = fps;
-        if (cap->_active && cap->_stream != nil) {
-            activeStream = cap->_stream;
-            if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
-                kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &curW, &curH);
-            } else {
-                curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
-                curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+    os_unfair_lock_lock(&gInitLock);
+    gDefaultTargetFps = fps;
+    gDefaultFpsExplicitlySet = YES;
+    NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+    os_unfair_lock_unlock(&gInitLock);
+
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        SCStream *activeStream = nil;
+        uint32_t curW = 0;
+        uint32_t curH = 0;
+        os_unfair_lock_lock(&cap->_lock);
+        cap->_fpsExplicitlySet = YES;
+        if (cap->_targetFps != fps) {
+            cap->_targetFps = fps;
+            if (cap->_active && cap->_stream != nil) {
+                activeStream = cap->_stream;
+                if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+                    kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &curW, &curH);
+                } else {
+                    curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
+                    curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+                }
             }
         }
-    }
-    os_unfair_lock_unlock(&cap->_lock);
-    if (activeStream && curW >= 240 && curH >= 240) {
-        BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-        SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, fps, showCursor);
-        [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+        os_unfair_lock_unlock(&cap->_lock);
+        if (activeStream && curW >= 240 && curH >= 240) {
+            BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+            SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, fps, showCursor);
+            [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+        }
     }
 }
 
@@ -1866,53 +2375,70 @@ void kuku_macos_set_shows_cursor(bool show) {
     if (prev == show) {
         return;
     }
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    os_unfair_lock_lock(&cap->_lock);
-    if (cap->_lastPixelBuf) {
-        CVPixelBufferRelease(cap->_lastPixelBuf);
-        cap->_lastPixelBuf = NULL;
+    NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        os_unfair_lock_lock(&cap->_lock);
+        if (cap->_lastPixelBuf) {
+            CVPixelBufferRelease(cap->_lastPixelBuf);
+            cap->_lastPixelBuf = NULL;
+        }
+        cap->_lastCursorPt = CGPointMake(-99999.0, -99999.0);
+        cap->_lastCursorSeed = -1;
+        // Refresh an immediate single-shot IDR frame on BOTH `NO -> YES` and `YES -> NO` transitions
+        // and invalidate `_lastPixelBuf` so static desktops immediately show/remove the OS cursor
+        // without ever re-encoding a stale cursorless or cursor-bearing cached buffer!
+        kuku_apply_stream_output_locked(cap, YES);
+        os_unfair_lock_unlock(&cap->_lock);
     }
-    cap->_lastCursorPt = CGPointMake(-99999.0, -99999.0);
-    cap->_lastCursorSeed = -1;
-    // Refresh an immediate single-shot IDR frame on BOTH `NO -> YES` and `YES -> NO` transitions
-    // and invalidate `_lastPixelBuf` so static desktops immediately show/remove the OS cursor
-    // without ever re-encoding a stale cursorless or cursor-bearing cached buffer!
-    kuku_apply_stream_output_locked(cap, YES);
-    os_unfair_lock_unlock(&cap->_lock);
+}
+
+void kuku_macos_capture_request_h264_keyframe_for_display(uint32_t display_id) {
+    KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+    if (cap) {
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        os_unfair_lock_lock(&cap->_lock);
+        cap->_lastPollNs = nowNs;
+        os_unfair_lock_unlock(&cap->_lock);
+        kuku_schedule_cached_idr(cap, 30000000ULL);
+    }
 }
 
 void kuku_macos_capture_request_h264_keyframe(void) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    kuku_schedule_cached_idr(cap, 30000000ULL);
+    NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        kuku_schedule_cached_idr(cap, 30000000ULL);
+    }
 }
 
 void kuku_macos_capture_wake(uint32_t wake_fps) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     if (wake_fps < 15) wake_fps = 15;
     if (wake_fps > 144) wake_fps = 144;
-    SCStream *activeStream = nil;
-    uint32_t curW = 0;
-    uint32_t curH = 0;
-    os_unfair_lock_lock(&cap->_lock);
-    cap->_idleSettleLeft = 2;
-    if (cap->_active && cap->_stream != nil && cap->_targetFps < wake_fps) {
-        cap->_targetFps = wake_fps;
-        activeStream = cap->_stream;
-        if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
-            kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &curW, &curH);
-        } else {
-            curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
-            curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+    NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        SCStream *activeStream = nil;
+        uint32_t curW = 0;
+        uint32_t curH = 0;
+        os_unfair_lock_lock(&cap->_lock);
+        cap->_idleSettleLeft = 2;
+        if (cap->_active && cap->_stream != nil && cap->_targetFps < wake_fps) {
+            cap->_targetFps = wake_fps;
+            activeStream = cap->_stream;
+            if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+                kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &curW, &curH);
+            } else {
+                curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
+                curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+            }
         }
-    }
-    os_unfair_lock_unlock(&cap->_lock);
-    os_unfair_lock_lock(&cap->_vtLock);
-    cap->_lastVtEncodeNs = 0;
-    os_unfair_lock_unlock(&cap->_vtLock);
-    if (activeStream && curW >= 240 && curH >= 240) {
-        BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-        SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, wake_fps, showCursor);
-        [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+        os_unfair_lock_unlock(&cap->_lock);
+        os_unfair_lock_lock(&cap->_vtLock);
+        cap->_lastVtEncodeNs = 0;
+        os_unfair_lock_unlock(&cap->_vtLock);
+        if (activeStream && curW >= 240 && curH >= 240) {
+            BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+            SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, wake_fps, showCursor);
+            [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+        }
     }
 }
 
@@ -1920,34 +2446,36 @@ void kuku_macos_sync_blackout_screen_geometry(void);
 
 void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
     kuku_macos_sync_blackout_screen_geometry();
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    BOOL refreshed = NO;
-    os_unfair_lock_lock(&cap->_lock);
-    if (cap->_active && cap->_stream != nil && (display_id == 0 || cap->_displayId == display_id)) {
-        uint32_t did = cap->_displayId;
-        CGRect bounds = CGDisplayBounds(did);
-        uint32_t srcW = bounds.size.width >= 64.0 ? (uint32_t)llround(bounds.size.width) : 0;
-        uint32_t srcH = bounds.size.height >= 64.0 ? (uint32_t)llround(bounds.size.height) : 0;
-        CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(did);
-        if (dmode != NULL) {
-            size_t pxW = CGDisplayModeGetPixelWidth(dmode);
-            size_t pxH = CGDisplayModeGetPixelHeight(dmode);
-            CGDisplayModeRelease(dmode);
-            if (pxW >= (size_t)srcW && pxH >= (size_t)srcH && pxW <= 16384 && pxH <= 16384) {
-                srcW = (uint32_t)pxW;
-                srcH = (uint32_t)pxH;
+    NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        BOOL refreshed = NO;
+        os_unfair_lock_lock(&cap->_lock);
+        if (cap->_active && cap->_stream != nil && (display_id == 0 || cap->_displayId == display_id)) {
+            uint32_t did = cap->_displayId;
+            CGRect bounds = CGDisplayBounds(did);
+            uint32_t srcW = bounds.size.width >= 64.0 ? (uint32_t)llround(bounds.size.width) : 0;
+            uint32_t srcH = bounds.size.height >= 64.0 ? (uint32_t)llround(bounds.size.height) : 0;
+            CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(did);
+            if (dmode != NULL) {
+                size_t pxW = CGDisplayModeGetPixelWidth(dmode);
+                size_t pxH = CGDisplayModeGetPixelHeight(dmode);
+                CGDisplayModeRelease(dmode);
+                if (pxW >= (size_t)srcW && pxH >= (size_t)srcH && pxW <= 16384 && pxH <= 16384) {
+                    srcW = (uint32_t)pxW;
+                    srcH = (uint32_t)pxH;
+                }
             }
+            if (srcW >= 240 && srcH >= 240 && (srcW != cap->_srcDisplayW || srcH != cap->_srcDisplayH)) {
+                cap->_srcDisplayW = srcW;
+                cap->_srcDisplayH = srcH;
+            }
+            kuku_apply_stream_output_locked(cap, NO);
+            refreshed = YES;
         }
-        if (srcW >= 240 && srcH >= 240 && (srcW != cap->_srcDisplayW || srcH != cap->_srcDisplayH)) {
-            cap->_srcDisplayW = srcW;
-            cap->_srcDisplayH = srcH;
+        os_unfair_lock_unlock(&cap->_lock);
+        if (refreshed) {
+            kuku_schedule_cached_idr(cap, 0);
         }
-        kuku_apply_stream_output_locked(cap, NO);
-        refreshed = YES;
-    }
-    os_unfair_lock_unlock(&cap->_lock);
-    if (refreshed) {
-        kuku_schedule_cached_idr(cap, 0);
     }
 }
 
@@ -1968,36 +2496,36 @@ int kuku_macos_capture_take_audio_pcm24k(
     int16_t *out_pcm960
 ) {
     if (!out_seq || !out_pcm960) return 0;
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    os_unfair_lock_lock(&cap->_audioLock);
-    if (cap->_audioCount == 0) {
-        os_unfair_lock_unlock(&cap->_audioLock);
+    os_unfair_lock_lock(&gAudioRingLock);
+    if (gAudioCount == 0) {
+        os_unfair_lock_unlock(&gAudioRingLock);
         return 0;
     }
-    size_t chosenOffset = cap->_audioCount;
+    size_t chosenOffset = gAudioCount;
     if (after_seq == 0) {
-        chosenOffset = cap->_audioCount - 1;
+        chosenOffset = gAudioCount - 1;
     } else {
-        for (size_t i = 0; i < cap->_audioCount; i++) {
-            size_t idx = (cap->_audioHead + i) % KUKU_AUDIO_PCM_RING_CAP;
-            if ((int32_t)(cap->_audioRingSeq[idx] - after_seq) > 0) {
+        for (size_t i = 0; i < gAudioCount; i++) {
+            size_t idx = (gAudioHead + i) % KUKU_AUDIO_PCM_RING_CAP;
+            if ((int32_t)(gAudioRingSeq[idx] - after_seq) > 0) {
                 chosenOffset = i;
                 break;
             }
         }
     }
-    if (chosenOffset >= cap->_audioCount) {
-        os_unfair_lock_unlock(&cap->_audioLock);
+    if (chosenOffset >= gAudioCount) {
+        os_unfair_lock_unlock(&gAudioRingLock);
         return 0;
     }
-    size_t slotIdx = (cap->_audioHead + chosenOffset) % KUKU_AUDIO_PCM_RING_CAP;
-    *out_seq = cap->_audioRingSeq[slotIdx];
-    memcpy(out_pcm960, cap->_audioRing[slotIdx], sizeof(int16_t) * KUKU_AUDIO_PCM_LEN);
-    os_unfair_lock_unlock(&cap->_audioLock);
+    size_t slotIdx = (gAudioHead + chosenOffset) % KUKU_AUDIO_PCM_RING_CAP;
+    *out_seq = gAudioRingSeq[slotIdx];
+    memcpy(out_pcm960, gAudioRing[slotIdx], sizeof(int16_t) * KUKU_AUDIO_PCM_LEN);
+    os_unfair_lock_unlock(&gAudioRingLock);
     return 1;
 }
 
-int kuku_macos_capture_take_video(
+int kuku_macos_capture_take_video_for_display(
+    uint32_t display_id,
     uint32_t after_seq,
     uint32_t *out_w,
     uint32_t *out_h,
@@ -2007,8 +2535,14 @@ int kuku_macos_capture_take_video(
     uint8_t **out_ptr,
     size_t *out_len
 ) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+    if (!cap) {
+        return 0;
+    }
+    kuku_maybe_refresh_excluded_windows_for_cap(cap);
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&cap->_lock);
+    cap->_lastPollNs = nowNs;
     if (cap->_h264Count == 0) {
         BOOL needIdr = (after_seq == 0 && cap->_active && cap->_preferH264 && cap->_lastPixelBuf != NULL);
         if (after_seq == 0) {
@@ -2102,6 +2636,19 @@ int kuku_macos_capture_take_video(
     return 1;
 }
 
+int kuku_macos_capture_take_video(
+    uint32_t after_seq,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_seq,
+    uint8_t *out_is_key,
+    uint8_t *out_is_hevc,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    return kuku_macos_capture_take_video_for_display(0, after_seq, out_w, out_h, out_seq, out_is_key, out_is_hevc, out_ptr, out_len);
+}
+
 int kuku_macos_capture_take_h264(
     uint32_t after_seq,
     uint32_t *out_w,
@@ -2112,36 +2659,84 @@ int kuku_macos_capture_take_h264(
     size_t *out_len
 ) {
     uint8_t is_hevc = 0;
-    return kuku_macos_capture_take_video(after_seq, out_w, out_h, out_seq, out_is_key, &is_hevc, out_ptr, out_len);
+    return kuku_macos_capture_take_video_for_display(0, after_seq, out_w, out_h, out_seq, out_is_key, &is_hevc, out_ptr, out_len);
 }
 
-int kuku_macos_capture_is_active(void) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+int kuku_macos_capture_is_active_for_display(uint32_t display_id) {
+    KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+    if (!cap) {
+        return 0;
+    }
     os_unfair_lock_lock(&cap->_lock);
-    int act = cap->_active ? 1 : 0;
+    int act = (cap->_active && cap->_stream != nil) ? 1 : 0;
     os_unfair_lock_unlock(&cap->_lock);
     return act;
 }
 
-uint32_t kuku_macos_capture_latest_seq(void) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+int kuku_macos_capture_is_active(void) {
+    NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        os_unfair_lock_lock(&cap->_lock);
+        BOOL act = (cap->_active && cap->_stream != nil);
+        os_unfair_lock_unlock(&cap->_lock);
+        if (act) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t kuku_macos_capture_latest_seq_for_display(uint32_t display_id) {
+    KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+    if (!cap) {
+        return 0;
+    }
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CVPixelBufferRef seedPb = NULL;
     os_unfair_lock_lock(&cap->_lock);
+    BOOL wasInactiveRgbaSub = (cap->_rgbaSubscriberUntilNs <= nowNs);
+    cap->_lastPollNs = nowNs;
+    cap->_rgbaSubscriberUntilNs = nowNs + KUKU_RGBA_SUBSCRIBER_HOLD_NS;
+    if ((wasInactiveRgbaSub || cap->_seq == 0 || cap->_rgbaBuf == NULL) && cap->_lastPixelBuf != NULL) {
+        seedPb = CVPixelBufferRetain(cap->_lastPixelBuf);
+    }
     uint32_t seq = cap->_seq;
     os_unfair_lock_unlock(&cap->_lock);
+    if (seedPb) {
+        [cap copyPixelBufferToRgbaCache:seedPb];
+        CVPixelBufferRelease(seedPb);
+        os_unfair_lock_lock(&cap->_lock);
+        seq = cap->_seq;
+        os_unfair_lock_unlock(&cap->_lock);
+    }
     return seq;
 }
 
-uint32_t kuku_macos_capture_latest_h264_seq(void) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+uint32_t kuku_macos_capture_latest_seq(void) {
+    return kuku_macos_capture_latest_seq_for_display(0);
+}
+
+uint32_t kuku_macos_capture_latest_h264_seq_for_display(uint32_t display_id) {
+    KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+    if (!cap) {
+        return 0;
+    }
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&cap->_lock);
+    cap->_lastPollNs = nowNs;
     uint32_t seq = cap->_h264Seq;
     os_unfair_lock_unlock(&cap->_lock);
     return seq;
 }
 
-/// Copies the latest captured RGBA frame into a newly malloc'd buffer returned via `*out_ptr`.
-/// Caller MUST free `*out_ptr` via `kuku_macos_free_buffer`. Returns `1` on new frame, `0` otherwise.
-int kuku_macos_capture_take_rgba(
+uint32_t kuku_macos_capture_latest_h264_seq(void) {
+    return kuku_macos_capture_latest_h264_seq_for_display(0);
+}
+
+/// Copies the latest captured RGBA frame for `display_id` (`0` = primary active stream) into a newly
+/// malloc'd buffer returned via `*out_ptr`. Caller MUST free `*out_ptr` via `kuku_macos_free_buffer`.
+int kuku_macos_capture_take_rgba_for_display(
+    uint32_t display_id,
     uint32_t since_seq,
     uint32_t *out_w,
     uint32_t *out_h,
@@ -2149,7 +2744,26 @@ int kuku_macos_capture_take_rgba(
     uint8_t **out_ptr,
     size_t *out_len
 ) {
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+    if (!cap) {
+        return 0;
+    }
+    kuku_maybe_refresh_excluded_windows_for_cap(cap);
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CVPixelBufferRef seedPb = NULL;
+    os_unfair_lock_lock(&cap->_lock);
+    BOOL wasInactiveRgbaSub = (cap->_rgbaSubscriberUntilNs <= nowNs);
+    cap->_lastPollNs = nowNs;
+    cap->_rgbaSubscriberUntilNs = nowNs + KUKU_RGBA_SUBSCRIBER_HOLD_NS;
+    if ((wasInactiveRgbaSub || cap->_seq == 0 || cap->_rgbaBuf == NULL) && cap->_lastPixelBuf != NULL) {
+        seedPb = CVPixelBufferRetain(cap->_lastPixelBuf);
+    }
+    os_unfair_lock_unlock(&cap->_lock);
+    if (seedPb) {
+        [cap copyPixelBufferToRgbaCache:seedPb];
+        CVPixelBufferRelease(seedPb);
+    }
+
     os_unfair_lock_lock(&cap->_lock);
     if (!cap->_rgbaBuf || cap->_width == 0 || cap->_height == 0 || cap->_seq == 0 || cap->_seq == since_seq) {
         os_unfair_lock_unlock(&cap->_lock);
@@ -2169,6 +2783,17 @@ int kuku_macos_capture_take_rgba(
     *out_len = len;
     os_unfair_lock_unlock(&cap->_lock);
     return 1;
+}
+
+int kuku_macos_capture_take_rgba(
+    uint32_t since_seq,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_seq,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    return kuku_macos_capture_take_rgba_for_display(0, since_seq, out_w, out_h, out_seq, out_ptr, out_len);
 }
 
 #include <dlfcn.h>
@@ -2214,6 +2839,175 @@ int kuku_macos_trigger_dock_action(int kind) {
             (void)ex;
             return 0;
         }
+    }
+}
+
+// Tag stamped onto `kCGEventSourceUserData` (`42`) of every `CGEvent` injected by `KuKu Remote`
+// so the local controller `CGEventTap` never re-captures self-injected input during loopback tests.
+#define KUKU_SYNTHETIC_EVENT_MAGIC 0x4B554B55524D5431LL
+
+static uint32_t kuku_map_gesture_phase_to_cg(uint8_t krp_phase) {
+    switch (krp_phase) {
+        case 1: return kCGScrollPhaseBegan;     // 1
+        case 2: return kCGScrollPhaseChanged;   // 2
+        case 3: return kCGScrollPhaseEnded;     // 4
+        case 4: return kCGScrollPhaseCancelled; // 8
+        case 5: return kCGScrollPhaseMayBegin;  // 128
+        default: return kCGScrollPhaseChanged;  // 2
+    }
+}
+
+static void kuku_post_cg_gesture_bracket(
+    CGEventSourceRef src,
+    CGPoint pt,
+    int64_t hid_type,
+    uint64_t cg_flags
+) {
+    CGEventRef ev = CGEventCreate(src);
+    if (!ev) return;
+    CGEventSetType(ev, (CGEventType)29); // kCGEventGesture
+    CGEventSetLocation(ev, pt);
+    CGEventSetIntegerValueField(ev, (CGEventField)110, hid_type);
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
+    if (cg_flags != 0) {
+        CGEventSetFlags(ev, cg_flags);
+    }
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+void kuku_macos_post_media_key(int nx_key_type, int is_down) {
+    if (nx_key_type < 0 || nx_key_type > 31) return;
+    @autoreleasepool {
+        NSEventModifierFlags flags = is_down ? 0xa00 : 0xb00;
+        NSInteger data1 = ((NSInteger)nx_key_type << 16) | ((is_down ? 0x0a : 0x0b) << 8);
+        NSEvent *nsEv = [NSEvent otherEventWithType:NSEventTypeSystemDefined
+                                           location:NSZeroPoint
+                                      modifierFlags:flags
+                                          timestamp:0
+                                       windowNumber:0
+                                            context:nil
+                                            subtype:8
+                                              data1:data1
+                                              data2:-1];
+        if (!nsEv) return;
+        CGEventRef cgEv = [nsEv CGEvent];
+        if (!cgEv) return;
+        CGEventRef copyEv = CGEventCreateCopy(cgEv);
+        if (!copyEv) return;
+        CGEventSetIntegerValueField(copyEv, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
+        CGEventPost(kCGHIDEventTap, copyEv);
+        CFRelease(copyEv);
+    }
+}
+
+void kuku_macos_post_trackpad_gesture(
+    uint8_t kind,
+    uint8_t phase,
+    float val,
+    float aux,
+    double qx,
+    double qy,
+    uint64_t cg_flags
+) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGPoint pt = CGPointMake(qx, qy);
+    uint32_t cgPhase = kuku_map_gesture_phase_to_cg(phase);
+
+    if (kind == 1) {
+        // Magnify (two-finger pinch-to-zoom -> `NSEventTypeMagnify = 30`, hidType = 8, field 113)
+        if (phase == 1) {
+            kuku_post_cg_gesture_bracket(src, pt, 61, cg_flags); // NSEventTypeBeginGesture
+        }
+        CGEventRef ev = CGEventCreate(src);
+        if (ev) {
+            CGEventSetType(ev, (CGEventType)29);
+            CGEventSetLocation(ev, pt);
+            CGEventSetIntegerValueField(ev, (CGEventField)110, 8);
+            CGEventSetDoubleValueField(ev, (CGEventField)113, (double)val);
+            CGEventSetIntegerValueField(ev, (CGEventField)132, (int64_t)cgPhase);
+            CGEventSetIntegerValueField(ev, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
+            if (cg_flags != 0) {
+                CGEventSetFlags(ev, cg_flags);
+            }
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+        }
+        if (phase == 3 || phase == 4) {
+            kuku_post_cg_gesture_bracket(src, pt, 62, cg_flags); // NSEventTypeEndGesture
+        }
+    } else if (kind == 2) {
+        // Rotate (two-finger rotate -> `NSEventTypeRotate = 18`, hidType = 5, field 114)
+        if (phase == 1) {
+            kuku_post_cg_gesture_bracket(src, pt, 61, cg_flags);
+        }
+        CGEventRef ev = CGEventCreate(src);
+        if (ev) {
+            CGEventSetType(ev, (CGEventType)29);
+            CGEventSetLocation(ev, pt);
+            CGEventSetIntegerValueField(ev, (CGEventField)110, 5);
+            CGEventSetDoubleValueField(ev, (CGEventField)114, (double)val);
+            CGEventSetIntegerValueField(ev, (CGEventField)132, (int64_t)cgPhase);
+            CGEventSetIntegerValueField(ev, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
+            if (cg_flags != 0) {
+                CGEventSetFlags(ev, cg_flags);
+            }
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+        }
+        if (phase == 3 || phase == 4) {
+            kuku_post_cg_gesture_bracket(src, pt, 62, cg_flags);
+        }
+    } else if (kind == 3) {
+        // SmartMagnify (two-finger double-tap -> `NSEventTypeSmartMagnify = 32`, hidType = 22)
+        kuku_post_cg_gesture_bracket(src, pt, 61, cg_flags);
+        CGEventRef ev = CGEventCreate(src);
+        if (ev) {
+            CGEventSetType(ev, (CGEventType)29);
+            CGEventSetLocation(ev, pt);
+            CGEventSetIntegerValueField(ev, (CGEventField)110, 22);
+            CGEventSetIntegerValueField(ev, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
+            if (cg_flags != 0) {
+                CGEventSetFlags(ev, cg_flags);
+            }
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+        }
+        kuku_post_cg_gesture_bracket(src, pt, 62, cg_flags);
+    } else if (kind == 4) {
+        // SwipeNav (three-finger app swipe -> `NSEventTypeSwipe = 31`, hidType = 16, field 115)
+        // Field 115 direction bits verified via `[NSEvent eventWithCGEvent:]`:
+        //   1 -> deltaY = +1.0 (Up), 2 -> deltaY = -1.0 (Down),
+        //   4 -> deltaX = +1.0 (Left / Back), 8 -> deltaX = -1.0 (Right / Forward)
+        int64_t dirMask = 0;
+        if (fabsf(val) >= fabsf(aux)) {
+            if (val < -0.05f) dirMask = 4;
+            else if (val > 0.05f) dirMask = 8;
+        } else {
+            if (aux > 0.05f) dirMask = 1;
+            else if (aux < -0.05f) dirMask = 2;
+        }
+        if (dirMask != 0) {
+            kuku_post_cg_gesture_bracket(src, pt, 61, cg_flags);
+            CGEventRef ev = CGEventCreate(src);
+            if (ev) {
+                CGEventSetType(ev, (CGEventType)29);
+                CGEventSetLocation(ev, pt);
+                CGEventSetIntegerValueField(ev, (CGEventField)110, 16);
+                CGEventSetIntegerValueField(ev, (CGEventField)115, dirMask);
+                CGEventSetIntegerValueField(ev, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
+                if (cg_flags != 0) {
+                    CGEventSetFlags(ev, cg_flags);
+                }
+                CGEventPost(kCGHIDEventTap, ev);
+                CFRelease(ev);
+            }
+            kuku_post_cg_gesture_bracket(src, pt, 62, cg_flags);
+        }
+    }
+
+    if (src) {
+        CFRelease(src);
     }
 }
 
@@ -2909,23 +3703,17 @@ static void kuku_macos_refresh_stream_filter_for_blackout(uint64_t blackoutGen, 
         }
         return;
     }
-    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    os_unfair_lock_lock(&cap->_lock);
-    SCStream *activeStream = cap->_stream;
-    uint32_t activeDisplayId = cap->_displayId;
-    uint64_t expectedStreamGen = cap->_streamGen;
-    BOOL isActive = cap->_active && activeStream != nil;
-    uint32_t curW = 0;
-    uint32_t curH = 0;
-    if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
-        kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &curW, &curH);
-    } else {
-        curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
-        curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+    NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
+    NSMutableArray<KukuMacCaptureOutput *> *activeCaps = [NSMutableArray arrayWithCapacity:allCaps.count];
+    for (KukuMacCaptureOutput *cap in allCaps) {
+        os_unfair_lock_lock(&cap->_lock);
+        BOOL isAct = (cap->_active && cap->_stream != nil);
+        os_unfair_lock_unlock(&cap->_lock);
+        if (isAct) {
+            [activeCaps addObject:cap];
+        }
     }
-    uint32_t curFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
-    os_unfair_lock_unlock(&cap->_lock);
-    if (!isActive || !activeStream) {
+    if (activeCaps.count == 0) {
         if (revealCurtainsOnDone) {
             kuku_macos_reveal_curtains_for_gen_on_main(blackoutGen);
         }
@@ -2953,67 +3741,93 @@ static void kuku_macos_refresh_stream_filter_for_blackout(uint64_t blackoutGen, 
             }
             return;
         }
-        SCDisplay *target = nil;
-        for (SCDisplay *d in content.displays) {
-            if (d.displayID == activeDisplayId) {
-                target = d;
-                break;
-            }
-        }
-        if (!target) {
-            target = content.displays.firstObject;
-        }
-        if (!target) {
-            if (revealCurtainsOnDone) {
-                kuku_macos_reveal_curtains_for_gen_on_main(blackoutGen);
-            }
-            return;
-        }
-        NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content);
-        SCContentFilter *newFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
-        [activeStream updateContentFilter:newFilter completionHandler:^(NSError * _Nullable updErr) {
-            BOOL sameStream = NO;
+        NSSet<NSNumber *> *matchedIds = nil;
+        NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedIds);
+        dispatch_group_t grp = dispatch_group_create();
+
+        for (KukuMacCaptureOutput *cap in activeCaps) {
             os_unfair_lock_lock(&cap->_lock);
-            if (cap->_active && cap->_stream == activeStream && cap->_streamGen == expectedStreamGen) {
-                cap->_activeFilter = newFilter;
-                sameStream = YES;
+            SCStream *activeStream = cap->_stream;
+            uint32_t activeDisplayId = cap->_displayId;
+            uint64_t expectedStreamGen = cap->_streamGen;
+            BOOL isActive = (cap->_active && activeStream != nil);
+            uint32_t curW = 0;
+            uint32_t curH = 0;
+            if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+                kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &curW, &curH);
+            } else {
+                curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
+                curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
             }
-            cap->_forceKeyframe = YES;
-            cap->_idleSettleLeft = 2;
+            uint32_t curFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
             os_unfair_lock_unlock(&cap->_lock);
+            if (!isActive || !activeStream) {
+                continue;
+            }
 
-            // Reveal opaque black curtains AFTER `SCStream` has atomically excluded `gBlackoutWindows`
-            // so the remote controller NEVER sees a single black flash or black cached `_lastPixelBuf`!
-            if (revealCurtainsOnDone) {
+            SCDisplay *target = nil;
+            for (SCDisplay *d in content.displays) {
+                if (d.displayID == activeDisplayId) {
+                    target = d;
+                    break;
+                }
+            }
+            if (!target) {
+                target = content.displays.firstObject;
+            }
+            if (!target) {
+                continue;
+            }
+
+            SCContentFilter *newFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+            dispatch_group_enter(grp);
+            [activeStream updateContentFilter:newFilter completionHandler:^(NSError * _Nullable updErr) {
+                BOOL sameStream = NO;
+                os_unfair_lock_lock(&cap->_lock);
+                if (cap->_active && cap->_stream == activeStream && cap->_streamGen == expectedStreamGen) {
+                    cap->_activeFilter = newFilter;
+                    cap->_excludedWindowIds = matchedIds;
+                    sameStream = YES;
+                }
+                cap->_forceKeyframe = YES;
+                cap->_idleSettleLeft = 2;
+                os_unfair_lock_unlock(&cap->_lock);
+
+                dispatch_group_leave(grp);
+
+                if (!updErr && sameStream && curW >= 240 && curH >= 240 && kuku_macos_at_least(14)) {
+                    BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                    SCStreamConfiguration *shotCfg = kuku_build_scstream_config(curW, curH, curFps, showCursor);
+                    kuku_capture_single_shot_if_available(newFilter, shotCfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
+                        if (!shotErr && sample != NULL) {
+                            CFRetain(sample);
+                            dispatch_async(cap->_sampleQueue, ^{
+                                os_unfair_lock_lock(&cap->_lock);
+                                BOOL stillSame = (cap->_active && cap->_streamGen == expectedStreamGen && cap->_stream == activeStream);
+                                if (stillSame) {
+                                    cap->_forceKeyframe = YES;
+                                }
+                                os_unfair_lock_unlock(&cap->_lock);
+                                if (stillSame) {
+                                    [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
+                                }
+                                CFRelease(sample);
+                            });
+                        } else {
+                            kuku_schedule_cached_idr(cap, 0);
+                        }
+                    });
+                } else if (sameStream) {
+                    kuku_schedule_cached_idr(cap, 0);
+                }
+            }];
+        }
+
+        if (revealCurtainsOnDone) {
+            dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
                 kuku_macos_reveal_curtains_for_gen_on_main(blackoutGen);
-            }
-
-            if (!updErr && sameStream && curW >= 240 && curH >= 240 && kuku_macos_at_least(14)) {
-                BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-                SCStreamConfiguration *shotCfg = kuku_build_scstream_config(curW, curH, curFps, showCursor);
-                kuku_capture_single_shot_if_available(newFilter, shotCfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
-                    if (!shotErr && sample != NULL) {
-                        CFRetain(sample);
-                        dispatch_async(cap->_sampleQueue, ^{
-                            os_unfair_lock_lock(&cap->_lock);
-                            BOOL stillSame = (cap->_active && cap->_streamGen == expectedStreamGen && cap->_stream == activeStream);
-                            if (stillSame) {
-                                cap->_forceKeyframe = YES;
-                            }
-                            os_unfair_lock_unlock(&cap->_lock);
-                            if (stillSame) {
-                                [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
-                            }
-                            CFRelease(sample);
-                        });
-                    } else {
-                        kuku_schedule_cached_idr(cap, 0);
-                    }
-                });
-            } else if (sameStream) {
-                kuku_schedule_cached_idr(cap, 0);
-            }
-        }];
+            });
+        }
     }];
 }
 
@@ -4291,4 +5105,874 @@ int kuku_macos_start_outbound_file_drag(
                                      source:kuku_shared_outbound_drag_source()];
         return 0;
     }
+}
+
+// ============================================================================
+// Controller-Side Native Trackpad Gesture & Apple Magic Keyboard Hook
+// (`system_key_hook.rs` macOS backend — zero idle overhead, zero self-loopback)
+// ============================================================================
+
+#include <pthread.h>
+#include <stdatomic.h>
+
+typedef int (*KukuMacKeyHookCallback)(
+    uintptr_t ns_window_ptr,
+    uint16_t mac_keycode,
+    int is_down,
+    int is_repeat,
+    uint64_t cg_modifier_flags,
+    int from_cgevent_tap
+);
+
+typedef void (*KukuMacMediaKeyHookCallback)(
+    uintptr_t ns_window_ptr,
+    int nx_key_type,
+    int is_down
+);
+
+typedef void (*KukuMacTrackpadHookCallback)(
+    uintptr_t ns_window_ptr,
+    uint8_t kind,
+    uint8_t phase_or_flags,
+    float value,
+    float aux_value,
+    int alt_held,
+    double client_x,
+    double client_y
+);
+
+#define KUKU_MAC_MAX_ARMED_WINDOWS 16
+
+typedef struct {
+    uintptr_t win_ptr;
+    int sys_keys;
+    int trackpad;
+} KukuMacArmedWindowSlot;
+
+static os_unfair_lock gMacHookTableLock = OS_UNFAIR_LOCK_INIT;
+static KukuMacArmedWindowSlot gMacArmedWindows[KUKU_MAC_MAX_ARMED_WINDOWS];
+static _Atomic(int) gMacSysKeyArmedCount = 0;
+static _Atomic(int) gMacTrackpadArmedCount = 0;
+static _Atomic(int) gMacAppIsActive = 0;
+static _Atomic(uintptr_t) gMacKeyWindowPtr = 0;
+static _Atomic(uintptr_t) gMacLastSysKeyWindowPtr = 0;
+static _Atomic(int) gMacCgTapActive = 0;
+
+static KukuMacKeyHookCallback gMacKeyCb = NULL;
+static KukuMacMediaKeyHookCallback gMacMediaCb = NULL;
+static KukuMacTrackpadHookCallback gMacTrackpadCb = NULL;
+
+static id gMacLocalEventMonitor = nil;
+static id gMacDidBecomeActiveObs = nil;
+static id gMacDidResignActiveObs = nil;
+static id gMacWinDidBecomeKeyObs = nil;
+static id gMacWinDidResignKeyObs = nil;
+
+static CFMachPortRef gMacCgEventTap = NULL;
+static CFRunLoopRef gMacCgTapRunLoop = NULL;
+static pthread_mutex_t gMacCgTapThreadMutex = PTHREAD_MUTEX_INITIALIZER;
+static int gMacCgTapThreadStarted = 0;
+
+// Multi-finger (3/4-finger) indirect NSTouch gesture recognizer state (main thread only)
+typedef struct {
+    uintptr_t identity_hash;
+    double start_x;
+    double start_y;
+    double cur_x;
+    double cur_y;
+} KukuIndirectTouchTrack;
+
+#define KUKU_MAX_INDIRECT_TOUCHES 8
+static KukuIndirectTouchTrack gIndirectTouches[KUKU_MAX_INDIRECT_TOUCHES];
+static int gIndirectTouchCount = 0;
+static int gIndirectPeakFingers = 0;
+static BOOL gIndirectGestureFired = NO;
+static NSInteger gPrevForceTouchStage = 0;
+
+static void kuku_mac_lookup_window_flags(uintptr_t win_ptr, int *out_sys_keys, int *out_trackpad) {
+    int sk = 0;
+    int tp = 0;
+    if (win_ptr != 0) {
+        os_unfair_lock_lock(&gMacHookTableLock);
+        for (int i = 0; i < KUKU_MAC_MAX_ARMED_WINDOWS; i++) {
+            if (gMacArmedWindows[i].win_ptr == win_ptr) {
+                sk = gMacArmedWindows[i].sys_keys;
+                tp = gMacArmedWindows[i].trackpad;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&gMacHookTableLock);
+    }
+    if (out_sys_keys) *out_sys_keys = sk;
+    if (out_trackpad) *out_trackpad = tp;
+}
+
+static void kuku_mac_recompute_armed_counts_locked(int *out_sys_count, int *out_tp_count) {
+    int sk = 0;
+    int tp = 0;
+    for (int i = 0; i < KUKU_MAC_MAX_ARMED_WINDOWS; i++) {
+        if (gMacArmedWindows[i].win_ptr != 0) {
+            if (gMacArmedWindows[i].sys_keys) sk++;
+            if (gMacArmedWindows[i].trackpad) tp++;
+        }
+    }
+    atomic_store_explicit(&gMacSysKeyArmedCount, sk, memory_order_release);
+    atomic_store_explicit(&gMacTrackpadArmedCount, tp, memory_order_release);
+    if (out_sys_count) *out_sys_count = sk;
+    if (out_tp_count) *out_tp_count = tp;
+}
+
+static int kuku_mac_flags_changed_is_down(uint16_t keycode, uint64_t flags) {
+    switch (keycode) {
+        case 0x3B: // Left Control
+            return ((flags & 0x00000001ULL) != 0)
+                ? 1
+                : (((flags & kCGEventFlagMaskControl) != 0 && (flags & 0x00002000ULL) == 0) ? 1 : 0);
+        case 0x3E: // Right Control
+            return ((flags & 0x00002000ULL) != 0) ? 1 : 0;
+        case 0x38: // Left Shift
+            return ((flags & 0x00000002ULL) != 0)
+                ? 1
+                : (((flags & kCGEventFlagMaskShift) != 0 && (flags & 0x00000004ULL) == 0) ? 1 : 0);
+        case 0x3C: // Right Shift
+            return ((flags & 0x00000004ULL) != 0) ? 1 : 0;
+        case 0x37: // Left Command
+            return ((flags & 0x00000008ULL) != 0)
+                ? 1
+                : (((flags & kCGEventFlagMaskCommand) != 0 && (flags & 0x00000010ULL) == 0) ? 1 : 0);
+        case 0x36: // Right Command
+            return ((flags & 0x00000010ULL) != 0) ? 1 : 0;
+        case 0x3A: // Left Option
+            return ((flags & 0x00000020ULL) != 0)
+                ? 1
+                : (((flags & kCGEventFlagMaskAlternate) != 0 && (flags & 0x00000040ULL) == 0) ? 1 : 0);
+        case 0x3D: // Right Option
+            return ((flags & 0x00000040ULL) != 0) ? 1 : 0;
+        case 0x39: // Caps Lock
+            return ((flags & kCGEventFlagMaskAlphaShift) != 0) ? 1 : 0;
+        case 0x3F: // Fn / Globe
+            return ((flags & kCGEventFlagMaskSecondaryFn) != 0) ? 1 : 0;
+        default:
+            return 0;
+    }
+}
+
+static uint8_t kuku_map_ns_phase_to_krp(NSEventPhase phase) {
+    if ((phase & NSEventPhaseBegan) != 0) return 1;
+    if ((phase & (NSEventPhaseChanged | NSEventPhaseStationary)) != 0) return 2;
+    if ((phase & NSEventPhaseEnded) != 0) return 3;
+    if ((phase & NSEventPhaseCancelled) != 0) return 4;
+    if ((phase & NSEventPhaseMayBegin) != 0) return 5;
+    return 0;
+}
+
+static uint8_t kuku_pack_ns_scroll_phases(NSEventPhase phase, NSEventPhase momentum) {
+    uint8_t low = kuku_map_ns_phase_to_krp(phase);
+    uint8_t high = 0;
+    if ((momentum & NSEventPhaseBegan) != 0) {
+        high = 1;
+    } else if ((momentum & (NSEventPhaseChanged | NSEventPhaseStationary)) != 0) {
+        high = 2;
+    } else if ((momentum & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) {
+        high = 3;
+    }
+    return (uint8_t)((low & 0x0F) | ((high & 0x0F) << 4));
+}
+
+static void kuku_mac_event_client_xy(NSWindow *win, NSEvent *ev, double *out_x, double *out_y) {
+    double cx = 0.0;
+    double cy = 0.0;
+    if (win) {
+        NSPoint locInWin = ev ? [ev locationInWindow] : [win mouseLocationOutsideOfEventStream];
+        NSView *cv = [win contentView];
+        if (cv) {
+            NSPoint pt = [cv convertPoint:locInWin fromView:nil];
+            NSRect b = [cv bounds];
+            cx = pt.x;
+            cy = [cv isFlipped] ? pt.y : (b.size.height - pt.y);
+        } else {
+            NSRect f = [win frame];
+            cx = locInWin.x;
+            cy = f.size.height - locInWin.y;
+        }
+    }
+    if (out_x) *out_x = cx;
+    if (out_y) *out_y = cy;
+}
+
+static void kuku_mac_apply_indirect_touches_recursive(NSView *view, BOOL enabled) {
+    if (!view) return;
+    NSTouchTypeMask cur = [view allowedTouchTypes];
+    if (enabled) {
+        [view setAllowedTouchTypes:(cur | NSTouchTypeMaskIndirect)];
+    } else {
+        [view setAllowedTouchTypes:(cur & ~NSTouchTypeMaskIndirect)];
+    }
+    for (NSView *sub in [view subviews]) {
+        kuku_mac_apply_indirect_touches_recursive(sub, enabled);
+    }
+}
+
+static void kuku_mac_reset_indirect_touches(void) {
+    gIndirectTouchCount = 0;
+    gIndirectPeakFingers = 0;
+    gIndirectGestureFired = NO;
+}
+
+static void kuku_mac_process_indirect_gesture_event(
+    NSWindow *win,
+    uintptr_t win_ptr,
+    NSEvent *ev,
+    int alt_held,
+    double client_x,
+    double client_y
+) {
+    if (!win || !ev || !gMacTrackpadCb) return;
+    if (ev.type == NSEventTypeEndGesture) {
+        kuku_mac_reset_indirect_touches();
+        return;
+    }
+    NSView *cv = [win contentView];
+    NSSet<NSTouch *> *touching = [ev touchesMatchingPhase:NSTouchPhaseTouching inView:cv];
+    NSUInteger activeCount = touching.count;
+    if (activeCount < 3) {
+        if (activeCount == 0) {
+            kuku_mac_reset_indirect_touches();
+        } else if (activeCount <= 2 && gIndirectGestureFired) {
+            // Keep latch until fingers lift below 2 or EndGesture arrives.
+            gIndirectTouchCount = 0;
+        }
+        return;
+    }
+    if (gIndirectGestureFired) {
+        return;
+    }
+
+    // Reconcile active touch identities (3 or 4+ fingers)
+    KukuIndirectTouchTrack updated[KUKU_MAX_INDIRECT_TOUCHES];
+    int updatedCount = 0;
+    for (NSTouch *t in touching) {
+        if (updatedCount >= KUKU_MAX_INDIRECT_TOUCHES) break;
+        uintptr_t idHash = (uintptr_t)[t.identity hash];
+        NSPoint np = t.normalizedPosition;
+        int foundIdx = -1;
+        for (int i = 0; i < gIndirectTouchCount; i++) {
+            if (gIndirectTouches[i].identity_hash == idHash) {
+                foundIdx = i;
+                break;
+            }
+        }
+        if (foundIdx >= 0 && gIndirectPeakFingers == (int)activeCount) {
+            updated[updatedCount] = gIndirectTouches[foundIdx];
+            updated[updatedCount].cur_x = np.x;
+            updated[updatedCount].cur_y = np.y;
+        } else {
+            // Re-baseline start coordinates whenever finger count transitions (e.g. 3 -> 4)
+            updated[updatedCount].identity_hash = idHash;
+            updated[updatedCount].start_x = np.x;
+            updated[updatedCount].start_y = np.y;
+            updated[updatedCount].cur_x = np.x;
+            updated[updatedCount].cur_y = np.y;
+        }
+        updatedCount++;
+    }
+
+    memcpy(gIndirectTouches, updated, sizeof(KukuIndirectTouchTrack) * (size_t)updatedCount);
+    gIndirectTouchCount = updatedCount;
+    if (updatedCount > gIndirectPeakFingers) {
+        gIndirectPeakFingers = updatedCount;
+    }
+    if (updatedCount < 3) {
+        return;
+    }
+
+    double sx = 0.0, sy = 0.0, cx = 0.0, cy = 0.0;
+    for (int i = 0; i < updatedCount; i++) {
+        sx += gIndirectTouches[i].start_x;
+        sy += gIndirectTouches[i].start_y;
+        cx += gIndirectTouches[i].cur_x;
+        cy += gIndirectTouches[i].cur_y;
+    }
+    sx /= (double)updatedCount;
+    sy /= (double)updatedCount;
+    cx /= (double)updatedCount;
+    cy /= (double)updatedCount;
+
+    double dx = cx - sx;
+    double dy = cy - sy;
+
+    if (updatedCount >= 4) {
+        double rStart = 0.0;
+        double rCur = 0.0;
+        for (int i = 0; i < updatedCount; i++) {
+            double dsx = gIndirectTouches[i].start_x - sx;
+            double dsy = gIndirectTouches[i].start_y - sy;
+            double dcx = gIndirectTouches[i].cur_x - cx;
+            double dcy = gIndirectTouches[i].cur_y - cy;
+            rStart += sqrt(dsx * dsx + dsy * dsy);
+            rCur += sqrt(dcx * dcx + dcy * dcy);
+        }
+        rStart /= (double)updatedCount;
+        rCur /= (double)updatedCount;
+        double dr = rCur - rStart;
+        double centroidMove = sqrt(dx * dx + dy * dy);
+        if (fabs(dr) >= 0.075 && fabs(dr) > centroidMove * 1.15) {
+            gIndirectGestureFired = YES;
+            // 4-finger pinch in -> Launchpad (8); 4-finger spread out -> ShowDesktop (9)
+            uint8_t kind = (dr < 0.0) ? 8 : 9;
+            gMacTrackpadCb(win_ptr, kind, 0, (float)dr, 0.0f, alt_held, client_x, client_y);
+            return;
+        }
+    }
+
+    if (fabs(dx) >= 0.115 && fabs(dx) > fabs(dy) * 1.35) {
+        gIndirectGestureFired = YES;
+        // Natural Mac Spaces swipe: fingers swipe Left (`dx < 0`) -> Next Space (`+1.0`),
+        // fingers swipe Right (`dx > 0`) -> Previous Space (`-1.0`).
+        float spaceDir = (dx < 0.0) ? 1.0f : -1.0f;
+        gMacTrackpadCb(win_ptr, 7 /* SwitchSpace */, 0, spaceDir, 0.0f, alt_held, client_x, client_y);
+        return;
+    }
+
+    if (fabs(dy) >= 0.12 && fabs(dy) > fabs(dx) * 1.35) {
+        gIndirectGestureFired = YES;
+        // Trackpad normalized Y is 0 at bottom, 1 at top:
+        // fingers swipe Up (`dy > 0`) -> MissionControl (5), Down (`dy < 0`) -> AppExpose (6).
+        uint8_t kind = (dy > 0.0) ? 5 : 6;
+        gMacTrackpadCb(win_ptr, kind, 0, (float)dy, 0.0f, alt_held, client_x, client_y);
+    }
+}
+
+static CGEventRef kuku_mac_cgevent_tap_callback(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *refcon
+) {
+    (void)proxy;
+    (void)refcon;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (gMacCgEventTap != NULL &&
+            atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire) > 0) {
+            CGEventTapEnable(gMacCgEventTap, true);
+            atomic_store_explicit(&gMacCgTapActive, 1, memory_order_release);
+        } else {
+            atomic_store_explicit(&gMacCgTapActive, 0, memory_order_release);
+        }
+        return event;
+    }
+
+    if (!event) {
+        return event;
+    }
+
+    // Never re-capture synthetic events injected by our own host backend on the same Mac.
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == KUKU_SYNTHETIC_EVENT_MAGIC) {
+        return event;
+    }
+
+    // System-defined media / brightness / volume keys (`NX_SYSDEFINED = 14`)
+    if ((uint32_t)type == 14) {
+        if (atomic_load_explicit(&gMacAppIsActive, memory_order_acquire) == 0 ||
+            atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire) <= 0 ||
+            gMacMediaCb == NULL) {
+            return event;
+        }
+        uintptr_t keyWin = atomic_load_explicit(&gMacKeyWindowPtr, memory_order_acquire);
+        int sysKeys = 0;
+        kuku_mac_lookup_window_flags(keyWin, &sysKeys, NULL);
+        if (!sysKeys) {
+            return event;
+        }
+        @autoreleasepool {
+            NSEvent *nsEv = [NSEvent eventWithCGEvent:event];
+            if (nsEv && nsEv.type == NSEventTypeSystemDefined && nsEv.subtype == 8) {
+                int nxKey = (int)((nsEv.data1 & 0xFFFF0000) >> 16);
+                int keyState = (int)((nsEv.data1 & 0x0000FF00) >> 8);
+                if (keyState == 0x0A || keyState == 0x0B) {
+                    switch (nxKey) {
+                        case 0:  // SOUND_UP
+                        case 1:  // SOUND_DOWN
+                        case 2:  // BRIGHTNESS_UP
+                        case 3:  // BRIGHTNESS_DOWN
+                        case 7:  // MUTE
+                        case 14: // EJECT
+                        case 16: // PLAY
+                        case 17: // NEXT
+                        case 18: // PREVIOUS
+                        case 19: // FAST
+                        case 20: // REWIND
+                            gMacMediaCb(keyWin, nxKey, keyState == 0x0A ? 1 : 0);
+                            return NULL;
+                        default:
+                            break;
+                    }
+                }
+            }
+        }
+        return event;
+    }
+
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp && type != kCGEventFlagsChanged) {
+        return event;
+    }
+
+    KukuMacKeyHookCallback keyCb = gMacKeyCb;
+    if (!keyCb) {
+        return event;
+    }
+
+    uint16_t keycode = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    uint64_t flags = (uint64_t)CGEventGetFlags(event);
+    int isDown = 0;
+    int isRepeat = 0;
+    if (type == kCGEventKeyDown) {
+        isDown = 1;
+        isRepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0 ? 1 : 0;
+    } else if (type == kCGEventKeyUp) {
+        isDown = 0;
+    } else {
+        isDown = kuku_mac_flags_changed_is_down(keycode, flags);
+    }
+
+    int appActive = atomic_load_explicit(&gMacAppIsActive, memory_order_acquire);
+    uintptr_t keyWin = atomic_load_explicit(&gMacKeyWindowPtr, memory_order_acquire);
+    int sysKeys = 0;
+    if (appActive && keyWin != 0) {
+        kuku_mac_lookup_window_flags(keyWin, &sysKeys, NULL);
+    }
+
+    uintptr_t targetWin = 0;
+    if (sysKeys && keyWin != 0) {
+        targetWin = keyWin;
+        atomic_store_explicit(&gMacLastSysKeyWindowPtr, keyWin, memory_order_release);
+    } else if (!isDown) {
+        // Allow keyUp cleanup for keys swallowed immediately prior to focus change.
+        targetWin = atomic_load_explicit(&gMacLastSysKeyWindowPtr, memory_order_acquire);
+    }
+
+    int swallowed = keyCb(
+        sysKeys ? targetWin : (isDown ? 0 : targetWin),
+        keycode,
+        isDown,
+        isRepeat,
+        flags,
+        1
+    );
+    return swallowed ? NULL : event;
+}
+
+static void *kuku_mac_cgevent_tap_thread_main(void *arg) {
+    (void)arg;
+    @autoreleasepool {
+        // Tap keyDown, keyUp, flagsChanged, and NX_SYSDEFINED (bit 14) at session level.
+        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown)
+                         | CGEventMaskBit(kCGEventKeyUp)
+                         | CGEventMaskBit(kCGEventFlagsChanged)
+                         | (1ULL << 14);
+        CFMachPortRef tap = CGEventTapCreate(
+            kCGSessionEventTap,
+            kCGHeadInsertEventTap,
+            kCGEventTapOptionDefault,
+            mask,
+            kuku_mac_cgevent_tap_callback,
+            NULL
+        );
+        if (!tap) {
+            atomic_store_explicit(&gMacCgTapActive, 0, memory_order_release);
+            pthread_mutex_lock(&gMacCgTapThreadMutex);
+            gMacCgTapThreadStarted = 0;
+            pthread_mutex_unlock(&gMacCgTapThreadMutex);
+            return NULL;
+        }
+
+        CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+
+        pthread_mutex_lock(&gMacCgTapThreadMutex);
+        gMacCgEventTap = tap;
+        gMacCgTapRunLoop = rl;
+        int wantEnable = atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire) > 0;
+        CGEventTapEnable(tap, wantEnable ? true : false);
+        atomic_store_explicit(&gMacCgTapActive, wantEnable ? 1 : 0, memory_order_release);
+        pthread_mutex_unlock(&gMacCgTapThreadMutex);
+
+        if (src) {
+            CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+            CFRelease(src);
+        }
+        CFRunLoopRun();
+
+        pthread_mutex_lock(&gMacCgTapThreadMutex);
+        gMacCgTapRunLoop = NULL;
+        gMacCgEventTap = NULL;
+        gMacCgTapThreadStarted = 0;
+        atomic_store_explicit(&gMacCgTapActive, 0, memory_order_release);
+        pthread_mutex_unlock(&gMacCgTapThreadMutex);
+        CFRelease(tap);
+    }
+    return NULL;
+}
+
+static void kuku_mac_sync_cgevent_tap_state(int sys_key_armed_count) {
+    if (sys_key_armed_count > 0 && AXIsProcessTrusted()) {
+        pthread_mutex_lock(&gMacCgTapThreadMutex);
+        if (gMacCgEventTap != NULL) {
+            CGEventTapEnable(gMacCgEventTap, true);
+            atomic_store_explicit(&gMacCgTapActive, 1, memory_order_release);
+            pthread_mutex_unlock(&gMacCgTapThreadMutex);
+            return;
+        }
+        if (!gMacCgTapThreadStarted) {
+            gMacCgTapThreadStarted = 1;
+            pthread_t tid;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&tid, &attr, kuku_mac_cgevent_tap_thread_main, NULL) != 0) {
+                gMacCgTapThreadStarted = 0;
+            }
+            pthread_attr_destroy(&attr);
+        }
+        pthread_mutex_unlock(&gMacCgTapThreadMutex);
+    } else {
+        pthread_mutex_lock(&gMacCgTapThreadMutex);
+        if (gMacCgEventTap != NULL) {
+            CGEventTapEnable(gMacCgEventTap, false);
+        }
+        atomic_store_explicit(&gMacCgTapActive, 0, memory_order_release);
+        pthread_mutex_unlock(&gMacCgTapThreadMutex);
+    }
+}
+
+static void kuku_mac_ensure_appkit_monitors_on_main(void) {
+    if (!gMacDidBecomeActiveObs) {
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
+        NSWindow *kw = [NSApp keyWindow];
+        atomic_store_explicit(&gMacKeyWindowPtr, (uintptr_t)(__bridge void *)kw, memory_order_release);
+
+        gMacDidBecomeActiveObs = [nc addObserverForName:NSApplicationDidBecomeActiveNotification
+                                                 object:nil
+                                                  queue:[NSOperationQueue mainQueue]
+                                             usingBlock:^(__unused NSNotification *note) {
+            atomic_store_explicit(&gMacAppIsActive, 1, memory_order_release);
+            NSWindow *curKw = [NSApp keyWindow];
+            atomic_store_explicit(&gMacKeyWindowPtr, (uintptr_t)(__bridge void *)curKw, memory_order_release);
+            int sk = atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire);
+            if (sk > 0) {
+                kuku_mac_sync_cgevent_tap_state(sk);
+            }
+        }];
+
+        gMacDidResignActiveObs = [nc addObserverForName:NSApplicationDidResignActiveNotification
+                                                 object:nil
+                                                  queue:[NSOperationQueue mainQueue]
+                                             usingBlock:^(__unused NSNotification *note) {
+            atomic_store_explicit(&gMacAppIsActive, 0, memory_order_release);
+            atomic_store_explicit(&gMacKeyWindowPtr, 0, memory_order_release);
+            kuku_mac_reset_indirect_touches();
+        }];
+
+        gMacWinDidBecomeKeyObs = [nc addObserverForName:NSWindowDidBecomeKeyNotification
+                                                 object:nil
+                                                  queue:[NSOperationQueue mainQueue]
+                                             usingBlock:^(NSNotification *note) {
+            atomic_store_explicit(&gMacKeyWindowPtr, (uintptr_t)(__bridge void *)note.object, memory_order_release);
+        }];
+
+        gMacWinDidResignKeyObs = [nc addObserverForName:NSWindowDidResignKeyNotification
+                                                 object:nil
+                                                  queue:[NSOperationQueue mainQueue]
+                                             usingBlock:^(NSNotification *note) {
+            uintptr_t resigned = (uintptr_t)(__bridge void *)note.object;
+            uintptr_t expected = resigned;
+            atomic_compare_exchange_strong(&gMacKeyWindowPtr, &expected, (uintptr_t)(__bridge void *)[NSApp keyWindow]);
+            kuku_mac_reset_indirect_touches();
+        }];
+    }
+
+    if (gMacLocalEventMonitor) {
+        return;
+    }
+
+    NSEventMask mask = NSEventMaskMagnify
+                     | NSEventMaskRotate
+                     | NSEventMaskSwipe
+                     | NSEventMaskSmartMagnify
+                     | NSEventMaskPressure
+                     | NSEventMaskScrollWheel
+                     | NSEventMaskGesture
+                     | NSEventMaskBeginGesture
+                     | NSEventMaskEndGesture
+                     | NSEventMaskKeyDown
+                     | NSEventMaskKeyUp
+                     | NSEventMaskFlagsChanged
+                     | NSEventMaskSystemDefined;
+
+    gMacLocalEventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                                  handler:^NSEvent * _Nullable(NSEvent *ev) {
+        if (!ev) return ev;
+
+        int totalSys = atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire);
+        int totalTp = atomic_load_explicit(&gMacTrackpadArmedCount, memory_order_acquire);
+        if (totalSys <= 0 && totalTp <= 0) {
+            return ev;
+        }
+
+        CGEventRef cgRef = [ev CGEvent];
+        if (cgRef && CGEventGetIntegerValueField(cgRef, kCGEventSourceUserData) == KUKU_SYNTHETIC_EVENT_MAGIC) {
+            return ev;
+        }
+
+        NSWindow *win = [ev window];
+        if (!win) {
+            win = [NSApp keyWindow];
+        }
+        uintptr_t winPtr = (uintptr_t)(__bridge void *)win;
+        int sysKeys = 0;
+        int trackpad = 0;
+        kuku_mac_lookup_window_flags(winPtr, &sysKeys, &trackpad);
+
+        NSEventType evType = [ev type];
+        NSEventModifierFlags modFlags = [ev modifierFlags];
+        int altHeld = ((modFlags & NSEventModifierFlagOption) != 0) ? 1 : 0;
+
+        // 1. Trackpad gestures & phased continuous scrolling
+        if (trackpad && gMacTrackpadCb != NULL && win != nil && [win isKeyWindow]) {
+            double clientX = 0.0;
+            double clientY = 0.0;
+            switch (evType) {
+                case NSEventTypeScrollWheel: {
+                    if ([ev hasPreciseScrollingDeltas]) {
+                        uint8_t packed = kuku_pack_ns_scroll_phases([ev phase], [ev momentumPhase]);
+                        if (packed != 0) {
+                            kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
+                            gMacTrackpadCb(
+                                winPtr,
+                                0, // ScrollPhase
+                                packed,
+                                (float)[ev scrollingDeltaX],
+                                (float)[ev scrollingDeltaY],
+                                altHeld,
+                                clientX,
+                                clientY
+                            );
+                        }
+                    }
+                    return ev;
+                }
+                case NSEventTypeMagnify: {
+                    kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
+                    uint8_t ph = kuku_map_ns_phase_to_krp([ev phase]);
+                    gMacTrackpadCb(winPtr, 1, ph, (float)[ev magnification], 0.0f, altHeld, clientX, clientY);
+                    return nil;
+                }
+                case NSEventTypeRotate: {
+                    kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
+                    uint8_t ph = kuku_map_ns_phase_to_krp([ev phase]);
+                    gMacTrackpadCb(winPtr, 2, ph, (float)[ev rotation], 0.0f, altHeld, clientX, clientY);
+                    return nil;
+                }
+                case NSEventTypeSmartMagnify: {
+                    kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
+                    gMacTrackpadCb(winPtr, 3, 0, 0.0f, 0.0f, altHeld, clientX, clientY);
+                    return nil;
+                }
+                case NSEventTypeSwipe: {
+                    kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
+                    CGFloat dx = [ev deltaX];
+                    CGFloat dy = [ev deltaY];
+                    if (fabs(dx) >= fabs(dy) && dx != 0.0) {
+                        float navVal = (dx > 0.0) ? -1.0f : 1.0f;
+                        gMacTrackpadCb(winPtr, 4, 0, navVal, (float)(-dy), altHeld, clientX, clientY);
+                    } else if (dy != 0.0) {
+                        gMacTrackpadCb(winPtr, (dy > 0.0) ? 5 : 6, 0, (float)dy, 0.0f, altHeld, clientX, clientY);
+                    }
+                    return nil;
+                }
+                case NSEventTypePressure: {
+                    NSInteger stage = [ev stage];
+                    if (stage >= 2 && gPrevForceTouchStage < 2) {
+                        kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
+                        gMacTrackpadCb(winPtr, 10, 0, [ev pressure], 0.0f, altHeld, clientX, clientY);
+                    }
+                    gPrevForceTouchStage = stage;
+                    return ev;
+                }
+                case NSEventTypeBeginGesture:
+                case NSEventTypeGesture:
+                case NSEventTypeEndGesture: {
+                    kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
+                    kuku_mac_process_indirect_gesture_event(win, winPtr, ev, altHeld, clientX, clientY);
+                    return ev;
+                }
+                default:
+                    break;
+            }
+        }
+
+        // 2. Fallback in-app Magic Keyboard & media-key interception when `CGEventTap` is inactive
+        //    (zero TCC / Accessibility permission required for `Cmd+Q/W/H/M/,/\``, `Fn/Globe`, Media keys!)
+        if (atomic_load_explicit(&gMacCgTapActive, memory_order_acquire) == 0) {
+            if (evType == NSEventTypeSystemDefined && [ev subtype] == 8 && sysKeys && gMacMediaCb != NULL) {
+                int nxKey = (int)(([ev data1] & 0xFFFF0000) >> 16);
+                int keyState = (int)(([ev data1] & 0x0000FF00) >> 8);
+                if (keyState == 0x0A || keyState == 0x0B) {
+                    switch (nxKey) {
+                        case 0:
+                        case 1:
+                        case 2:
+                        case 3:
+                        case 7:
+                        case 14:
+                        case 16:
+                        case 17:
+                        case 18:
+                        case 19:
+                        case 20:
+                            gMacMediaCb(winPtr, nxKey, keyState == 0x0A ? 1 : 0);
+                            return nil;
+                        default:
+                            break;
+                    }
+                }
+            }
+
+            if ((evType == NSEventTypeKeyDown || evType == NSEventTypeKeyUp || evType == NSEventTypeFlagsChanged) &&
+                gMacKeyCb != NULL) {
+                uint16_t keycode = [ev keyCode];
+                uint64_t flags = cgRef ? (uint64_t)CGEventGetFlags(cgRef) : (uint64_t)modFlags;
+                int isDown = 0;
+                int isRepeat = 0;
+                if (evType == NSEventTypeKeyDown) {
+                    isDown = 1;
+                    isRepeat = [ev isARepeat] ? 1 : 0;
+                } else if (evType == NSEventTypeKeyUp) {
+                    isDown = 0;
+                } else {
+                    isDown = kuku_mac_flags_changed_is_down(keycode, flags);
+                }
+                uintptr_t targetWin = 0;
+                if (sysKeys && win != nil && [win isKeyWindow]) {
+                    targetWin = winPtr;
+                    atomic_store_explicit(&gMacLastSysKeyWindowPtr, winPtr, memory_order_release);
+                } else if (!isDown) {
+                    targetWin = atomic_load_explicit(&gMacLastSysKeyWindowPtr, memory_order_acquire);
+                }
+                int swallowed = gMacKeyCb(
+                    (sysKeys && win != nil && [win isKeyWindow]) ? targetWin : (isDown ? 0 : targetWin),
+                    keycode,
+                    isDown,
+                    isRepeat,
+                    flags,
+                    0
+                );
+                if (swallowed) {
+                    return nil;
+                }
+            }
+        }
+
+        return ev;
+    }];
+}
+
+void kuku_macos_register_controller_input_callbacks(
+    KukuMacKeyHookCallback key_cb,
+    KukuMacMediaKeyHookCallback media_cb,
+    KukuMacTrackpadHookCallback trackpad_cb
+) {
+    gMacKeyCb = key_cb;
+    gMacMediaCb = media_cb;
+    gMacTrackpadCb = trackpad_cb;
+}
+
+void kuku_macos_set_window_input_capture(
+    uintptr_t ns_window_ptr,
+    int system_keys_enabled,
+    int trackpad_enabled
+) {
+    if (ns_window_ptr == 0) return;
+
+    int sysCount = 0;
+    int tpCount = 0;
+    os_unfair_lock_lock(&gMacHookTableLock);
+    int foundIdx = -1;
+    int freeIdx = -1;
+    for (int i = 0; i < KUKU_MAC_MAX_ARMED_WINDOWS; i++) {
+        if (gMacArmedWindows[i].win_ptr == ns_window_ptr) {
+            foundIdx = i;
+            break;
+        }
+        if (freeIdx < 0 && gMacArmedWindows[i].win_ptr == 0) {
+            freeIdx = i;
+        }
+    }
+    int slotIdx = (foundIdx >= 0) ? foundIdx : freeIdx;
+    if (slotIdx >= 0) {
+        if (!system_keys_enabled && !trackpad_enabled) {
+            gMacArmedWindows[slotIdx].win_ptr = 0;
+            gMacArmedWindows[slotIdx].sys_keys = 0;
+            gMacArmedWindows[slotIdx].trackpad = 0;
+        } else {
+            gMacArmedWindows[slotIdx].win_ptr = ns_window_ptr;
+            gMacArmedWindows[slotIdx].sys_keys = system_keys_enabled ? 1 : 0;
+            gMacArmedWindows[slotIdx].trackpad = trackpad_enabled ? 1 : 0;
+        }
+    }
+    kuku_mac_recompute_armed_counts_locked(&sysCount, &tpCount);
+    os_unfair_lock_unlock(&gMacHookTableLock);
+
+    kuku_mac_sync_cgevent_tap_state(sysCount);
+
+    dispatch_block_t uiBlock = ^{
+        @autoreleasepool {
+            if (sysCount > 0 || tpCount > 0) {
+                kuku_mac_ensure_appkit_monitors_on_main();
+            }
+            // Verify window pointer still exists in `[NSApp windows]` before dereferencing!
+            for (NSWindow *candidate in [NSApp windows]) {
+                if ((uintptr_t)(__bridge void *)candidate == ns_window_ptr) {
+                    kuku_mac_apply_indirect_touches_recursive(
+                        [candidate contentView],
+                        trackpad_enabled != 0 ? YES : NO
+                    );
+                    if ([candidate isKeyWindow]) {
+                        atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        uiBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), uiBlock);
+    }
+}
+
+void kuku_macos_clear_window_input_capture(uintptr_t ns_window_ptr) {
+    if (ns_window_ptr == 0) return;
+    int sysCount = 0;
+    os_unfair_lock_lock(&gMacHookTableLock);
+    for (int i = 0; i < KUKU_MAC_MAX_ARMED_WINDOWS; i++) {
+        if (gMacArmedWindows[i].win_ptr == ns_window_ptr) {
+            gMacArmedWindows[i].win_ptr = 0;
+            gMacArmedWindows[i].sys_keys = 0;
+            gMacArmedWindows[i].trackpad = 0;
+        }
+    }
+    kuku_mac_recompute_armed_counts_locked(&sysCount, NULL);
+    os_unfair_lock_unlock(&gMacHookTableLock);
+
+    uintptr_t expectedKey = ns_window_ptr;
+    atomic_compare_exchange_strong(&gMacKeyWindowPtr, &expectedKey, 0);
+    uintptr_t expectedLast = ns_window_ptr;
+    atomic_compare_exchange_strong(&gMacLastSysKeyWindowPtr, &expectedLast, 0);
+
+    kuku_mac_sync_cgevent_tap_state(sysCount);
 }

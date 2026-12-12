@@ -173,6 +173,8 @@ pub struct BuildFlavorInfo {
     pub policy: EntitlementPolicy,
     #[serde(default)]
     pub is_community_build: bool,
+    #[serde(default)]
+    pub supports_trackpad_gestures: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,6 +254,8 @@ pub struct ActiveControllerSessionView {
     pub client_platform: String,
     pub peer_addr: String,
     pub is_relay: bool,
+    #[serde(default)]
+    pub is_lan: bool,
     pub connected_at_ms: u64,
     pub last_activity_kind: String,
     #[serde(default)]
@@ -339,6 +343,12 @@ pub struct AgentHostStatusView {
     pub host_identity_pubkey_hex: Option<String>,
     #[serde(default)]
     pub trusted_controller_count: usize,
+    #[serde(default)]
+    pub lan_only_mode: bool,
+    #[serde(default)]
+    pub guard_banner_mode: String,
+    #[serde(default)]
+    pub local_lan_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -397,6 +407,12 @@ pub struct StandaloneWindowBinding {
 }
 
 #[derive(Clone, Debug)]
+pub struct WindowDisplaySlotBinding {
+    pub slot: u16,
+    pub bound_target: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SilentUpgradeBackoffState {
     pub failures: u32,
     pub next_allowed_at: std::time::Instant,
@@ -413,6 +429,7 @@ pub struct RemoteAppState {
     pub silent_upgrade_backoff: Mutex<HashMap<String, SilentUpgradeBackoffState>>,
     pub standalone_windows: Mutex<HashMap<String, StandaloneWindowBinding>>,
     pub active_window_streams: Mutex<HashMap<String, String>>,
+    pub window_display_slots: Mutex<HashMap<(String, String), WindowDisplaySlotBinding>>,
     pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
@@ -480,6 +497,148 @@ impl RemoteAppState {
     pub fn clear_all_streams_for_host(&self, host_id: &str) {
         if let Ok(mut ws) = self.active_window_streams.lock() {
             ws.retain(|_, h| h != host_id);
+        }
+        if let Ok(mut slots) = self.window_display_slots.lock() {
+            slots.retain(|(_, h), _| h != host_id);
+        }
+    }
+
+    fn is_live_window_label(&self, app: &AppHandle, label: &str) -> bool {
+        #[cfg(mobile)]
+        {
+            let _ = app;
+            label == "main"
+        }
+        #[cfg(not(mobile))]
+        {
+            app.get_webview_window(label).is_some()
+                || self
+                    .standalone_windows
+                    .lock()
+                    .ok()
+                    .is_some_and(|m| m.get(label).is_some_and(|e| e.building))
+        }
+    }
+
+    /// Resolves or allocates a per-window display stream slot (`0` primary, `1..=15` secondary)
+    /// for `(window_label, host_id)` and updates its live `bound_target` when `target_id` is provided.
+    pub fn resolve_or_assign_window_display_slot(
+        &self,
+        app: &AppHandle,
+        window_label: &str,
+        host_id: &str,
+        target_id: Option<&str>,
+        dedicated_slot: bool,
+        client: Option<&KrpRemoteClient>,
+    ) -> WindowDisplaySlotBinding {
+        let clean_hid = host_id.trim();
+        let clean_tid = target_id.map(str::trim).filter(|s| !s.is_empty());
+        let Ok(mut map) = self.window_display_slots.lock() else {
+            return WindowDisplaySlotBinding {
+                slot: 0,
+                bound_target: Arc::new(Mutex::new(clean_tid.map(str::to_owned))),
+            };
+        };
+        map.retain(|(lbl, _), _| lbl == window_label || self.is_live_window_label(app, lbl));
+        let key = (window_label.to_owned(), clean_hid.to_owned());
+        if let Some(existing) = map.get(&key).cloned() {
+            if let Some(tid) = clean_tid
+                && let Ok(mut bt) = existing.bound_target.lock()
+            {
+                *bt = Some(tid.to_owned());
+            }
+            return existing;
+        }
+
+        let slot0_taken = map
+            .iter()
+            .any(|((lbl, hid), b)| hid == clean_hid && lbl != window_label && b.slot == 0);
+        let slot = if !dedicated_slot && !slot0_taken {
+            0
+        } else {
+            let used_slots: std::collections::HashSet<u16> = map
+                .iter()
+                .filter(|((_, hid), _)| hid == clean_hid)
+                .map(|(_, b)| b.slot)
+                .collect();
+            client
+                .zip(clean_tid)
+                .map(|(c, tid)| c.allocate_or_get_target_slot(tid))
+                .filter(|s| (1..=15).contains(s) && !used_slots.contains(s))
+                .or_else(|| (1u16..=15).find(|s| !used_slots.contains(s)))
+                .unwrap_or(1)
+        };
+        let bound_target = Arc::new(Mutex::new(clean_tid.map(str::to_owned)));
+        let binding = WindowDisplaySlotBinding { slot, bound_target };
+        map.insert(key, binding.clone());
+        binding
+    }
+
+    /// Removes the display stream slot binding for `(window_label, host_id)` and returns
+    /// `(removed_binding, any_other_live_window_holds_slot0)`.
+    pub fn take_window_display_slot(
+        &self,
+        app: &AppHandle,
+        window_label: &str,
+        host_id: &str,
+    ) -> Option<(WindowDisplaySlotBinding, bool)> {
+        let clean_hid = host_id.trim();
+        let mut map = self.window_display_slots.lock().ok()?;
+        map.retain(|(lbl, _), _| lbl == window_label || self.is_live_window_label(app, lbl));
+        let removed = map.remove(&(window_label.to_owned(), clean_hid.to_owned()))?;
+        let other_slot0 = map
+            .iter()
+            .any(|((lbl, hid), b)| hid == clean_hid && lbl != window_label && b.slot == 0);
+        Some((removed, other_slot0))
+    }
+
+    /// Detaches and unsubscribes any per-window display stream slots owned by `window_label` when
+    /// that window closes or hides to tray while other windows remain connected to the same host.
+    pub fn detach_window_display_slots_async(&self, app: &AppHandle, window_label: &str) {
+        let detached: Vec<(String, WindowDisplaySlotBinding, bool)> = {
+            let Ok(mut map) = self.window_display_slots.lock() else {
+                return;
+            };
+            map.retain(|(lbl, _), _| lbl == window_label || self.is_live_window_label(app, lbl));
+            let keys: Vec<(String, String)> = map
+                .keys()
+                .filter(|(lbl, _)| lbl == window_label)
+                .cloned()
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(binding) = map.remove(&key) {
+                    let other_slot0 = map
+                        .iter()
+                        .any(|((_, hid), b)| hid == &key.1 && b.slot == 0);
+                    out.push((key.1, binding, other_slot0));
+                }
+            }
+            out
+        };
+        for (hid, binding, other_slot0) in detached {
+            let Some(cli) = self
+                .clients
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&hid).cloned())
+                .filter(|c| c.is_connected())
+            else {
+                continue;
+            };
+            if binding.slot >= 1 {
+                if let Some(tid) = binding.bound_target.lock().ok().and_then(|g| g.clone()) {
+                    let _ = cli.release_target_slot(&tid);
+                }
+                let slot = binding.slot;
+                tauri::async_runtime::spawn(async move {
+                    let _ = cli.unsubscribe_stream_slot(slot).await;
+                });
+            } else if !other_slot0 {
+                tauri::async_runtime::spawn(async move {
+                    let _ = cli.unsubscribe_stream().await;
+                });
+            }
         }
     }
 
@@ -988,7 +1147,11 @@ impl RemoteAppState {
                     },
                     targets: Vec::new(),
                 };
-                if publish_cloud_mesh && !defer_controller_cloud_mesh {
+                #[cfg(feature = "role-agent")]
+                let lan_only_boot = agent_backend.is_lan_only_mode();
+                #[cfg(not(feature = "role-agent"))]
+                let lan_only_boot = false;
+                if publish_cloud_mesh && !defer_controller_cloud_mesh && !lan_only_boot {
                     cloud_handle = Some(spawn_cloud_mesh_agent(
                         persisted.cloud_base_url,
                         persisted.access_token,
@@ -1025,6 +1188,7 @@ impl RemoteAppState {
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
+            window_display_slots: Mutex::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(
                 commands::compute_local_nic_hash_uncached(),
             ),
@@ -1360,6 +1524,89 @@ static SETTINGS_WIN_LABEL: std::sync::LazyLock<Mutex<(Option<String>, bool)>> =
     std::sync::LazyLock::new(|| Mutex::new((None, false)));
 
 #[cfg(not(mobile))]
+type RecentDropRecord = (Vec<String>, std::time::Instant);
+
+#[cfg(not(mobile))]
+type RecentDropMap = HashMap<String, RecentDropRecord>;
+
+#[cfg(not(mobile))]
+static RECENT_NATIVE_FILE_DROPS: std::sync::LazyLock<Mutex<RecentDropMap>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(target_os = "windows")]
+static WIRED_UIPI_HWNDS: std::sync::LazyLock<Mutex<std::collections::HashSet<isize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(not(mobile))]
+fn should_emit_deduped_file_drop(window_label: &str, paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let mut normalized: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            if cfg!(target_os = "windows") {
+                p.trim().replace('/', "\\").to_ascii_lowercase()
+            } else {
+                p.trim().to_owned()
+            }
+        })
+        .collect();
+    normalized.sort();
+    let now = std::time::Instant::now();
+    let Ok(mut map) = RECENT_NATIVE_FILE_DROPS.lock() else {
+        return true;
+    };
+    map.retain(|_, (_, ts)| now.saturating_duration_since(*ts).as_millis() < 2_000);
+    if let Some((prev_paths, prev_ts)) = map.get(window_label)
+        && now.saturating_duration_since(*prev_ts).as_millis() <= 150
+        && *prev_paths == normalized
+    {
+        return false;
+    }
+    map.insert(window_label.to_owned(), (normalized, now));
+    true
+}
+
+#[cfg(not(mobile))]
+fn attach_window_uipi_file_drop(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            let hwnd_isize = hwnd.0 as isize;
+            if hwnd_isize != 0
+                && WIRED_UIPI_HWNDS
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut s| s.insert(hwnd_isize))
+            {
+                let win_clone = win.clone();
+                let label = win.label().to_owned();
+                crate::desktop_host::enable_window_uipi_file_drop(
+                    hwnd_isize,
+                    move |paths, x, y| {
+                        if paths.is_empty() || !should_emit_deduped_file_drop(&label, &paths) {
+                            return;
+                        }
+                        let payload = serde_json::json!({
+                            "kind": "drop",
+                            "paths": paths,
+                            "x": x as f64,
+                            "y": y as f64,
+                        });
+                        let _ = win_clone.emit_to(&label, "kuku://native-drag-drop", payload);
+                    },
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
+#[cfg(not(mobile))]
 pub(crate) fn safely_close_webview_window(win: tauri::WebviewWindow) {
     #[cfg(target_os = "macos")]
     if win.is_fullscreen().unwrap_or(false) {
@@ -1416,6 +1663,7 @@ pub(crate) fn untrack_remote_vm_window(
     #[cfg(not(mobile))]
     {
         let st = app.try_state::<RemoteAppState>()?;
+        st.detach_window_display_slots_async(app, label);
         let stream_hid = st.clear_window_stream(label, None);
         let removed_entry = st
             .standalone_windows
@@ -1577,7 +1825,9 @@ pub(crate) fn spawn_standalone_remote_window(
             .min_inner_size(320.0, 480.0)
             .resizable(true)
             .build()
-            .map(|_| ())
+            .map(|win| {
+                attach_window_uipi_file_drop(&win);
+            })
             .map_err(|e| e.to_string());
         if let Ok(mut map) = st.standalone_windows.lock() {
             if res.is_ok() {
@@ -1655,10 +1905,11 @@ pub(crate) fn spawn_vm_remote_window(
     title: &str,
     width: u32,
     height: u32,
+    dedicated_slot: bool,
 ) -> Result<bool, String> {
     #[cfg(mobile)]
     {
-        let _ = (app, host_id, target_id, title, width, height);
+        let _ = (app, host_id, target_id, title, width, height, dedicated_slot);
         Ok(false)
     }
     #[cfg(not(mobile))]
@@ -1729,11 +1980,19 @@ pub(crate) fn spawn_vm_remote_window(
         } else {
             (432.0, 820.0)
         };
-        let query = format!(
-            "index.html?view=vm&hostId={}&targetId={}",
-            percent_encode(host_id),
-            percent_encode(target_id),
-        );
+        let query = if dedicated_slot {
+            format!(
+                "index.html?view=vm&hostId={}&targetId={}&dedicatedSlot=1",
+                percent_encode(host_id),
+                percent_encode(target_id),
+            )
+        } else {
+            format!(
+                "index.html?view=vm&hostId={}&targetId={}",
+                percent_encode(host_id),
+                percent_encode(target_id),
+            )
+        };
         let builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
             .title(title)
             .inner_size(w, h)
@@ -1743,7 +2002,13 @@ pub(crate) fn spawn_vm_remote_window(
         let builder = builder
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
-        let res = builder.build().map(|_| true).map_err(|e| e.to_string());
+        let res = builder
+            .build()
+            .map(|win| {
+                attach_window_uipi_file_drop(&win);
+                true
+            })
+            .map_err(|e| e.to_string());
         if let Ok(mut map) = st.standalone_windows.lock() {
             if res.is_ok() {
                 if let Some(entry) = map.get_mut(&label) {
@@ -1828,6 +2093,7 @@ fn try_build_main_window_once<M: tauri::Manager<tauri::Wry>>(
     custom_data_dir: Option<PathBuf>,
 ) -> Result<tauri::WebviewWindow, String> {
     if let Some(existing) = manager.get_webview_window("main") {
+        attach_window_uipi_file_drop(&existing);
         if visible {
             let _ = existing.show();
             let _ = existing.unminimize();
@@ -1849,6 +2115,7 @@ fn try_build_main_window_once<M: tauri::Manager<tauri::Wry>>(
     let _guard = MainWindowBuildGuard;
 
     if let Some(existing) = manager.get_webview_window("main") {
+        attach_window_uipi_file_drop(&existing);
         if visible {
             let _ = existing.show();
             let _ = existing.unminimize();
@@ -1878,6 +2145,7 @@ fn try_build_main_window_once<M: tauri::Manager<tauri::Wry>>(
         builder = builder.data_directory(dir);
     }
     let win = builder.build().map_err(|e| e.to_string())?;
+    attach_window_uipi_file_drop(&win);
     if visible {
         let _ = win.show();
         let _ = win.set_focus();
@@ -2221,18 +2489,20 @@ pub fn run() {
                     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv2_dir);
                 }
             }
-            // Prevent Windows 10/11 Edge WebView2 from throttling VideoDecoder, WebSockets, or
-            // timers under native window occlusion / EcoQoS background power rules.
-            const WV2_PERF_FLAGS: &str = "--disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes";
+            // Keep Windows DWM + Edge WebView2 native window occlusion (`CalculateNativeWinOcclusion`),
+            // renderer backgrounding, and occluded-window backgrounding enabled so any covered or
+            // minimized window (e.g. `main` sitting behind `remote-vm-*`) automatically enters
+            // Chromium EcoQoS / background mode while visible foreground windows run at 60–144fps.
+            const WV2_BROWSER_FLAGS: &str = "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
             let merged_args = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
                 Ok(existing) if !existing.trim().is_empty() => {
-                    if existing.contains("CalculateNativeWinOcclusion") {
+                    if existing.contains("msSmartScreenProtection") {
                         existing
                     } else {
-                        format!("{existing} {WV2_PERF_FLAGS}")
+                        format!("{existing} {WV2_BROWSER_FLAGS}")
                     }
                 }
-                _ => WV2_PERF_FLAGS.to_owned(),
+                _ => WV2_BROWSER_FLAGS.to_owned(),
             };
             // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
             unsafe {
@@ -2358,6 +2628,7 @@ pub fn run() {
                                 api.prevent_close();
                                 if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
                                 {
+                                    st.detach_window_display_slots_async(window.app_handle(), "main");
                                     st.clear_window_stream("main", None);
                                 }
                                 let _ = window.hide();
@@ -2388,6 +2659,12 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
+                    #[cfg(target_os = "windows")]
+                    if let Ok(hwnd) = window.hwnd()
+                        && let Ok(mut set) = WIRED_UIPI_HWNDS.lock()
+                    {
+                        set.remove(&(hwnd.0 as isize));
+                    }
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::pointer_lock::restore_pointer_lock_unconditional();
                         crate::system_key_hook::clear_window_capture(window.label());
@@ -2399,6 +2676,7 @@ pub fn run() {
                     } else if window.label() == "main"
                         && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
                     {
+                        st.detach_window_display_slots_async(window.app_handle(), "main");
                         st.clear_window_stream("main", None);
                     }
                 }
@@ -2416,12 +2694,22 @@ pub fn run() {
                             "x": position.x,
                             "y": position.y,
                         })),
-                        tauri::DragDropEvent::Drop { paths, position } => Some(serde_json::json!({
-                            "kind": "drop",
-                            "paths": paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<String>>(),
-                            "x": position.x,
-                            "y": position.y,
-                        })),
+                        tauri::DragDropEvent::Drop { paths, position } => {
+                            let paths_vec: Vec<String> = paths
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            if should_emit_deduped_file_drop(window.label(), &paths_vec) {
+                                Some(serde_json::json!({
+                                    "kind": "drop",
+                                    "paths": paths_vec,
+                                    "x": position.x,
+                                    "y": position.y,
+                                }))
+                            } else {
+                                None
+                            }
+                        }
                         tauri::DragDropEvent::Leave => Some(serde_json::json!({
                             "kind": "leave",
                             "paths": Vec::<String>::new(),
@@ -2574,27 +2862,40 @@ pub fn run() {
                 }
                 return Ok(());
             }
-            let boot_cloud_url = state
-                .account
-                .read()
-                .ok()
-                .and_then(|a| a.cloud_url.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-            let ota_prefetch_dir = state.data_dir.clone();
-            let ota_prefetch_url = commands::official_update_cloud_base_url(&state);
-            ota_updater::spawn_background_ui_ota_prefetch(
-                ota_prefetch_dir,
-                ota_prefetch_url,
-                commands::current_update_platform_slot(),
-            );
-            tauri::async_runtime::spawn(async move {
-                let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+            #[cfg(feature = "role-agent")]
+            let lan_only_boot = state.agent_backend.is_lan_only_mode();
+            #[cfg(not(feature = "role-agent"))]
+            let lan_only_boot = false;
+            if !lan_only_boot {
+                let boot_cloud_url = state
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.cloud_url.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+                let ota_prefetch_dir = state.data_dir.clone();
+                let ota_prefetch_url = commands::official_update_cloud_base_url(&state);
+                ota_updater::spawn_background_ui_ota_prefetch(
+                    ota_prefetch_dir,
+                    ota_prefetch_url,
+                    commands::current_update_platform_slot(),
+                );
+                tauri::async_runtime::spawn(async move {
+                    let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+                    #[cfg(target_os = "windows")]
+                    if crate::autostart::is_autostart_enabled() {
+                        let _ = crate::autostart::set_autostart_enabled(true);
+                    }
+                });
+            } else {
                 #[cfg(target_os = "windows")]
-                if crate::autostart::is_autostart_enabled() {
-                    let _ = crate::autostart::set_autostart_enabled(true);
-                }
-            });
+                tauri::async_runtime::spawn(async move {
+                    if crate::autostart::is_autostart_enabled() {
+                        let _ = crate::autostart::set_autostart_enabled(true);
+                    }
+                });
+            }
             let ws_port = frame_ws::spawn_frame_ws_server(
                 Arc::clone(&state.clients),
                 state.frame_ws_tickets.clone(),
@@ -2690,25 +2991,29 @@ pub fn run() {
                 desktop_tray::refresh_desktop_tray_and_guard(app.handle());
             }
             #[cfg(not(mobile))]
-            if !cli_loginwindow_agent && app.get_webview_window("main").is_none() {
-                let show_main = !hide_main_on_boot;
-                if let Err(err) = try_build_main_window_once(app, show_main, None) {
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Warn,
-                        "webview2.init",
-                        &format!(
-                            "initial main window creation deferred (transient={}, show={}): {}",
-                            is_transient_webview2_init_error(&err),
+            if !cli_loginwindow_agent {
+                if let Some(existing_main) = app.get_webview_window("main") {
+                    attach_window_uipi_file_drop(&existing_main);
+                } else {
+                    let show_main = !hide_main_on_boot;
+                    if let Err(err) = try_build_main_window_once(app, show_main, None) {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "webview2.init",
+                            &format!(
+                                "initial main window creation deferred (transient={}, show={}): {}",
+                                is_transient_webview2_init_error(&err),
+                                show_main,
+                                err
+                            ),
+                        );
+                        tauri::async_runtime::spawn(ensure_main_window_async(
+                            app.handle().clone(),
                             show_main,
-                            err
-                        ),
-                    );
-                    tauri::async_runtime::spawn(ensure_main_window_async(
-                        app.handle().clone(),
-                        show_main,
-                        fallback_main_data_dir,
-                        true,
-                    ));
+                            fallback_main_data_dir,
+                            true,
+                        ));
+                    }
                 }
             }
             let watcher_app = app.handle().clone();
@@ -2718,7 +3023,7 @@ pub fn run() {
                 let mut client_name_revs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(2_000)).await;
                     tick = tick.wrapping_add(1);
                     if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
                         commands::evict_kicked_remote_hosts(&st, &watcher_app);
@@ -2915,6 +3220,7 @@ pub fn run() {
             commands::send_remote_multitouch,
             commands::send_remote_pointer,
             commands::send_remote_wheel,
+            commands::send_remote_trackpad_gesture,
             commands::send_remote_gamepad,
             commands::set_remote_stream_quality,
             commands::list_remote_display_modes,
@@ -2926,6 +3232,7 @@ pub fn run() {
             commands::cancel_pending_connect_auth,
             commands::set_native_pointer_lock,
             commands::set_native_system_key_capture,
+            commands::set_native_trackpad_capture,
             commands::set_remote_cursor_capture,
             commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
@@ -2977,6 +3284,7 @@ pub fn run() {
             commands::set_agent_host_preferences,
             commands::show_main_app_window,
             commands::set_host_guard_collapsed,
+            commands::move_host_guard_window,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,
             commands::rotate_agent_dynamic_token,

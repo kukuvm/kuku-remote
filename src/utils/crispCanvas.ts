@@ -31,11 +31,16 @@ export class CrispFrameRenderer {
   private texture: WebGLTexture | null = null;
   private vbo: WebGLBuffer | null = null;
   private uTexelSizeLoc: WebGLUniformLocation | null = null;
+  private uDownscaleLoc: WebGLUniformLocation | null = null;
   private uSharpenLoc: WebGLUniformLocation | null = null;
+  private maxGlDim = 4096;
   private texW = 0;
   private texH = 0;
   private cssW = 0;
   private cssH = 0;
+  private lastCssResizeAt = 0;
+  private readonly d2dLayout = { targetW: 0, targetH: 0 };
+  private readonly glLayout = { targetW: 0, targetH: 0, vx: 0, vy: 0, vw: 0, vh: 0 };
   private resizeObserver: ResizeObserver | null = null;
   private resizeRaf = 0;
   private glFailed = false;
@@ -79,8 +84,14 @@ export class CrispFrameRenderer {
       this.resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (entry) {
-          this.cssW = entry.contentRect.width;
-          this.cssH = entry.contentRect.height;
+          const nextW = entry.contentRect.width;
+          const nextH = entry.contentRect.height;
+          if (Math.abs(nextW - this.cssW) > 0.5 || Math.abs(nextH - this.cssH) > 0.5) {
+            this.lastCssResizeAt =
+              typeof performance !== "undefined" ? performance.now() : Date.now();
+          }
+          this.cssW = nextW;
+          this.cssH = nextH;
           if (this.texW > 0 && this.texH > 0 && !this.resizeRaf) {
             this.resizeRaf = window.requestAnimationFrame(() => {
               this.resizeRaf = 0;
@@ -100,6 +111,7 @@ export class CrispFrameRenderer {
         this.texture = null;
         this.vbo = null;
         this.uTexelSizeLoc = null;
+        this.uDownscaleLoc = null;
         this.uSharpenLoc = null;
         this.texW = 0;
         this.texH = 0;
@@ -189,16 +201,72 @@ export class CrispFrameRenderer {
     this.currentFilterNearest = wantNearest;
   }
 
-  private redrawResidentWebGLTexture(sharpen: boolean): void {
-    if (!this.gl || this.gl.isContextLost() || !this.program || !this.texture) return;
-    const w = this.texW;
-    const h = this.texH;
-    if (w <= 0 || h <= 0) return;
+  private compute2dBackingSize(
+    w: number,
+    h: number,
+    isPix: boolean
+  ): { targetW: number; targetH: number } {
+    const dpr =
+      typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const rect = this.getCachedCssSize();
+    const physW = rect.width > 0 ? Math.round(rect.width * dpr) : w;
+    const physH = rect.height > 0 ? Math.round(rect.height * dpr) : h;
 
-    const gl = this.gl;
-    const isPix = this.resolveIsPixelated();
-    this.syncWebGLFilter(isPix);
+    let targetW: number;
+    let targetH: number;
+    if (isPix || rect.width <= 0 || rect.height <= 0) {
+      targetW = w;
+      targetH = h;
+    } else {
+      const scale = Math.min(physW / w, physH / h);
+      if (scale >= 0.96) {
+        targetW = w;
+        targetH = h;
+      } else {
+        const idealW = Math.max(64, Math.round(w * scale) & ~1);
+        const idealH = Math.max(64, Math.round(h * scale) & ~1);
+        const now =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (
+          now - this.lastCssResizeAt < 90 &&
+          this.canvas.width >= 64 &&
+          Math.abs(this.canvas.width - idealW) < 48 &&
+          Math.abs(this.canvas.height - idealH) < 48
+        ) {
+          targetW = this.canvas.width;
+          targetH = this.canvas.height;
+        } else {
+          targetW = idealW;
+          targetH = idealH;
+        }
+      }
+    }
 
+    // Clamp 2D backing canvas dimensions only when exceeding Safari/WKWebView hard limits (4096 max edge, 16.7M px area).
+    if (this.isIos) {
+      const maxEdge = 4096;
+      const maxArea = 16_777_216;
+      if (targetW > maxEdge || targetH > maxEdge || targetW * targetH > maxArea) {
+        const capScale = Math.min(
+          maxEdge / targetW,
+          maxEdge / targetH,
+          Math.sqrt(maxArea / (targetW * targetH))
+        );
+        targetW = Math.max(64, Math.floor(targetW * capScale) & ~1);
+        targetH = Math.max(64, Math.floor(targetH * capScale) & ~1);
+      }
+    }
+
+    this.d2dLayout.targetW = targetW;
+    this.d2dLayout.targetH = targetH;
+    return this.d2dLayout;
+  }
+
+  private computeWebGLBackingViewport(
+    w: number,
+    h: number,
+    isPix: boolean
+  ): { targetW: number; targetH: number; vx: number; vy: number; vw: number; vh: number } {
     let targetW = w;
     let targetH = h;
     let vw = w;
@@ -207,20 +275,17 @@ export class CrispFrameRenderer {
     let vy = 0;
 
     if (!isPix) {
-      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const dpr =
+        typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 1) : 1;
       const rect = this.getCachedCssSize();
       const scaleCap = w >= 1920 ? 1.5 : 2.0;
-      const maxCapPx = 2880;
-      const maxBackingW = Math.min(maxCapPx, Math.round(w * scaleCap));
-      const maxBackingH = Math.min(maxCapPx, Math.round(h * scaleCap));
-      targetW =
-        rect.width > 0
-          ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))
-          : w;
-      targetH =
-        rect.height > 0
-          ? Math.max(h, Math.min(maxBackingH, Math.round(rect.height * dpr)))
-          : h;
+      const maxCapPx = this.maxGlDim;
+      const maxBackingW = Math.min(maxCapPx, Math.max(w, Math.round(w * scaleCap)));
+      const maxBackingH = Math.min(maxCapPx, Math.max(h, Math.round(h * scaleCap)));
+      const physW = rect.width > 0 ? Math.round(rect.width * dpr) : w;
+      const physH = rect.height > 0 ? Math.round(rect.height * dpr) : h;
+      targetW = Math.max(64, Math.min(maxBackingW, physW));
+      targetH = Math.max(64, Math.min(maxBackingH, physH));
       vw = targetW;
       vh = targetH;
       const fitFill = this.canvas.dataset.fitFill === "1";
@@ -237,23 +302,63 @@ export class CrispFrameRenderer {
       }
     }
 
+    this.glLayout.targetW = targetW;
+    this.glLayout.targetH = targetH;
+    this.glLayout.vx = vx;
+    this.glLayout.vy = vy;
+    this.glLayout.vw = vw;
+    this.glLayout.vh = vh;
+    return this.glLayout;
+  }
+
+  private drawWebGLQuad(
+    gl: WebGLRenderingContext,
+    w: number,
+    h: number,
+    isPix: boolean,
+    sharpen: boolean
+  ): void {
+    const { targetW, targetH, vx, vy, vw, vh } = this.glLayout;
+    if (vx > 0 || vy > 0) {
+      gl.viewport(0, 0, targetW, targetH);
+      gl.clearColor(0.02, 0.02, 0.025, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    const safeVw = Math.max(1, vw);
+    const safeVh = Math.max(1, vh);
+    gl.viewport(vx, vy, safeVw, safeVh);
+    gl.useProgram(this.program);
+    const downX = isPix ? 1.0 : w / safeVw;
+    const downY = isPix ? 1.0 : h / safeVh;
+    const isDownscaling = !isPix && (downX > 1.04 || downY > 1.04);
+    const isNativeOneToOne =
+      isPix || (Math.abs(vw - w) <= 2 && Math.abs(vh - h) <= 2);
+    const sharpenAmt =
+      sharpen && !isNativeOneToOne ? (isDownscaling ? 0.36 : 0.45) : 0.0;
+    gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
+    gl.uniform2f(this.uDownscaleLoc, downX, downY);
+    gl.uniform1f(this.uSharpenLoc, sharpenAmt);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  private redrawResidentWebGLTexture(sharpen: boolean): void {
+    if (!this.gl || this.gl.isContextLost() || !this.program || !this.texture) return;
+    const w = this.texW;
+    const h = this.texH;
+    if (w <= 0 || h <= 0) return;
+
+    const gl = this.gl;
+    const isPix = this.resolveIsPixelated();
+    this.syncWebGLFilter(isPix);
+
+    const { targetW, targetH } = this.computeWebGLBackingViewport(w, h, isPix);
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
     }
 
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    if (vx > 0 || vy > 0) {
-      gl.viewport(0, 0, targetW, targetH);
-      gl.clearColor(0.02, 0.02, 0.025, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
-    gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
-    gl.useProgram(this.program);
-    gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
-    const isNativeOneToOne = isPix || (Math.abs(vw - w) <= 4 && Math.abs(vh - h) <= 4);
-    gl.uniform1f(this.uSharpenLoc, sharpen && !isNativeOneToOne ? 0.45 : 0.0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.drawWebGLQuad(gl, w, h, isPix, sharpen);
   }
 
   private blitMinimapFromSource(
@@ -416,44 +521,51 @@ export class CrispFrameRenderer {
       return;
     }
 
-    // Precompute neighbor UVs in the vertex shader to eliminate dependent texture read stalls on mobile TBDR GPUs!
+    const maxRb = Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || 4096;
+    const maxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
+    this.maxGlDim = Math.min(5120, Math.max(2880, Math.min(maxRb, maxTex)));
+
     const vsSrc = `
       attribute vec2 aPos;
-      uniform vec2 uTexelSize;
       varying vec2 vUv;
-      varying vec2 vUvN;
-      varying vec2 vUvS;
-      varying vec2 vUvW;
-      varying vec2 vUvE;
       void main() {
-        vec2 uv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
-        vUv = uv;
-        vUvN = uv + vec2(0.0, -uTexelSize.y);
-        vUvS = uv + vec2(0.0,  uTexelSize.y);
-        vUvW = uv + vec2(-uTexelSize.x, 0.0);
-        vUvE = uv + vec2( uTexelSize.x, 0.0);
+        vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
         gl_Position = vec4(aPos, 0.0, 1.0);
       }
     `;
     const fsSrc = `
+      #ifdef GL_FRAGMENT_PRECISION_HIGH
+      precision highp float;
+      #else
       precision mediump float;
+      #endif
       uniform sampler2D uTex;
+      uniform vec2 uTexelSize;
+      uniform vec2 uDownscale;
       uniform float uSharpen;
       varying vec2 vUv;
-      varying vec2 vUvN;
-      varying vec2 vUvS;
-      varying vec2 vUvW;
-      varying vec2 vUvE;
       void main() {
-        vec3 c = texture2D(uTex, vUv).rgb;
+        bool isDown = (uDownscale.x > 1.04 || uDownscale.y > 1.04);
+        vec3 c;
+        if (isDown) {
+          vec2 q = uDownscale * uTexelSize * 0.25;
+          vec3 c0 = texture2D(uTex, vUv + vec2(-q.x, -q.y)).rgb;
+          vec3 c1 = texture2D(uTex, vUv + vec2( q.x, -q.y)).rgb;
+          vec3 c2 = texture2D(uTex, vUv + vec2(-q.x,  q.y)).rgb;
+          vec3 c3 = texture2D(uTex, vUv + vec2( q.x,  q.y)).rgb;
+          c = (c0 + c1 + c2 + c3) * 0.25;
+        } else {
+          c = texture2D(uTex, vUv).rgb;
+        }
         if (uSharpen <= 0.001) {
           gl_FragColor = vec4(c, 1.0);
           return;
         }
-        vec3 n = texture2D(uTex, vUvN).rgb;
-        vec3 s = texture2D(uTex, vUvS).rgb;
-        vec3 w = texture2D(uTex, vUvW).rgb;
-        vec3 e = texture2D(uTex, vUvE).rgb;
+        vec2 stepUv = (isDown ? uDownscale : vec2(1.0, 1.0)) * uTexelSize;
+        vec3 n = texture2D(uTex, vUv + vec2(0.0, -stepUv.y)).rgb;
+        vec3 s = texture2D(uTex, vUv + vec2(0.0,  stepUv.y)).rgb;
+        vec3 w = texture2D(uTex, vUv + vec2(-stepUv.x, 0.0)).rgb;
+        vec3 e = texture2D(uTex, vUv + vec2( stepUv.x, 0.0)).rgb;
 
         vec3 blur = (n + s + w + e) * 0.25;
         vec3 high = c - blur;
@@ -526,6 +638,7 @@ export class CrispFrameRenderer {
     this.vbo = vbo;
     this.currentFilterNearest = isPix;
     this.uTexelSizeLoc = gl.getUniformLocation(prog, "uTexelSize");
+    this.uDownscaleLoc = gl.getUniformLocation(prog, "uDownscale");
     this.uSharpenLoc = gl.getUniformLocation(prog, "uSharpen");
   }
 
@@ -560,43 +673,7 @@ export class CrispFrameRenderer {
       const gl = this.gl;
       this.syncWebGLFilter(isPix);
 
-      let targetW = w;
-      let targetH = h;
-      let vw = w;
-      let vh = h;
-      let vx = 0;
-      let vy = 0;
-
-      if (!isPix) {
-        const dpr = Math.max(1, window.devicePixelRatio || 1);
-        const rect = this.getCachedCssSize();
-        const maxBackingW = Math.min(3840, Math.round(w * 2));
-        const maxBackingH = Math.min(3840, Math.round(h * 2));
-        targetW =
-          rect.width > 0
-            ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))
-            : w;
-        targetH =
-          rect.height > 0
-            ? Math.max(h, Math.min(maxBackingH, Math.round(rect.height * dpr)))
-            : h;
-        vw = targetW;
-        vh = targetH;
-
-        const fitFill = this.canvas.dataset.fitFill === "1";
-        const canvasAspect = targetW / Math.max(1, targetH);
-        const guestAspect = w / Math.max(1, h);
-        if (!fitFill) {
-          if (canvasAspect > guestAspect) {
-            vw = Math.round(targetH * guestAspect);
-            vx = Math.round((targetW - vw) / 2);
-          } else {
-            vh = Math.round(targetW / guestAspect);
-            vy = Math.round((targetH - vh) / 2);
-          }
-        }
-      }
-
+      const { targetW, targetH } = this.computeWebGLBackingViewport(w, h, isPix);
       if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
         this.canvas.width = targetW;
         this.canvas.height = targetH;
@@ -632,31 +709,11 @@ export class CrispFrameRenderer {
         );
       }
 
-      if (vx > 0 || vy > 0) {
-        gl.viewport(0, 0, targetW, targetH);
-        gl.clearColor(0.02, 0.02, 0.025, 1.0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-      }
-
-      gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
-      gl.useProgram(this.program);
-      gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
-      gl.uniform1f(this.uSharpenLoc, sharpen && !isPix ? 0.55 : 0.0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      this.drawWebGLQuad(gl, w, h, isPix, sharpen);
       return;
     }
 
-    // Clamp 2D backing canvas dimensions for Safari/WKWebView limits (4096 max edge, 16.7M px area).
-    const maxEdge = 4096;
-    const maxArea = 16_777_216;
-    let targetW = w;
-    let targetH = h;
-    if (this.isIos && (w > maxEdge || h > maxEdge || w * h > maxArea)) {
-      const scale = Math.min(maxEdge / w, maxEdge / h, Math.sqrt(maxArea / (w * h)));
-      targetW = Math.max(1, Math.floor(w * scale));
-      targetH = Math.max(1, Math.floor(h * scale));
-    }
-
+    const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix);
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
@@ -674,18 +731,53 @@ export class CrispFrameRenderer {
       if (!isPix) {
         ctx.imageSmoothingQuality = "high";
       }
-      if (
-        !this.reusableImageData ||
-        this.reusableImageData.width !== targetW ||
-        this.reusableImageData.height !== targetH
-      ) {
-        this.reusableImageData = ctx.createImageData(targetW, targetH);
-      }
       const src = new Uint8Array(buf, byteOffset, byteLen);
-      const dst = this.reusableImageData.data;
+      const iosExceeds4k =
+        this.isIos && (w > 4096 || h > 4096 || w * h > 16_777_216);
       if (targetW === w && targetH === h) {
-        dst.set(src);
+        if (
+          !this.reusableImageData ||
+          this.reusableImageData.width !== w ||
+          this.reusableImageData.height !== h
+        ) {
+          this.reusableImageData = ctx.createImageData(w, h);
+        }
+        this.reusableImageData.data.set(src);
+        ctx.putImageData(this.reusableImageData, 0, 0);
+      } else if (!iosExceeds4k) {
+        if (!this.offscreen2dCanvas) {
+          this.offscreen2dCanvas = document.createElement("canvas");
+          this.offscreen2dCtx = this.offscreen2dCanvas.getContext("2d", { alpha: false });
+        }
+        if (this.offscreen2dCanvas.width !== w || this.offscreen2dCanvas.height !== h) {
+          this.offscreen2dCanvas.width = w;
+          this.offscreen2dCanvas.height = h;
+        }
+        if (this.offscreen2dCtx) {
+          if (
+            !this.reusableImageData ||
+            this.reusableImageData.width !== w ||
+            this.reusableImageData.height !== h
+          ) {
+            this.reusableImageData = this.offscreen2dCtx.createImageData(w, h);
+          }
+          this.reusableImageData.data.set(src);
+          this.offscreen2dCtx.putImageData(this.reusableImageData, 0, 0);
+          ctx.imageSmoothingEnabled = !isPix;
+          if (!isPix) {
+            ctx.imageSmoothingQuality = "high";
+          }
+          ctx.drawImage(this.offscreen2dCanvas, 0, 0, targetW, targetH);
+        }
       } else {
+        if (
+          !this.reusableImageData ||
+          this.reusableImageData.width !== targetW ||
+          this.reusableImageData.height !== targetH
+        ) {
+          this.reusableImageData = ctx.createImageData(targetW, targetH);
+        }
+        const dst = this.reusableImageData.data;
         const src32 = new Uint32Array(buf, byteOffset, Math.floor(byteLen / 4));
         const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, targetW * targetH);
         for (let dy = 0; dy < targetH; dy++) {
@@ -697,8 +789,8 @@ export class CrispFrameRenderer {
             dst32[outOff + dx] = src32[rowOff + sx] ?? 0;
           }
         }
+        ctx.putImageData(this.reusableImageData, 0, 0);
       }
-      ctx.putImageData(this.reusableImageData, 0, 0);
     }
   }
 
@@ -748,9 +840,10 @@ export class CrispFrameRenderer {
       !this.program ||
       !this.texture
     ) {
-      if (this.canvas.width !== w || this.canvas.height !== h) {
-        this.canvas.width = w;
-        this.canvas.height = h;
+      const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix);
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
       }
       if (!this.ctx2d) {
         this.ctx2d =
@@ -762,9 +855,9 @@ export class CrispFrameRenderer {
       if (this.ctx2d) {
         this.ctx2d.imageSmoothingEnabled = !isPix;
         if (!isPix) {
-          this.ctx2d.imageSmoothingQuality = "high";
+          this.ctx2d.imageSmoothingQuality = this.isWindows ? "medium" : "high";
         }
-        this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+        this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, targetW, targetH);
       }
       return;
     }
@@ -772,45 +865,7 @@ export class CrispFrameRenderer {
     const gl = this.gl;
     this.syncWebGLFilter(isPix);
 
-    let targetW = w;
-    let targetH = h;
-    let vw = w;
-    let vh = h;
-    let vx = 0;
-    let vy = 0;
-
-    if (!isPix) {
-      const dpr = Math.max(1, window.devicePixelRatio || 1);
-      const rect = this.getCachedCssSize();
-      const scaleCap = w >= 1920 ? 1.5 : 2.0;
-      const maxCapPx = 2880;
-      const maxBackingW = Math.min(maxCapPx, Math.round(w * scaleCap));
-      const maxBackingH = Math.min(maxCapPx, Math.round(h * scaleCap));
-      targetW =
-        rect.width > 0
-          ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))
-          : w;
-      targetH =
-        rect.height > 0
-          ? Math.max(h, Math.min(maxBackingH, Math.round(rect.height * dpr)))
-          : h;
-      vw = targetW;
-      vh = targetH;
-
-      const fitFill = this.canvas.dataset.fitFill === "1";
-      const canvasAspect = targetW / Math.max(1, targetH);
-      const guestAspect = w / Math.max(1, h);
-      if (!fitFill) {
-        if (canvasAspect > guestAspect) {
-          vw = Math.round(targetH * guestAspect);
-          vx = Math.round((targetW - vw) / 2);
-        } else {
-          vh = Math.round(targetW / guestAspect);
-          vy = Math.round((targetH - vh) / 2);
-        }
-      }
-    }
-
+    const { targetW, targetH } = this.computeWebGLBackingViewport(w, h, isPix);
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
@@ -867,18 +922,7 @@ export class CrispFrameRenderer {
       }
     }
 
-    if (vx > 0 || vy > 0) {
-      gl.viewport(0, 0, targetW, targetH);
-      gl.clearColor(0.02, 0.02, 0.025, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
-
-    gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
-    gl.useProgram(this.program);
-    gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
-    const isNativeOneToOne = isPix || (Math.abs(vw - w) <= 4 && Math.abs(vh - h) <= 4);
-    gl.uniform1f(this.uSharpenLoc, sharpen && !isNativeOneToOne ? 0.45 : 0.0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.drawWebGLQuad(gl, w, h, isPix, sharpen);
   }
 
   public dispose(preserveCanvasPixels = false) {

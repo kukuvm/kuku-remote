@@ -1275,8 +1275,9 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
         }
 
         let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        let mut user_logged_in = false;
         if console_sid != 0 && console_sid != 0xFFFF_FFFF {
-            let user_logged_in = is_console_session_user_logged_in(console_sid);
+            user_logged_in = is_console_session_user_logged_in(console_sid);
             if !user_logged_in {
                 logged_in_ticks = 0;
                 let _ = fs::remove_file(&yield_flag);
@@ -1347,13 +1348,18 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             }
         }
 
+        let idle_wait_ms = if user_logged_in && worker_proc.is_none() {
+            5_000
+        } else {
+            450
+        };
         let wake_pair = SERVICE_WAKE_PAIR
             .get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let mut g = wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
         if !*g && !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             let (ng, _) = wake_pair
                 .1
-                .wait_timeout(g, std::time::Duration::from_millis(450))
+                .wait_timeout(g, std::time::Duration::from_millis(idle_wait_ms))
                 .unwrap_or_else(|e| e.into_inner());
             g = ng;
         }
@@ -1742,6 +1748,7 @@ pub fn run_windows_uac_helper() {
     let mut active_worker: Option<(HANDLE, u32, String)> = None;
     let mut worker_used_on_secure_desk = false;
     let mut default_return_ticks: u32 = 0;
+    let mut idle_no_session_ticks: u32 = 0;
 
     loop {
         if let Some((h, _pid, _)) = active_worker.as_ref() {
@@ -1756,10 +1763,32 @@ pub fn run_windows_uac_helper() {
             }
         }
 
+        let session_active = crate::desktop_host::has_active_remote_session_flag();
         let cur_desk = crate::desktop_host::query_active_input_desktop_name();
         let is_secure = cur_desk
             .as_deref()
             .is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("Default"));
+
+        if !session_active && !is_secure {
+            idle_no_session_ticks = idle_no_session_ticks.saturating_add(1);
+            // When 0 remote controllers are connected on Default desktop for >=15s, release the
+            // standby `--uac-desktop-worker` process and sleep 500ms per check (0.0% idle CPU!).
+            if idle_no_session_ticks >= 30
+                && let Some((h, _, _)) = active_worker.take()
+            {
+                unsafe {
+                    let _ = TerminateProcess(h, 0);
+                    let _ = CloseHandle(h);
+                }
+                let _ = fs::remove_file(uac_bridge_endpoint_path());
+                worker_used_on_secure_desk = false;
+                default_return_ticks = 0;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        }
+        idle_no_session_ticks = 0;
+
         let desired_desk = if is_secure {
             sanitize_desktop_arg(cur_desk.as_deref().unwrap_or("Winlogon"))
         } else {
@@ -1834,8 +1863,19 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
         let _ = std::thread::Builder::new()
             .name("kuku-uac-parent-watch".into())
             .spawn(move || {
+                use windows::Win32::Foundation::CloseHandle;
+                use windows::Win32::System::Threading::{
+                    INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+                };
+                unsafe {
+                    if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, supervisor_pid) {
+                        let _ = WaitForSingleObject(h, INFINITE);
+                        let _ = CloseHandle(h);
+                        std::process::exit(0);
+                    }
+                }
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    std::thread::sleep(std::time::Duration::from_millis(2_000));
                     if !is_pid_alive_win32(supervisor_pid) {
                         std::process::exit(0);
                     }

@@ -642,6 +642,7 @@ pub(crate) fn hid_usage_to_x11_keysym(usage: u16) -> Option<u32> {
         0x63 => 0xFFAE,                                  // XK_KP_Decimal
         0x64 => 0x003C,                                  // XK_less (ISO Non-US backslash)
         0x65 => 0xFF67,                                  // XK_Menu
+        0x67 => 0xFFBD,                                  // XK_KP_Equal
         0x68..=0x73 => 0xFFCA + u32::from(usage - 0x68), // XK_F13 .. XK_F24
         0x7F => 0x1008_FF12,                             // XF86XK_AudioMute
         0x80 => 0x1008_FF13,                             // XF86XK_AudioRaiseVolume
@@ -654,6 +655,12 @@ pub(crate) fn hid_usage_to_x11_keysym(usage: u16) -> Option<u32> {
         0xE5 => 0xFFE2,                                  // XK_Shift_R
         0xE6 => 0xFFEA,                                  // XK_Alt_R
         0xE7 => 0xFFEC,                                  // XK_Super_R
+        0xE8 => 0x1008_FF14,                             // XF86XK_AudioPlay
+        0xE9 => 0x1008_FF17,                             // XF86XK_AudioNext
+        0xEA => 0x1008_FF16,                             // XF86XK_AudioPrev
+        0xEB => 0x1008_FF03,                             // XF86XK_MonBrightnessDown
+        0xEC => 0x1008_FF02,                             // XF86XK_MonBrightnessUp
+        0xED => 0x1008_FF2C,                             // XF86XK_Eject
         _ => return None,
     };
     Some(ks)
@@ -744,6 +751,7 @@ pub(crate) fn hid_usage_to_linux_evdev_keycode(usage: u16) -> Option<u16> {
         0x63 => 83, // KEY_KPDOT
         0x64 => 86, // KEY_102ND
         0x65 => 127, // KEY_COMPOSE / MENU
+        0x67 => 117, // KEY_KPEQUAL
         0x68..=0x73 => 183 + (usage - 0x68), // KEY_F13 .. KEY_F24
         0x7F => 113, // KEY_MUTE
         0x80 => 115, // KEY_VOLUMEUP
@@ -756,6 +764,12 @@ pub(crate) fn hid_usage_to_linux_evdev_keycode(usage: u16) -> Option<u16> {
         0xE5 => 54,  // KEY_RIGHTSHIFT
         0xE6 => 100, // KEY_RIGHTALT
         0xE7 => 126, // KEY_RIGHTMETA
+        0xE8 => 164, // KEY_PLAYPAUSE
+        0xE9 => 163, // KEY_NEXTSONG
+        0xEA => 165, // KEY_PREVIOUSSONG
+        0xEB => 224, // KEY_BRIGHTNESSDOWN
+        0xEC => 225, // KEY_BRIGHTNESSUP
+        0xED => 161, // KEY_EJECTCD
         _ => return None,
     };
     Some(ev)
@@ -2217,7 +2231,7 @@ fn build_linux_permission_hint(screen_ok: bool, input_ok: bool) -> Option<String
 #[cfg(target_os = "linux")]
 static LINUX_INPUT_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
 
-pub fn permission_status() -> DesktopPermissionStatus {
+pub fn core_capture_input_permissions() -> (bool, bool) {
     #[cfg(target_os = "linux")]
     {
         let gui = has_gui_session();
@@ -2256,6 +2270,19 @@ pub fn permission_status() -> DesktopPermissionStatus {
         } else {
             LINUX_INPUT_HINT_LOGGED.store(false, Ordering::Relaxed);
         }
+        (screen_ok, input_ok)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (false, false)
+    }
+}
+
+pub fn permission_status() -> DesktopPermissionStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let gui = has_gui_session();
+        let (screen_ok, input_ok) = core_capture_input_permissions();
         let elevated = unsafe { sys_dl::geteuid() == 0 };
         DesktopPermissionStatus {
             supported: gui,
@@ -2269,11 +2296,12 @@ pub fn permission_status() -> DesktopPermissionStatus {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let (screen_capture_granted, input_control_granted) = core_capture_input_permissions();
         DesktopPermissionStatus {
             supported: false,
             platform: std::env::consts::OS.to_owned(),
-            screen_capture_granted: false,
-            input_control_granted: false,
+            screen_capture_granted,
+            input_control_granted,
             is_elevated: false,
             firewall_ready: false,
             virtual_display_ready: false,
@@ -2848,9 +2876,28 @@ fn capture_wayland_grim_ppm(mon: &DesktopMonitorInfo) -> Option<(u32, u32, Vec<u
 }
 
 #[cfg(target_os = "linux")]
+fn capture_wayland_grim_full_desktop() -> Option<(u32, u32, Vec<u8>)> {
+    if !has_wayland_env() || !command_exists("grim") {
+        return None;
+    }
+    const MAX_PPM: usize = 96 * 1024 * 1024;
+    let timeout = Duration::from_millis(750);
+    let want_cursor = super::is_cursor_capture_enabled();
+    let full_args: &[&str] = if want_cursor {
+        &["-c", "-t", "ppm", "-"]
+    } else {
+        &["-t", "ppm", "-"]
+    };
+    let ppm = run_command_stdout_bounded("grim", full_args, timeout, MAX_PPM)?;
+    parse_ppm_p6_to_rgba(&ppm).ok()
+}
+
+#[cfg(target_os = "linux")]
 fn linux_capture_worker_loop() {
     let (lock, cvar) = capture_ctrl();
     let mut x11_sess: Option<X11CaptureSession> = None;
+    let mut x11_multi_sessions: Vec<Option<X11CaptureSession>> = Vec::new();
+    let mut multi_bufs: Vec<Vec<u8>> = Vec::new();
     let mut scratch_rgba: Vec<u8> = Vec::new();
     let mut last_dirty_hash: u64 = 0;
     let mut has_emitted_seed = false;
@@ -2867,6 +2914,10 @@ fn linux_capture_worker_loop() {
                     drop(g);
                     // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
                     x11_sess = None;
+                    x11_multi_sessions.clear();
+                    x11_multi_sessions.shrink_to_fit();
+                    multi_bufs.clear();
+                    multi_bufs.shrink_to_fit();
                     scratch_rgba.clear();
                     scratch_rgba.shrink_to_fit();
                     has_emitted_seed = false;
@@ -2891,19 +2942,178 @@ fn linux_capture_worker_loop() {
             active_mon_key = mon_key;
             has_emitted_seed = false;
             last_dirty_hash = 0;
+            if mon.id != super::ALL_MONITORS_TARGET_ID && !x11_multi_sessions.is_empty() {
+                x11_multi_sessions.clear();
+                multi_bufs.clear();
+            }
         }
 
         let tick_start = Instant::now();
         let mut captured_dims: Option<(u32, u32)> = None;
+        let mut already_scaled = false;
         let mut using_wayland_grim = false;
         let wayland_sess = is_wayland_session();
+        let max_short = LINUX_MAX_HEIGHT.load(Ordering::Relaxed);
 
+        if mon.id == super::ALL_MONITORS_TARGET_ID {
+            let mons: Vec<DesktopMonitorInfo> = list_monitors()
+                .into_iter()
+                .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID)
+                .take(4)
+                .collect();
+            if let Some(vbounds) = super::compute_virtual_desktop_bounds(&mons) {
+                let (canvas_w, canvas_h) = super::compute_all_monitors_canvas_dims(
+                    vbounds.width,
+                    vbounds.height,
+                    max_short,
+                );
+                if wayland_sess {
+                    x11_sess = None;
+                    x11_multi_sessions.clear();
+                    if let Some((gw, gh, grgba)) = capture_wayland_grim_full_desktop() {
+                        let full_src = [super::MonitorRgbaSource {
+                            monitor: &vbounds,
+                            src_w: gw,
+                            src_h: gh,
+                            rgba: &grgba,
+                        }];
+                        if super::composite_monitors_into_rgba_canvas(
+                            &vbounds,
+                            canvas_w,
+                            canvas_h,
+                            &full_src,
+                            &mut scratch_rgba,
+                        ) {
+                            captured_dims = Some((canvas_w, canvas_h));
+                            already_scaled = true;
+                            using_wayland_grim = true;
+                        }
+                    }
+                    if captured_dims.is_none() {
+                        let mut per_frames: Vec<(usize, u32, u32, Vec<u8>)> =
+                            Vec::with_capacity(mons.len());
+                        for (idx, m) in mons.iter().enumerate() {
+                            if let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(m) {
+                                per_frames.push((idx, gw, gh, grgba));
+                            }
+                        }
+                        if !per_frames.is_empty() {
+                            let mut sources = Vec::with_capacity(per_frames.len());
+                            for (idx, gw, gh, grgba) in &per_frames {
+                                sources.push(super::MonitorRgbaSource {
+                                    monitor: &mons[*idx],
+                                    src_w: *gw,
+                                    src_h: *gh,
+                                    rgba: grgba,
+                                });
+                            }
+                            if super::composite_monitors_into_rgba_canvas(
+                                &vbounds,
+                                canvas_w,
+                                canvas_h,
+                                &sources,
+                                &mut scratch_rgba,
+                            ) {
+                                captured_dims = Some((canvas_w, canvas_h));
+                                already_scaled = true;
+                                using_wayland_grim = true;
+                            }
+                        }
+                    }
+                } else {
+                    if has_x11_env() {
+                        x11_sess = None;
+                        x11_multi_sessions.resize_with(mons.len(), || None);
+                        multi_bufs.resize_with(mons.len(), Vec::new);
+                        let mut dims_per_idx: Vec<Option<(u32, u32)>> =
+                            Vec::with_capacity(mons.len());
+                        for (idx, m) in mons.iter().enumerate() {
+                            if x11_multi_sessions[idx].is_none() {
+                                x11_multi_sessions[idx] = X11CaptureSession::open();
+                            }
+                            let got = if let Some(ref mut sess) = x11_multi_sessions[idx] {
+                                let d = sess.capture_monitor_into(m, &mut multi_bufs[idx]);
+                                if d.is_none() {
+                                    x11_multi_sessions[idx] = None;
+                                }
+                                d
+                            } else {
+                                None
+                            };
+                            dims_per_idx.push(got);
+                        }
+                        let mut sources = Vec::with_capacity(mons.len());
+                        for (idx, m) in mons.iter().enumerate() {
+                            if let Some((sw, sh)) = dims_per_idx[idx] {
+                                sources.push(super::MonitorRgbaSource {
+                                    monitor: m,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    rgba: &multi_bufs[idx],
+                                });
+                            }
+                        }
+                        if !sources.is_empty()
+                            && super::composite_monitors_into_rgba_canvas(
+                                &vbounds,
+                                canvas_w,
+                                canvas_h,
+                                &sources,
+                                &mut scratch_rgba,
+                            )
+                        {
+                            captured_dims = Some((canvas_w, canvas_h));
+                            already_scaled = true;
+                        }
+                    }
+                    if captured_dims.is_none()
+                        && let Some((gw, gh, grgba)) = capture_wayland_grim_full_desktop()
+                    {
+                        let full_src = [super::MonitorRgbaSource {
+                            monitor: &vbounds,
+                            src_w: gw,
+                            src_h: gh,
+                            rgba: &grgba,
+                        }];
+                        if super::composite_monitors_into_rgba_canvas(
+                            &vbounds,
+                            canvas_w,
+                            canvas_h,
+                            &full_src,
+                            &mut scratch_rgba,
+                        ) {
+                            captured_dims = Some((canvas_w, canvas_h));
+                            already_scaled = true;
+                            using_wayland_grim = true;
+                        }
+                    }
+                }
+            } else if let Some(single) = mons.first() {
+                if wayland_sess {
+                    x11_sess = None;
+                    if let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(single) {
+                        scratch_rgba = grgba;
+                        captured_dims = Some((gw, gh));
+                        using_wayland_grim = true;
+                    }
+                } else if has_x11_env() {
+                    if x11_sess.is_none() {
+                        x11_sess = X11CaptureSession::open();
+                    }
+                    if let Some(ref mut sess) = x11_sess {
+                        captured_dims = sess.capture_monitor_into(single, &mut scratch_rgba);
+                        if captured_dims.is_none() {
+                            x11_sess = None;
+                        }
+                    }
+                }
+            }
         // CRITICAL: Under Wayland compositors with XWayland enabled (Hyprland, Sway, KDE, GNOME),
         // `DISPLAY` is set (`has_x11_env() == true`), and `XShmGetImage` on the XWayland root window
         // succeeds with zero X11 errors — returning a 100% solid black framebuffer (`RGB = 0,0,0`)!
         // Therefore, Wayland sessions MUST capture via native Wayland (`grim` / `wlr-screencopy`)
         // and never touch `X11CaptureSession`.
-        if wayland_sess {
+        } else if wayland_sess {
             x11_sess = None;
             if let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon) {
                 scratch_rgba = grgba;
@@ -2934,9 +3144,9 @@ fn linux_capture_worker_loop() {
         }
 
         if let Some((raw_w, raw_h)) = captured_dims {
-            let max_short = LINUX_MAX_HEIGHT.load(Ordering::Relaxed);
-            let (out_w, out_h, candidate_rgba) = if let Some(scaled) =
-                super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
+            let (out_w, out_h, candidate_rgba) = if !already_scaled
+                && let Some(scaled) =
+                    super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
             {
                 scaled
             } else {
@@ -4451,7 +4661,12 @@ fn dispatch_input_cli_fallback(
             }
             Ok(())
         }
-        KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+        KrpInputPacket::WheelScroll {
+            line_units,
+            dx,
+            dy,
+            ..
+        } => {
             let (sx, sy) = precomputed_wheel.unwrap_or_else(|| compute_wheel_clicks(*line_units, *dx, *dy));
             if use_xdotool {
                 if sy != 0 {
@@ -4529,7 +4744,10 @@ fn dispatch_input_cli_fallback(
             }
             Ok(())
         }
-        KrpInputPacket::Gamepad { .. } | KrpInputPacket::ReleaseAll => Ok(()),
+        KrpInputPacket::Gamepad { .. }
+        | KrpInputPacket::TrackpadGesture { .. }
+        | KrpInputPacket::TargetBind { .. }
+        | KrpInputPacket::ReleaseAll => Ok(()),
     }
 }
 
@@ -4731,6 +4949,8 @@ fn try_dispatch_via_uinput(
         },
         KrpInputPacket::Gamepad { .. }
         | KrpInputPacket::Multitouch { .. }
+        | KrpInputPacket::TrackpadGesture { .. }
+        | KrpInputPacket::TargetBind { .. }
         | KrpInputPacket::ReleaseAll => true,
     }
 }
@@ -4995,6 +5215,8 @@ fn try_dispatch_via_xtest(
         },
         KrpInputPacket::Gamepad { .. }
         | KrpInputPacket::Multitouch { .. }
+        | KrpInputPacket::TrackpadGesture { .. }
+        | KrpInputPacket::TargetBind { .. }
         | KrpInputPacket::ReleaseAll => true,
     }
 }
@@ -5009,6 +5231,8 @@ pub fn dispatch_input(
         state.last_buttons = 0;
         state.multitouch_down = false;
         state.held_modifier_mask = 0;
+        state.fn_globe_held = false;
+        state.pinch_zoom_accum = 0.0;
         #[cfg(target_os = "linux")]
         if !cfg!(test) {
             let _ = with_existing_uinput_injector(|inj| {
@@ -5043,6 +5267,16 @@ pub fn dispatch_input(
 
     #[cfg(target_os = "linux")]
     {
+        let live_all;
+        let monitor = if !cfg!(test)
+            && monitor.id == super::ALL_MONITORS_TARGET_ID
+            && let Some(vb) = super::compute_virtual_desktop_bounds(&list_monitors())
+        {
+            live_all = vb;
+            &live_all
+        } else {
+            monitor
+        };
         if let KrpInputPacket::Multitouch { normalized, slots } = packet {
             if let Some(synthetic) =
                 super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
@@ -5067,8 +5301,86 @@ pub fn dispatch_input(
             }
         }
 
+        if let KrpInputPacket::TrackpadGesture {
+            kind,
+            phase,
+            value,
+            ..
+        } = packet
+        {
+            use kuku_proto::{TrackpadGestureKind, TrackpadGesturePhase};
+            match kind {
+                TrackpadGestureKind::Magnify => {
+                    match phase {
+                        TrackpadGesturePhase::Began => {
+                            state.pinch_zoom_accum = *value;
+                        }
+                        TrackpadGesturePhase::Changed
+                        | TrackpadGesturePhase::None
+                        | TrackpadGesturePhase::Ended
+                        | TrackpadGesturePhase::Cancelled => {
+                            state.pinch_zoom_accum += *value;
+                        }
+                        TrackpadGesturePhase::MayBegin => {}
+                    }
+                    if state.pinch_zoom_accum.abs() >= 0.04 {
+                        let steps =
+                            (state.pinch_zoom_accum * 10.0).round().clamp(-5.0, 5.0) as i32;
+                        state.pinch_zoom_accum = 0.0;
+                        if steps != 0 {
+                            let chord = if steps > 0 { "ctrl+=" } else { "ctrl+-" };
+                            for _ in 0..steps.unsigned_abs() {
+                                let _ = send_key_combo(chord);
+                            }
+                        }
+                    }
+                    if matches!(
+                        phase,
+                        TrackpadGesturePhase::Ended | TrackpadGesturePhase::Cancelled
+                    ) {
+                        state.pinch_zoom_accum = 0.0;
+                    }
+                }
+                TrackpadGestureKind::Rotate => {}
+                TrackpadGestureKind::SmartMagnify => {
+                    let _ = send_key_combo("ctrl+0");
+                }
+                TrackpadGestureKind::SwipeNav => {
+                    if *value < -0.05 {
+                        let _ = send_key_combo("alt+left");
+                    } else if *value > 0.05 {
+                        let _ = send_key_combo("alt+right");
+                    }
+                }
+                TrackpadGestureKind::MissionControl
+                | TrackpadGestureKind::AppExpose
+                | TrackpadGestureKind::Launchpad => {
+                    let _ = send_key_combo("mission_control");
+                }
+                TrackpadGestureKind::SwitchSpace => {
+                    if *value < -0.05 {
+                        let _ = send_key_combo("space_left");
+                    } else if *value > 0.05 {
+                        let _ = send_key_combo("space_right");
+                    }
+                }
+                TrackpadGestureKind::ShowDesktop => {
+                    let _ = send_key_combo("show_desktop");
+                }
+                TrackpadGestureKind::LookupQuickLook => {
+                    let _ = send_key_combo("space");
+                }
+            }
+            return Ok(());
+        }
+
         let wheel_clicks = match packet {
-            KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+            KrpInputPacket::WheelScroll {
+                line_units,
+                dx,
+                dy,
+                ..
+            } => {
                 let clicks = compute_wheel_clicks(*line_units, *dx, *dy);
                 if clicks == (0, 0) {
                     return Ok(());
@@ -5355,7 +5667,7 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                     }
                     Ok("sent Ctrl+Alt+Delete".into())
                 }
-                "mission_control" | "start_menu" => {
+                "mission_control" | "app_expose" | "launchpad" | "start_menu" => {
                     if !cfg!(test) {
                         inject_combo_with_fallback(
                             &[0xFFEB],
@@ -5365,6 +5677,61 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                         )?;
                     }
                     Ok("sent Super".into())
+                }
+                "space_left" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3, 0xFFE9],
+                            Some(0xFF51),
+                            "Control_L+Alt_L+Left",
+                            &["29:1", "56:1", "105:1", "105:0", "56:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+Alt+Left".into())
+                }
+                "space_right" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3, 0xFFE9],
+                            Some(0xFF53),
+                            "Control_L+Alt_L+Right",
+                            &["29:1", "56:1", "106:1", "106:0", "56:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+Alt+Right".into())
+                }
+                "input_source_switch" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFEB],
+                            Some(0x0020),
+                            "Super_L+space",
+                            &["125:1", "57:1", "57:0", "125:0"],
+                        )?;
+                    }
+                    Ok("sent Super+Space".into())
+                }
+                "emoji_picker" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x002E),
+                            "Control_L+period",
+                            &["29:1", "52:1", "52:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+.".into())
+                }
+                "lookup_quicklook" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[],
+                            Some(0x0020),
+                            "space",
+                            &["57:1", "57:0"],
+                        )?;
+                    }
+                    Ok("sent Space".into())
                 }
                 "show_desktop" => {
                     if !cfg!(test) {
@@ -6070,6 +6437,24 @@ pub fn list_monitor_display_modes(
 ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
     #[cfg(target_os = "linux")]
     {
+        if monitor.id == super::ALL_MONITORS_TARGET_ID {
+            let vb = super::compute_virtual_desktop_bounds(&list_monitors())
+                .unwrap_or_else(|| monitor.clone());
+            let cur = (vb.width.max(320), vb.height.max(240));
+            return Ok(kuku_proto::DisplayModesSnapshot {
+                current: cur,
+                original: cur,
+                modes: vec![kuku_proto::DisplayResolutionOption {
+                    width: cur.0,
+                    height: cur.1,
+                    is_native: true,
+                    has_hi_dpi: false,
+                    has_lo_dpi: true,
+                }],
+                current_hi_dpi: false,
+                supports_hi_dpi: false,
+            });
+        }
         let Some(info) = query_xrandr_output_modes(monitor) else {
             let cur = (monitor.width, monitor.height);
             return Ok(kuku_proto::DisplayModesSnapshot {
@@ -6148,6 +6533,12 @@ pub fn set_monitor_display_resolution(
     #[cfg(target_os = "linux")]
     {
         let _ = hi_dpi;
+        if monitor.id == super::ALL_MONITORS_TARGET_ID {
+            return Err(
+                "COMBINED_DESKTOP_FIXED_TOPOLOGY: display resolution cannot be changed on combined All Displays view"
+                    .into(),
+            );
+        }
         let Some(info) = query_xrandr_output_modes(monitor) else {
             return Err("当前系统暂不支持远程切换物理屏幕分辨率".into());
         };
@@ -6410,6 +6801,12 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let clean = target_id.trim();
+        if clean == super::ALL_MONITORS_TARGET_ID {
+            return Err(
+                "VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: combined desktop target cannot be removed"
+                    .into(),
+            );
+        }
         let is_all = clean.is_empty() || clean.eq_ignore_ascii_case("all");
         if is_all {
             let mut outputs = LINUX_VIRTUAL_OUTPUTS

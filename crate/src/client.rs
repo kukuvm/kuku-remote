@@ -429,6 +429,8 @@ pub(crate) struct PendingKrpHandshake {
     attempt_id: String,
     endpoint: String,
     via_relay: bool,
+    is_lan_endpoint: bool,
+    connected_peer_addr: Option<std::net::SocketAddr>,
     transport_kind: TransportPathKind,
     shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
     relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
@@ -632,6 +634,8 @@ impl PendingKrpHandshake {
         KrpRemoteClient::finalize_connected_session(
             &self.endpoint,
             self.via_relay,
+            self.is_lan_endpoint,
+            self.connected_peer_addr,
             self.transport_kind,
             self.shared_udp_transport,
             self.relay_caps,
@@ -700,7 +704,8 @@ const UDP_MULTIPACKET_REASM_GRACE: Duration = Duration::from_millis(35);
 const UDP_SINGLE_PKT_DROP_GRACE: Duration = Duration::from_millis(10);
 
 /// Extracts Annex-B NAL unit payloads (stripped of `00 00 01` / `00 00 00 01` start codes and
-/// trailing zero padding) for lightweight SPS/PPS/VPS/IDR inspection.
+/// trailing zero padding) for unit-test SPS/PPS/VPS/IDR verification.
+#[cfg(test)]
 fn split_annex_b_nalus(annex_b: &[u8]) -> Vec<&[u8]> {
     let len = annex_b.len();
     let mut nalus = Vec::new();
@@ -745,6 +750,163 @@ fn split_annex_b_nalus(annex_b: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
+#[derive(Default)]
+struct AnnexBHeaderScan<'a> {
+    vps: Option<&'a [u8]>,
+    sps: Option<&'a [u8]>,
+    pps: Option<&'a [u8]>,
+    has_vcl: bool,
+    has_key_vcl: bool,
+}
+
+#[inline]
+fn trim_trailing_annex_b_zeros(slice: &[u8]) -> &[u8] {
+    let mut end = slice.len();
+    while end > 0 && slice[end - 1] == 0 {
+        end -= 1;
+    }
+    &slice[..end]
+}
+
+/// Zero-allocation bounded Annex-B parameter-set & VCL header scanner.
+///
+/// Scans start codes from index `0` and **stops immediately** upon hitting the first VCL slice
+/// header (`1..=5` for H.264, `0..=31` for HEVC) — reading `< 16 bytes` on typical P-frames and
+/// `< 96 bytes` on inline-SPS/PPS keyframes instead of scanning 8–500 KB slice payloads byte-by-byte.
+/// On non-keyframes with already-cached parameter sets (`!full_prefix_scan`), non-VCL prefix
+/// scanning (e.g. large SEI metadata) is bounded to the first `2048` bytes unless an inline
+/// `VPS`/`SPS`/`PPS` NAL is opened.
+fn scan_annex_b_parameter_sets_bounded(
+    annex_b: &[u8],
+    is_hevc: bool,
+    full_prefix_scan: bool,
+) -> AnnexBHeaderScan<'_> {
+    const NON_KEYFRAME_SCAN_CAP: usize = 2048;
+    let len = annex_b.len();
+    let mut max_scan = if full_prefix_scan {
+        len
+    } else {
+        len.min(NON_KEYFRAME_SCAN_CAP)
+    };
+    let mut out = AnnexBHeaderScan::default();
+    let mut i = 0usize;
+    // `(nal_payload_start, kind)` where `kind`: 1 = VPS, 2 = SPS, 3 = PPS.
+    let mut open_param: Option<(usize, u8)> = None;
+    let mut saw_any_start_code = false;
+
+    while i + 2 < max_scan {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 {
+            let sc_len = if annex_b[i + 2] == 1 {
+                3
+            } else if i + 3 < len && annex_b[i + 2] == 0 && annex_b[i + 3] == 1 {
+                4
+            } else {
+                0
+            };
+            if sc_len > 0 {
+                saw_any_start_code = true;
+                if let Some((p_start, p_kind)) = open_param.take() {
+                    let trimmed = trim_trailing_annex_b_zeros(&annex_b[p_start..i]);
+                    if !trimmed.is_empty() {
+                        match p_kind {
+                            1 => out.vps = Some(trimmed),
+                            2 => out.sps = Some(trimmed),
+                            3 => out.pps = Some(trimmed),
+                            _ => {}
+                        }
+                    }
+                }
+                let nal_start = i + sc_len;
+                if nal_start >= len {
+                    break;
+                }
+                // Guard back-to-back start codes / leading zero padding (`00 00 01` immediately at `nal_start`).
+                if nal_start + 2 < len
+                    && annex_b[nal_start] == 0
+                    && annex_b[nal_start + 1] == 0
+                    && (annex_b[nal_start + 2] == 1
+                        || (nal_start + 3 < len
+                            && annex_b[nal_start + 2] == 0
+                            && annex_b[nal_start + 3] == 1))
+                {
+                    i = nal_start;
+                    continue;
+                }
+                if is_hevc {
+                    if nal_start + 1 < len && (annex_b[nal_start + 1] & 0x07) != 0 {
+                        let nal_type = (annex_b[nal_start] >> 1) & 0x3f;
+                        match nal_type {
+                            32 => {
+                                open_param = Some((nal_start, 1));
+                                max_scan = len;
+                            }
+                            33 => {
+                                open_param = Some((nal_start, 2));
+                                max_scan = len;
+                            }
+                            34 => {
+                                open_param = Some((nal_start, 3));
+                                max_scan = len;
+                            }
+                            16..=21 => {
+                                out.has_key_vcl = true;
+                                out.has_vcl = true;
+                                break;
+                            }
+                            0..=31 => {
+                                out.has_vcl = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let nal_type = annex_b[nal_start] & 0x1f;
+                    match nal_type {
+                        7 => {
+                            open_param = Some((nal_start, 2));
+                            max_scan = len;
+                        }
+                        8 => {
+                            open_param = Some((nal_start, 3));
+                            max_scan = len;
+                        }
+                        5 => {
+                            out.has_key_vcl = true;
+                            out.has_vcl = true;
+                            break;
+                        }
+                        1..=4 => {
+                            out.has_vcl = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i = nal_start + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some((p_start, p_kind)) = open_param.take() {
+        let trimmed = trim_trailing_annex_b_zeros(&annex_b[p_start..len]);
+        if !trimmed.is_empty() {
+            match p_kind {
+                1 => out.vps = Some(trimmed),
+                2 => out.sps = Some(trimmed),
+                3 => out.pps = Some(trimmed),
+                _ => {}
+            }
+        }
+    } else if !out.has_vcl && max_scan < len && saw_any_start_code {
+        out.has_vcl = true;
+    }
+
+    out
+}
+
 const MAX_NON_DESTRUCTIVE_H264_RING: usize = 96;
 
 /// Shared lock-free-seq latest frame buffer consumed by UI canvas or `RemotePhoneVmControl`.
@@ -760,6 +922,8 @@ pub struct LatestRemoteFrameStore {
     cached_h264_params: Mutex<(Option<Vec<u8>>, Option<Vec<u8>>)>,
     #[allow(clippy::type_complexity)]
     cached_hevc_params: Mutex<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)>,
+    has_cached_h264_params: AtomicBool,
+    has_cached_hevc_params: AtomicBool,
     h264_stream_active: AtomicBool,
     stream_epoch: AtomicU64,
     last_delivered_h264_seq: AtomicU32,
@@ -779,6 +943,8 @@ impl Default for LatestRemoteFrameStore {
             h264_queue: Mutex::new(VecDeque::with_capacity(MAX_NON_DESTRUCTIVE_H264_RING)),
             cached_h264_params: Mutex::new((None, None)),
             cached_hevc_params: Mutex::new((None, None, None)),
+            has_cached_h264_params: AtomicBool::new(false),
+            has_cached_hevc_params: AtomicBool::new(false),
             h264_stream_active: AtomicBool::new(false),
             stream_epoch: AtomicU64::new(0),
             last_delivered_h264_seq: AtomicU32::new(0),
@@ -881,67 +1047,61 @@ impl LatestRemoteFrameStore {
     }
 
     fn normalize_and_cache_parameter_sets(&self, frame: &mut EncodedH264Frame) -> bool {
-        let nalus = split_annex_b_nalus(&frame.annex_b);
         if frame.is_hevc {
-            let mut found_vps: Option<&[u8]> = None;
-            let mut found_sps: Option<&[u8]> = None;
-            let mut found_pps: Option<&[u8]> = None;
-            let mut has_irap = false;
-            let mut has_vcl = false;
-            for nalu in nalus {
-                if nalu.len() < 2 {
-                    continue;
-                }
-                let nal_type = (nalu[0] >> 1) & 0x3f;
-                match nal_type {
-                    32 => found_vps = Some(nalu),
-                    33 => found_sps = Some(nalu),
-                    34 => found_pps = Some(nalu),
-                    16..=21 => {
-                        has_irap = true;
-                        has_vcl = true;
-                    }
-                    0..=31 => {
-                        has_vcl = true;
-                    }
-                    _ => {}
-                }
+            let full_prefix_scan =
+                frame.keyframe || !self.has_cached_hevc_params.load(Ordering::Relaxed);
+            let scan =
+                scan_annex_b_parameter_sets_bounded(&frame.annex_b, true, full_prefix_scan);
+            if scan.has_key_vcl {
+                frame.keyframe = true;
             }
-            let cached_triple = if let Ok(mut g) = self.cached_hevc_params.lock() {
-                if let Some(v) = found_vps {
-                    g.0 = Some(v.to_vec());
+            let has_new_params =
+                scan.vps.is_some() || scan.sps.is_some() || scan.pps.is_some();
+            let need_cached_inject = frame.keyframe
+                && (scan.vps.is_none() || scan.sps.is_none() || scan.pps.is_none());
+            let cached_triple = if has_new_params || need_cached_inject {
+                if let Ok(mut g) = self.cached_hevc_params.lock() {
+                    if let Some(v) = scan.vps {
+                        g.0 = Some(v.to_vec());
+                    }
+                    if let Some(s) = scan.sps {
+                        g.1 = Some(s.to_vec());
+                    }
+                    if let Some(p) = scan.pps {
+                        g.2 = Some(p.to_vec());
+                    }
+                    if g.0.is_some() && g.1.is_some() && g.2.is_some() {
+                        self.has_cached_hevc_params.store(true, Ordering::Relaxed);
+                    }
+                    if need_cached_inject {
+                        (g.0.clone(), g.1.clone(), g.2.clone())
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
                 }
-                if let Some(s) = found_sps {
-                    g.1 = Some(s.to_vec());
-                }
-                if let Some(p) = found_pps {
-                    g.2 = Some(p.to_vec());
-                }
-                (g.0.clone(), g.1.clone(), g.2.clone())
             } else {
                 (None, None, None)
             };
-            if !has_vcl {
+            if !scan.has_vcl {
                 return false;
             }
-            if has_irap {
-                frame.keyframe = true;
-            }
-            if frame.keyframe
-                && (found_vps.is_none() || found_sps.is_none() || found_pps.is_none())
+            if need_cached_inject
                 && let (Some(vps), Some(sps), Some(pps)) = cached_triple
             {
-                let mut merged =
-                    Vec::with_capacity(12 + vps.len() + sps.len() + pps.len() + frame.annex_b.len());
-                if found_vps.is_none() {
+                let mut merged = Vec::with_capacity(
+                    12 + vps.len() + sps.len() + pps.len() + frame.annex_b.len(),
+                );
+                if scan.vps.is_none() {
                     merged.extend_from_slice(&[0, 0, 0, 1]);
                     merged.extend_from_slice(&vps);
                 }
-                if found_sps.is_none() {
+                if scan.sps.is_none() {
                     merged.extend_from_slice(&[0, 0, 0, 1]);
                     merged.extend_from_slice(&sps);
                 }
-                if found_pps.is_none() {
+                if scan.pps.is_none() {
                     merged.extend_from_slice(&[0, 0, 0, 1]);
                     merged.extend_from_slice(&pps);
                 }
@@ -955,57 +1115,52 @@ impl LatestRemoteFrameStore {
             }
             true
         } else {
-            let mut found_sps: Option<&[u8]> = None;
-            let mut found_pps: Option<&[u8]> = None;
-            let mut has_idr = false;
-            let mut has_vcl = false;
-            for nalu in nalus {
-                if nalu.is_empty() {
-                    continue;
-                }
-                let nal_type = nalu[0] & 0x1f;
-                match nal_type {
-                    7 => found_sps = Some(nalu),
-                    8 => found_pps = Some(nalu),
-                    5 => {
-                        has_idr = true;
-                        has_vcl = true;
-                    }
-                    1..=4 => {
-                        has_vcl = true;
-                    }
-                    _ => {}
-                }
+            let full_prefix_scan =
+                frame.keyframe || !self.has_cached_h264_params.load(Ordering::Relaxed);
+            let scan =
+                scan_annex_b_parameter_sets_bounded(&frame.annex_b, false, full_prefix_scan);
+            if scan.has_key_vcl {
+                frame.keyframe = true;
             }
-            let cached_pair = if let Ok(mut g) = self.cached_h264_params.lock() {
-                if let Some(s) = found_sps {
-                    g.0 = Some(s.to_vec());
+            let has_new_params = scan.sps.is_some() || scan.pps.is_some();
+            let need_cached_inject =
+                frame.keyframe && (scan.sps.is_none() || scan.pps.is_none());
+            let cached_pair = if has_new_params || need_cached_inject {
+                if let Ok(mut g) = self.cached_h264_params.lock() {
+                    if let Some(s) = scan.sps {
+                        g.0 = Some(s.to_vec());
+                    }
+                    if let Some(p) = scan.pps {
+                        g.1 = Some(p.to_vec());
+                    }
+                    if g.0.is_some() && g.1.is_some() {
+                        self.has_cached_h264_params.store(true, Ordering::Relaxed);
+                    }
+                    if need_cached_inject {
+                        (g.0.clone(), g.1.clone())
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
                 }
-                if let Some(p) = found_pps {
-                    g.1 = Some(p.to_vec());
-                }
-                (g.0.clone(), g.1.clone())
             } else {
                 (None, None)
             };
-            if !has_vcl {
+            if !scan.has_vcl {
                 // Parameter-set-only access unit: cached above for injection into the next IDR slice.
                 return false;
             }
-            if has_idr {
-                frame.keyframe = true;
-            }
-            if frame.keyframe
-                && (found_sps.is_none() || found_pps.is_none())
+            if need_cached_inject
                 && let (Some(sps), Some(pps)) = cached_pair
             {
                 let mut merged =
                     Vec::with_capacity(8 + sps.len() + pps.len() + frame.annex_b.len());
-                if found_sps.is_none() {
+                if scan.sps.is_none() {
                     merged.extend_from_slice(&[0, 0, 0, 1]);
                     merged.extend_from_slice(&sps);
                 }
-                if found_pps.is_none() {
+                if scan.pps.is_none() {
                     merged.extend_from_slice(&[0, 0, 0, 1]);
                     merged.extend_from_slice(&pps);
                 }
@@ -1175,6 +1330,25 @@ impl LatestRemoteFrameStore {
         }
     }
 
+    /// Returns `true` when `last_seq > 0` and an out-of-order future frame (`seq > last_seq + 1`)
+    /// is currently held in `h264_queue` awaiting the reorder/reassembly grace timer.
+    pub fn has_pending_h264_gap_after(&self, last_seq: u32) -> bool {
+        if last_seq == 0 {
+            return false;
+        }
+        let Ok(hq) = self.h264_queue.lock() else {
+            return false;
+        };
+        if hq.is_empty() {
+            return false;
+        }
+        let expected = last_seq.wrapping_add(1);
+        hq.back().is_some_and(|(tail, _)| tail.seq > last_seq)
+            && !hq
+                .iter()
+                .any(|(f, _)| (f.seq > last_seq && f.keyframe) || f.seq == expected)
+    }
+
     /// Returns `true` once the store holds either a contiguous IDR-anchored H.264/HEVC GOP
     /// (`has_ready_h264_after(0)`) or a decoded RGBA frame, ensuring zero-drop client cutover.
     pub fn has_decodable_initial_frame(&self) -> bool {
@@ -1199,16 +1373,9 @@ impl LatestRemoteFrameStore {
         }
     }
 
-    /// Non-destructively encodes the next queued H.264/HEVC Annex-B packet strictly after `last_seq`
-    /// (or starting at a complete decodable IDR GOP when `last_seq == 0`), prefixed with
-    /// [`LIVE_H264_PACKET_MAGIC`].
-    ///
-    /// Retaining frames from the latest IDR keyframe in `h264_queue` ensures reconnecting or
-    /// multi-window `frame_ws` sessions never steal P-frames from each other and never feed an
-    /// orphan P-frame as the first chunk to `WebCodecs`.
-    pub fn encode_next_h264_packet(&self, last_seq: u32) -> (Vec<u8>, u32, bool) {
+    fn select_next_h264_frame(&self, last_seq: u32) -> (Option<EncodedH264Frame>, u32, bool) {
         let Ok(hq) = self.h264_queue.lock() else {
-            return (Vec::new(), last_seq, false);
+            return (None, last_seq, false);
         };
         let eff_last_seq = if last_seq > 0
             && hq
@@ -1223,7 +1390,7 @@ impl LatestRemoteFrameStore {
             if hq.is_empty() {
                 let needs_kf = self.last_delivered_h264_seq.load(Ordering::Relaxed) > 0
                     && self.check_pli_rate_limit(0);
-                return (Vec::new(), 0, needs_kf);
+                return (None, 0, needs_kf);
             }
             let valid_kf_idx = hq
                 .iter()
@@ -1232,10 +1399,9 @@ impl LatestRemoteFrameStore {
             let Some(idx) = valid_kf_idx else {
                 // Never feed an orphan P-frame or gapped GOP to a fresh WebCodecs VideoDecoder!
                 let should_pli = self.check_pli_rate_limit(0);
-                return (Vec::new(), 0, should_pli);
+                return (None, 0, should_pli);
             };
-            let f = &hq[idx].0;
-            let out = Self::encode_magic_h264_packet(f);
+            let f = hq[idx].0.clone();
             let delivered_seq = f.seq;
             drop(hq);
             self.last_delivered_h264_seq
@@ -1243,11 +1409,11 @@ impl LatestRemoteFrameStore {
             if let Ok(mut guard) = self.last_pli_gap.lock() {
                 *guard = None;
             }
-            return (out, delivered_seq, false);
+            return (Some(f), delivered_seq, false);
         }
 
         let Some(first_future_idx) = hq.iter().position(|(f, _)| f.seq > eff_last_seq) else {
-            return (Vec::new(), eff_last_seq, false);
+            return (None, eff_last_seq, false);
         };
         let expected = eff_last_seq.wrapping_add(1);
         let chosen_idx = hq
@@ -1279,10 +1445,9 @@ impl LatestRemoteFrameStore {
             } else {
                 false
             };
-            return (Vec::new(), eff_last_seq, should_pli);
+            return (None, eff_last_seq, should_pli);
         };
-        let f = &hq[idx].0;
-        let out = Self::encode_magic_h264_packet(f);
+        let f = hq[idx].0.clone();
         let delivered_seq = f.seq;
         drop(hq);
         self.last_delivered_h264_seq
@@ -1290,17 +1455,70 @@ impl LatestRemoteFrameStore {
         if let Ok(mut guard) = self.last_pli_gap.lock() {
             *guard = None;
         }
-        (out, delivered_seq, false)
+        (Some(f), delivered_seq, false)
+    }
+
+    /// Non-destructively encodes the next queued H.264/HEVC Annex-B packet strictly after `last_seq`
+    /// (or starting at a complete decodable IDR GOP when `last_seq == 0`), prefixed with
+    /// [`LIVE_H264_PACKET_MAGIC`].
+    ///
+    /// Retaining frames from the latest IDR keyframe in `h264_queue` ensures reconnecting or
+    /// multi-window `frame_ws` sessions never steal P-frames from each other and never feed an
+    /// orphan P-frame as the first chunk to `WebCodecs`.
+    pub fn encode_next_h264_packet(&self, last_seq: u32) -> (Vec<u8>, u32, bool) {
+        let (frame_opt, next_seq, needs_kf) = self.select_next_h264_frame(last_seq);
+        match frame_opt {
+            Some(f) => (Self::encode_magic_h264_packet(&f), next_seq, false),
+            None => (Vec::new(), next_seq, needs_kf),
+        }
+    }
+
+    /// Zero-copy counterpart to [`Self::encode_next_h264_packet`] returning the 20-byte
+    /// [`LIVE_H264_PACKET_MAGIC`] header and shared `Arc<Vec<u8>>` Annex-B payload separately
+    /// so `frame_ws` can stream frames via vectored `IoSlice` writes with 0 heap allocations.
+    #[allow(clippy::type_complexity)]
+    pub fn next_magic_h264_parts(
+        &self,
+        last_seq: u32,
+    ) -> (Option<([u8; 20], Arc<Vec<u8>>)>, u32, bool) {
+        let (frame_opt, next_seq, needs_kf) = self.select_next_h264_frame(last_seq);
+        match frame_opt {
+            Some(f) => {
+                let hdr = Self::build_magic_h264_header(&f);
+                (Some((hdr, f.annex_b)), next_seq, false)
+            }
+            None => (None, next_seq, needs_kf),
+        }
+    }
+
+    /// Returns `(delivered_seq, magic_header_20b, annex_b_arc)` for the next decodable H.264/HEVC
+    /// frame strictly after `after_seq` (`0` for initial IDR GOP pickup) without copying Annex-B bytes.
+    pub fn take_latest_magic_h264_parts(
+        &self,
+        after_seq: u64,
+    ) -> Option<(u64, [u8; 20], Arc<Vec<u8>>)> {
+        let clamped = after_seq.min(u32::MAX as u64) as u32;
+        let (parts, seq, _) = self.next_magic_h264_parts(clamped);
+        let (hdr, annex_b) = parts?;
+        Some((u64::from(seq), hdr, annex_b))
+    }
+
+    #[inline]
+    fn build_magic_h264_header(f: &EncodedH264Frame) -> [u8; 20] {
+        let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
+        let mut hdr = [0u8; 20];
+        hdr[0..4].copy_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
+        hdr[4..8].copy_from_slice(&f.width.to_le_bytes());
+        hdr[8..12].copy_from_slice(&f.height.to_le_bytes());
+        hdr[12..16].copy_from_slice(&f.seq.to_le_bytes());
+        hdr[16..20].copy_from_slice(&pkt_flags.to_le_bytes());
+        hdr
     }
 
     fn encode_magic_h264_packet(f: &EncodedH264Frame) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(20 + f.annex_b.len());
-        let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
-        buf.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&f.width.to_le_bytes());
-        buf.extend_from_slice(&f.height.to_le_bytes());
-        buf.extend_from_slice(&f.seq.to_le_bytes());
-        buf.extend_from_slice(&pkt_flags.to_le_bytes());
+        let hdr = Self::build_magic_h264_header(f);
+        let mut buf = Vec::with_capacity(hdr.len() + f.annex_b.len());
+        buf.extend_from_slice(&hdr);
         buf.extend_from_slice(&f.annex_b);
         buf
     }
@@ -1649,9 +1867,12 @@ struct ClientTunnelStreamEntry {
     forward_state: Arc<LocalForwardState>,
 }
 
+type Rgb565DeltaState = Mutex<Option<(u32, u32, Vec<u8>)>>;
+
 pub struct KrpRemoteClient {
     pub addr: String,
     pub via_relay: bool,
+    pub is_lan_endpoint: bool,
     pub e2ee_active: bool,
     pub transport_kind: TransportPathKind,
     pub handshake_rtt_ms: u32,
@@ -1683,6 +1904,13 @@ pub struct KrpRemoteClient {
     local_forwards: Mutex<HashMap<String, Arc<LocalForwardState>>>,
     last_input_ack: RwLock<Option<(u64, InputAckPacket)>>,
     pub frames: Arc<LatestRemoteFrameStore>,
+    slot_frames: Mutex<HashMap<u16, Arc<LatestRemoteFrameStore>>>,
+    slot_prev_rgb565: Mutex<HashMap<u16, Arc<Rgb565DeltaState>>>,
+    target_slots: Mutex<HashMap<String, u16>>,
+    #[allow(clippy::type_complexity)]
+    extra_slot_subs: Mutex<HashMap<u16, (String, u32, Vec<VideoFrameCodec>)>>,
+    last_bound_input_target: Mutex<Option<String>>,
+    multi_lane_relay: bool,
     latest_cursor: RwLock<CursorShapeSync>,
     pushed_clipboard: RwLock<(u64, String)>,
     pushed_clipboard_bundle: RwLock<(u64, ClipboardBundle)>,
@@ -2110,6 +2338,7 @@ impl KrpRemoteClient {
         let (stream, leftover, relay_caps) = client_ws_connect_with_caps(endpoint, "/krp")
             .await
             .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
+        let connected_peer_addr = ws_stream_peer_addr(&stream);
         let shared_udp_transport = stream.shared_client_udp();
         let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -2125,18 +2354,16 @@ impl KrpRemoteClient {
                 .trim_start_matches("ws://")
                 .trim_start_matches("wss://")
                 .trim_start_matches("udp://")
-                .split('/')
+                .trim_start_matches("tcp://")
+                .split(['/', '?'])
                 .next()
                 .unwrap_or("");
-            host_str
-                .parse::<std::net::SocketAddr>()
-                .ok()
-                .is_some_and(|sa| match sa.ip() {
-                    std::net::IpAddr::V4(v4) => {
-                        v4.is_loopback() || crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
-                    }
-                    std::net::IpAddr::V6(v6) => v6.is_loopback(),
-                })
+            crate::server::is_lan_or_private_peer_desc(host_str)
+                || connected_peer_addr
+                    .is_some_and(|sa| crate::server::is_lan_or_private_ip(sa.ip()))
+                || (connected_peer_addr.is_none()
+                    && crate::udp_fast::resolve_udp_endpoint_addr(endpoint, 17582)
+                        .is_some_and(|sa| crate::server::is_lan_or_private_ip(sa.ip())))
         };
         let e2ee_wait = if via_relay {
             Duration::from_secs(15)
@@ -2396,6 +2623,8 @@ impl KrpRemoteClient {
                     attempt_id,
                     endpoint: endpoint.to_owned(),
                     via_relay,
+                    is_lan_endpoint,
+                    connected_peer_addr,
                     transport_kind,
                     shared_udp_transport,
                     relay_caps,
@@ -2445,6 +2674,8 @@ impl KrpRemoteClient {
                 let client = Self::finalize_connected_session(
                     endpoint,
                     via_relay,
+                    is_lan_endpoint,
+                    connected_peer_addr,
                     transport_kind,
                     shared_udp_transport,
                     relay_caps,
@@ -2469,6 +2700,8 @@ impl KrpRemoteClient {
     fn finalize_connected_session(
         endpoint: &str,
         via_relay: bool,
+        is_lan_endpoint: bool,
+        connected_peer_addr: Option<std::net::SocketAddr>,
         transport_kind: TransportPathKind,
         shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
         relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
@@ -2705,7 +2938,10 @@ impl KrpRemoteClient {
                             rebind_tx,
                             relay_meter: relay_ctrl_meter.clone(),
                         }));
-                    } else if let Some(peer_sock) = crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport)
+                    } else if let Some(peer_sock) = connected_peer_addr
+                        .filter(|_| !via_relay)
+                        .map(|sa| std::net::SocketAddr::new(sa.ip(), uport))
+                        .or_else(|| crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport))
                         .filter(|sa| {
                             !crate::ws::is_marked_public_wan_relay_target(endpoint)
                                 || !crate::ws::is_non_global_relay_ip(sa.ip())
@@ -2753,6 +2989,7 @@ impl KrpRemoteClient {
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
             via_relay,
+            is_lan_endpoint,
             e2ee_active: e2ee_tid.is_some(),
             transport_kind,
             handshake_rtt_ms,
@@ -2783,6 +3020,12 @@ impl KrpRemoteClient {
             local_forwards: Mutex::new(HashMap::new()),
             last_input_ack: RwLock::new(None),
             frames: Arc::clone(&frames),
+            slot_frames: Mutex::new(HashMap::new()),
+            slot_prev_rgb565: Mutex::new(HashMap::new()),
+            target_slots: Mutex::new(HashMap::new()),
+            extra_slot_subs: Mutex::new(HashMap::new()),
+            last_bound_input_target: Mutex::new(None),
+            multi_lane_relay,
             latest_cursor: RwLock::new(CursorShapeSync::default()),
             pushed_clipboard: RwLock::new((0, String::new())),
             pushed_clipboard_bundle: RwLock::new((0, ClipboardBundle::default())),
@@ -2876,8 +3119,8 @@ impl KrpRemoteClient {
                                             Ordering::Relaxed,
                                         );
                                         cli_bh.udp_active.store(false, Ordering::Relaxed);
-                                        cli_bh.frames.set_striped_tcp_mode(multi_lane_relay);
-                                        cli_bh.frames.set_reasm_oldest_inflight_seq(0);
+                                        cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                        cli_bh.clear_all_stores_reasm_inflight();
                                         let _ = cli_bh.request_keyframe_with_loss_hint();
                                     }
                                 } else {
@@ -3096,7 +3339,7 @@ impl KrpRemoteClient {
                         cli_udp
                             .udp_activated_at_ms
                             .store(cur_mono_ms, Ordering::Relaxed);
-                        cli_udp.frames.set_striped_tcp_mode(false);
+                        cli_udp.set_all_stores_striped_tcp_mode(false);
                         let confirm_ms = cur_mono_ms;
                         if let Ok(confirm_pkt) = crate::udp_fast::seal_client_probe_with_rx_state(
                             &ep_rx.cipher,
@@ -3249,8 +3492,8 @@ impl KrpRemoteClient {
                                 Ok(Err(_)) => {
                                     // OS interface switch invalidated previous UDP socket: self-heal onto new route!
                                     cli_udp.udp_active.store(false, Ordering::Relaxed);
-                                    cli_udp.frames.set_striped_tcp_mode(multi_lane_relay);
-                                    cli_udp.frames.set_reasm_oldest_inflight_seq(0);
+                                    cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                    cli_udp.clear_all_stores_reasm_inflight();
                                     if !cli_udp.rebind_udp_fast_path() {
                                         break;
                                     }
@@ -3258,8 +3501,8 @@ impl KrpRemoteClient {
                                 _ => {
                                     if last_udp_rx.elapsed() >= Duration::from_millis(4500) {
                                         cli_udp.udp_active.store(false, Ordering::Relaxed);
-                                        cli_udp.frames.set_striped_tcp_mode(multi_lane_relay);
-                                        cli_udp.frames.set_reasm_oldest_inflight_seq(0);
+                                        cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                        cli_udp.clear_all_stores_reasm_inflight();
                                         let _ = cli_udp.rebind_udp_fast_path();
                                     }
                                 }
@@ -3477,10 +3720,21 @@ impl KrpRemoteClient {
                         WsFrame::Close | WsFrame::Ping(_) => {}
                         WsFrame::Binary(bin) => {
                             if bin.first() == Some(&OP_CURSOR_SHAPE_SYNC) {
-                                if let Ok(cur) = CursorShapeSync::decode(&bin)
-                                    && let Ok(mut g) = client_reader.latest_cursor.write() {
+                                if let Ok(cur) = CursorShapeSync::decode(&bin) {
+                                    let mut changed = false;
+                                    if let Ok(mut g) = client_reader.latest_cursor.write()
+                                        && *g != cur
+                                    {
                                         *g = cur;
+                                        changed = true;
                                     }
+                                    if changed {
+                                        client_reader
+                                            .frames
+                                            .seq_tx
+                                            .send_modify(|v| *v = v.wrapping_add(1));
+                                    }
+                                }
                             } else if bin.first() == Some(&OP_INPUT_ACK) {
                                 if let Ok(ack) = InputAckPacket::decode(&bin)
                                     && let Ok(mut g) = client_reader.last_input_ack.write() {
@@ -3772,6 +4026,232 @@ impl KrpRemoteClient {
         self.e2ee_active
     }
 
+    /// Returns `true` when this direct session resolved to a host-local/RFC1918/ULA/link-local LAN IP
+    /// (including mDNS `.local` and NetBIOS/DNS LAN hostnames).
+    pub fn is_lan_direct(&self) -> bool {
+        !self.via_relay
+            && (self.is_lan_endpoint || crate::server::is_lan_or_private_peer_desc(&self.addr))
+    }
+
+    fn set_all_stores_striped_tcp_mode(&self, striped: bool) {
+        self.frames.set_striped_tcp_mode(striped);
+        if let Ok(map) = self.slot_frames.lock() {
+            for store in map.values() {
+                store.set_striped_tcp_mode(striped);
+            }
+        }
+    }
+
+    fn clear_all_stores_reasm_inflight(&self) {
+        self.frames.set_reasm_oldest_inflight_seq(0);
+        if let Ok(map) = self.slot_frames.lock() {
+            for store in map.values() {
+                store.set_reasm_oldest_inflight_seq(0);
+            }
+        }
+    }
+
+    /// Returns `true` when the remote desktop host advertises concurrent multi-display stream slots.
+    pub fn supports_multi_display_streams(&self) -> bool {
+        self.targets.read().ok().is_some_and(|targets| {
+            targets.iter().any(|t| {
+                t.capabilities
+                    .desktop
+                    .as_ref()
+                    .is_some_and(|d| d.supports_multi_display_streams)
+            })
+        })
+    }
+
+    /// Returns the [`LatestRemoteFrameStore`] for `slot` (`slot == 0` returns primary `self.frames`;
+    /// `slot` in `1..=15` returns or creates the secondary slot store on demand).
+    pub fn frames_for_slot(&self, slot: u16) -> Option<Arc<LatestRemoteFrameStore>> {
+        if slot == 0 {
+            return Some(Arc::clone(&self.frames));
+        }
+        if !(1..=15).contains(&slot) {
+            return None;
+        }
+        let mut guard = self.slot_frames.lock().ok()?;
+        if let Some(existing) = guard.get(&slot) {
+            return Some(Arc::clone(existing));
+        }
+        let store = Arc::new(LatestRemoteFrameStore::default());
+        store.set_striped_tcp_mode(self.multi_lane_relay && !self.is_udp_active());
+        guard.insert(slot, Arc::clone(&store));
+        Some(store)
+    }
+
+    fn slot_prev_rgb565_for(&self, slot: u16) -> Option<Arc<Rgb565DeltaState>> {
+        if !(1..=15).contains(&slot) {
+            return None;
+        }
+        let mut guard = self.slot_prev_rgb565.lock().ok()?;
+        Some(Arc::clone(
+            guard.entry(slot).or_insert_with(|| Arc::new(Mutex::new(None))),
+        ))
+    }
+
+    /// Allocates an unused secondary stream slot (`1..=15`) for `target_id` or returns its existing slot.
+    pub fn allocate_or_get_target_slot(&self, target_id: &str) -> u16 {
+        let chosen = if let Ok(mut map) = self.target_slots.lock() {
+            if let Some(&existing) = map.get(target_id) {
+                existing
+            } else {
+                let mut picked = 15u16;
+                let mut found_free = false;
+                for candidate in 1..=15u16 {
+                    if !map.values().any(|&s| s == candidate) {
+                        picked = candidate;
+                        found_free = true;
+                        break;
+                    }
+                }
+                if !found_free {
+                    map.retain(|_, &mut s| s != picked);
+                }
+                map.insert(target_id.to_owned(), picked);
+                picked
+            }
+        } else {
+            1
+        };
+        let _ = self.frames_for_slot(chosen);
+        chosen
+    }
+
+    /// Releases any secondary stream slot mapped to `target_id`, removing its mapping and slot store.
+    pub fn release_target_slot(&self, target_id: &str) -> Option<u16> {
+        let slot = self.target_slots.lock().ok()?.remove(target_id)?;
+        if let Ok(mut stores) = self.slot_frames.lock() {
+            stores.remove(&slot);
+        }
+        if let Ok(mut prevs) = self.slot_prev_rgb565.lock() {
+            prevs.remove(&slot);
+        }
+        if let Ok(mut subs) = self.extra_slot_subs.lock() {
+            subs.remove(&slot);
+        }
+        Some(slot)
+    }
+
+    /// Subscribes `target_id` on primary slot (`None` / `Some(0)`) or a secondary display slot (`1..=15`).
+    pub async fn subscribe_stream_for_slot(
+        &self,
+        target_id: &str,
+        max_fps: u32,
+        accepted_codecs: Vec<VideoFrameCodec>,
+        slot: Option<u16>,
+    ) -> Result<(), String> {
+        match slot {
+            None | Some(0) => {
+                self.subscribe_stream_with_codecs(target_id, max_fps, accepted_codecs)
+                    .await
+            }
+            Some(s) if (1..=15).contains(&s) => {
+                if let Ok(mut map) = self.target_slots.lock() {
+                    map.insert(target_id.to_owned(), s);
+                }
+                if let Ok(mut subs) = self.extra_slot_subs.lock() {
+                    subs.insert(s, (target_id.to_owned(), max_fps, accepted_codecs.clone()));
+                }
+                let expects_hw = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
+                    || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
+                let multi_supported = self.supports_multi_display_streams();
+                if multi_supported {
+                    if let Some(store) = self.frames_for_slot(s) {
+                        store.prepare_for_resubscribe(expects_hw);
+                    }
+                    if let Some(prev_mtx) = self.slot_prev_rgb565_for(s)
+                        && let Ok(mut g) = prev_mtx.lock()
+                    {
+                        *g = None;
+                    }
+                } else {
+                    if let Ok(mut lb) = self.last_bound_input_target.lock() {
+                        *lb = None;
+                    }
+                    if let Ok(mut sub) = self.active_stream_sub.lock() {
+                        *sub = Some((target_id.to_owned(), max_fps, accepted_codecs.clone()));
+                    }
+                    self.frames.prepare_for_resubscribe(expects_hw);
+                }
+                let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
+                let _ = self
+                    .call_rpc(
+                        KrpRpcRequest::SubscribeStream {
+                            target_id: target_id.to_owned(),
+                            max_fps: clamped_fps,
+                            accepted_codecs,
+                            stream_slot: if multi_supported { Some(s) } else { None },
+                        },
+                        10,
+                    )
+                    .await?;
+                Ok(())
+            }
+            Some(s) => Err(format!("stream slot {s} out of range (0..=15)")),
+        }
+    }
+
+    /// Unsubscribes `slot` (`slot == 0` delegates to `unsubscribe_stream`; `slot >= 1` removes the
+    /// slot store and sends `UnsubscribeStreamSlot` when supported by the host).
+    pub async fn unsubscribe_stream_slot(&self, slot: u16) -> Result<(), String> {
+        if slot == 0 {
+            return self.unsubscribe_stream().await;
+        }
+        if let Ok(mut stores) = self.slot_frames.lock() {
+            stores.remove(&slot);
+        }
+        if let Ok(mut prevs) = self.slot_prev_rgb565.lock() {
+            prevs.remove(&slot);
+        }
+        if let Ok(mut subs) = self.extra_slot_subs.lock() {
+            subs.remove(&slot);
+        }
+        if let Ok(mut map) = self.target_slots.lock() {
+            map.retain(|_, &mut s| s != slot);
+        }
+        if self.supports_multi_display_streams() {
+            let _ = self
+                .call_rpc(
+                    KrpRpcRequest::UnsubscribeStreamSlot { stream_slot: slot },
+                    5,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Ensures the host's input dispatcher is bound to `target_id` before forwarding binary input
+    /// frames from a multi-display window (`OP_INPUT_TARGET_BIND = 0x0C`).
+    pub fn ensure_input_target_bound(&self, target_id: Option<&str>) {
+        let Some(raw_tid) = target_id else {
+            return;
+        };
+        let tid = raw_tid.trim();
+        if tid.is_empty() || tid.len() > 128 || !self.is_connected() {
+            return;
+        }
+        if !self.supports_multi_display_streams() {
+            return;
+        }
+        if let Ok(mut guard) = self.last_bound_input_target.lock() {
+            if guard.as_deref() == Some(tid) {
+                return;
+            }
+            *guard = Some(tid.to_owned());
+        } else {
+            return;
+        }
+        let encoded = KrpInputPacket::TargetBind {
+            target_id: tid.to_owned(),
+        }
+        .encode();
+        let _ = self.try_send_udp_ctrl_now(&encoded);
+        let _ = self.high_tx.send(OutboundItem::Binary(encoded));
+    }
+
     pub fn live_rtt_ms(&self) -> u32 {
         let r = self.live_rtt_ms.load(Ordering::Relaxed);
         if r > 0 { r } else { self.handshake_rtt_ms }
@@ -3996,6 +4476,9 @@ impl KrpRemoteClient {
         max_fps: u32,
         accepted_codecs: Vec<VideoFrameCodec>,
     ) -> Result<(), String> {
+        if let Ok(mut lb) = self.last_bound_input_target.lock() {
+            *lb = None;
+        }
         if let Ok(mut sub) = self.active_stream_sub.lock() {
             *sub = Some((target_id.to_owned(), max_fps, accepted_codecs.clone()));
         }
@@ -4009,6 +4492,7 @@ impl KrpRemoteClient {
                     target_id: target_id.to_owned(),
                     max_fps: clamped_fps,
                     accepted_codecs,
+                    stream_slot: None,
                 },
                 10,
             )
@@ -4022,6 +4506,18 @@ impl KrpRemoteClient {
             .lock()
             .ok()
             .is_some_and(|sub| sub.is_some())
+    }
+
+    /// Returns `true` while `slot` (`0` for primary, `1..=15` for secondary displays) has an active stream subscription.
+    pub fn is_slot_subscribed(&self, slot: u16) -> bool {
+        if slot == 0 {
+            self.is_stream_subscribed()
+        } else {
+            self.extra_slot_subs
+                .lock()
+                .ok()
+                .is_some_and(|subs| subs.contains_key(&slot))
+        }
     }
 
     /// Returns `(current_frame_age_ms, p95_interval_ms)` ONLY when a continuous video stream is
@@ -4051,8 +4547,16 @@ impl KrpRemoteClient {
             return Err("remote peer disconnected".into());
         }
         self.viewer_sends_acks.store(true, Ordering::Relaxed);
+        let sample_tenths = ack.render_delay_ms.saturating_mul(10);
+        let prev_tenths = self.decode_tenths_ms.load(Ordering::Relaxed);
+        let smoothed_tenths = if prev_tenths == 0 {
+            sample_tenths
+        } else {
+            ((u32::from(prev_tenths) * 3 + u32::from(sample_tenths) + 2) / 4)
+                .min(u32::from(u16::MAX)) as u16
+        };
         self.decode_tenths_ms
-            .store(ack.render_delay_ms.saturating_mul(10), Ordering::Relaxed);
+            .store(smoothed_tenths, Ordering::Relaxed);
         let enriched = self.enrich_ack(ack);
         let raw = enriched.encode_auto();
         if self.try_send_udp_ctrl_now(&raw) {
@@ -4539,10 +5043,36 @@ impl KrpRemoteClient {
     }
 
     pub fn send_wheel_scroll(&self, line_units: bool, dx: f32, dy: f32) -> Result<(), String> {
+        self.send_wheel_scroll_with_phase(line_units, dx, dy, 0)
+    }
+
+    pub fn send_wheel_scroll_with_phase(
+        &self,
+        line_units: bool,
+        dx: f32,
+        dy: f32,
+        phase_flags: u8,
+    ) -> Result<(), String> {
         self.send_input_now(&KrpInputPacket::WheelScroll {
             line_units,
             dx,
             dy,
+            phase_flags,
+        })
+    }
+
+    pub fn send_trackpad_gesture(
+        &self,
+        kind: kuku_proto::TrackpadGestureKind,
+        phase: kuku_proto::TrackpadGesturePhase,
+        value: f32,
+        aux_value: f32,
+    ) -> Result<(), String> {
+        self.send_input_now(&KrpInputPacket::TrackpadGesture {
+            kind,
+            phase,
+            value,
+            aux_value,
         })
     }
 
@@ -4654,7 +5184,7 @@ impl KrpRemoteClient {
         bitrate_kbps: Option<u32>,
         dynamic_fps: Option<bool>,
     ) -> Result<(), String> {
-        let clean_height = max_height_px.filter(|&h| h > 0).map(|h| h.clamp(720, 2160));
+        let clean_height = max_height_px.filter(|&h| h > 0).map(|h| h.clamp(720, 4320));
         if let Ok(mut q) = self.active_quality.lock() {
             *q = Some((
                 target_id.to_owned(),
@@ -4796,6 +5326,37 @@ impl KrpRemoteClient {
             .and_then(|g| g.clone())
         {
             let _ = self.set_host_cursor_hidden(&hc_tid, true).await;
+        }
+        if let Ok(prev_map) = prev.target_slots.lock()
+            && !prev_map.is_empty()
+            && let Ok(mut my_map) = self.target_slots.lock()
+        {
+            for (tid, &slot) in prev_map.iter() {
+                my_map.insert(tid.clone(), slot);
+            }
+        }
+        let extra_subs: Vec<(u16, String, u32, Vec<VideoFrameCodec>)> = prev
+            .extra_slot_subs
+            .lock()
+            .ok()
+            .map(|m| {
+                m.iter()
+                    .map(|(&s, (t, f, c))| (s, t.clone(), *f, c.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (slot, tid, fps, codecs) in extra_subs {
+            let _ = self
+                .subscribe_stream_for_slot(&tid, fps, codecs, Some(slot))
+                .await;
+        }
+        if let Some(bound_tid) = prev
+            .last_bound_input_target
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            self.ensure_input_target_bound(Some(&bound_tid));
         }
     }
 
@@ -6983,12 +7544,64 @@ fn ingest_inbound_audio_packet(client: &KrpRemoteClient, bin: &[u8]) {
     client.audio_notify.send_modify(|v| *v = v.wrapping_add(1));
 }
 
+fn ws_stream_peer_addr(stream: &crate::ws::WsStream) -> Option<std::net::SocketAddr> {
+    match stream {
+        crate::ws::WsStream::Plain(tcp) => tcp.peer_addr().ok(),
+        crate::ws::WsStream::Tls(tls) => tls.get_ref().0.peer_addr().ok(),
+        crate::ws::WsStream::Udp(udp) => Some(udp.peer_addr),
+        crate::ws::WsStream::Metered { inner, .. } => ws_stream_peer_addr(inner),
+    }
+}
+
 fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
     let t_dec = Instant::now();
     client.record_inbound_arrival(bin.len(), t_dec);
     let Ok((hdr, body)) = VideoFrameHeader::decode_packet(bin) else {
         return;
     };
+    if hdr.source_id >= 1 {
+        let Some(slot_store) = client.frames_for_slot(hdr.source_id) else {
+            return;
+        };
+        if matches!(
+            hdr.codec,
+            VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB
+        ) {
+            let is_hevc = hdr.codec == VideoFrameCodec::HevcAnnexB;
+            slot_store.store_h264(EncodedH264Frame {
+                width: hdr.width,
+                height: hdr.height,
+                seq: hdr.seq,
+                rotation_deg: hdr.rotation_deg,
+                keyframe: hdr.keyframe,
+                is_hevc,
+                annex_b: Arc::new(body.to_vec()),
+            });
+        } else {
+            let slot_prev = client.slot_prev_rgb565_for(hdr.source_id);
+            if let Some(decoded) =
+                decode_video_packet_with_state(bin, slot_prev.as_ref().map(|a| a.as_ref()))
+            {
+                slot_store.store(decoded);
+            } else if matches!(
+                hdr.codec,
+                VideoFrameCodec::ZlibRgb565Delta
+                    | VideoFrameCodec::ZlibRgb565
+                    | VideoFrameCodec::ZlibRgba
+            ) {
+                let ack = client.enrich_ack(VideoFrameAck {
+                    acked_seq: 0,
+                    flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                    render_delay_ms: 0,
+                    ..Default::default()
+                });
+                let raw = ack.encode_auto();
+                let _ = client.try_send_udp_ctrl_now(&raw);
+                let _ = client.high_tx.send(OutboundItem::Binary(raw));
+            }
+        }
+        return;
+    }
     if matches!(hdr.codec, VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB) {
         let is_hevc = hdr.codec == VideoFrameCodec::HevcAnnexB;
         client.frames.store_h264(EncodedH264Frame {
@@ -7843,5 +8456,96 @@ mod tests {
         cli.disconnect();
         let _ = shut_tx.send(true);
         let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    #[test]
+    fn bounded_annex_b_scanner_and_zero_copy_magic_parts_preserve_inline_param_sets_and_arc_identity() {
+        let store = LatestRemoteFrameStore::default();
+
+        // 1. Standalone CODEC_CONFIG (SPS + PPS, no VCL) is cached without queuing a frame
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::new(vec![
+                0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+            ]),
+        });
+        assert!(store.take_latest_magic_h264_parts(0).is_none());
+
+        // 2. Bare IDR slice auto-injects cached SPS/PPS
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 2,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x88, 0x10]),
+        });
+        let (seq_idr, hdr_idr, payload_idr) =
+            store.take_latest_magic_h264_parts(0).expect("IDR parts");
+        assert_eq!(seq_idr, 2);
+        let (legacy_pkt, legacy_seq, _) = store.encode_next_h264_packet(0);
+        assert_eq!(legacy_seq, 2);
+        assert_eq!(&legacy_pkt[..20], &hdr_idr[..]);
+        assert_eq!(&legacy_pkt[20..], payload_idr.as_slice());
+
+        // 3. P-frame with >2048B SEI prefix is retained with zero-copy Arc identity
+        let mut large_sei_p = vec![0, 0, 0, 1, 0x06, 0x05];
+        large_sei_p.resize(2600, 0xaa);
+        large_sei_p.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x99]);
+        let p_arc = Arc::new(large_sei_p);
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 3,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::clone(&p_arc),
+        });
+        let (seq_p, _hdr_p, got_arc) = store
+            .take_latest_magic_h264_parts(2)
+            .expect("P-frame parts");
+        assert_eq!(seq_p, 3);
+        assert!(
+            Arc::ptr_eq(&p_arc, &got_arc),
+            "zero-copy P-frame parts must share the exact underlying Arc<Vec<u8>>"
+        );
+
+        // 4. Inline mid-stream SPS/PPS update on non-keyframe refreshes cached SPS/PPS for next bare IDR
+        store.store_h264(EncodedH264Frame {
+            width: 2560,
+            height: 1440,
+            seq: 4,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::new(vec![
+                0, 0, 0, 1, 0x67, 0x64, 0x00, 0x32, // updated SPS
+                0, 0, 0, 1, 0x68, 0xee, 0x06, 0xf2, // updated PPS
+                0, 0, 0, 1, 0x41, 0x77,
+            ]),
+        });
+        store.store_h264(EncodedH264Frame {
+            width: 2560,
+            height: 1440,
+            seq: 5,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x55]),
+        });
+        let (seq5, _hdr5, payload5) = store
+            .take_latest_magic_h264_parts(4)
+            .expect("updated IDR parts");
+        assert_eq!(seq5, 5);
+        let nalus5 = split_annex_b_nalus(&payload5);
+        assert_eq!(nalus5[0], &[0x67, 0x64, 0x00, 0x32]);
+        assert_eq!(nalus5[1], &[0x68, 0xee, 0x06, 0xf2]);
     }
 }

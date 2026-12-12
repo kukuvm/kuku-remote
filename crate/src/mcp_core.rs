@@ -3490,6 +3490,7 @@ impl McpAdapterEngine {
                         line_units: false,
                         dx,
                         dy,
+                        phase_flags: 0,
                     })
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
                 let (delivery_state, _) =
@@ -3924,6 +3925,7 @@ impl McpAdapterEngine {
                                             line_units: false,
                                             dx,
                                             dy,
+                                            phase_flags: 0,
                                         })
                                         .map_err(|e| {
                                             McpStructuredError::from_backend_err(&e, true)

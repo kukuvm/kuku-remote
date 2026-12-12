@@ -1272,6 +1272,7 @@ void kuku_ios_free_str(char *ptr) {
 
 static void kuku_ios_register_lifecycle_observers_on_main(void);
 static void kuku_ios_reapply_display_state_on_main(void);
+static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void);
 
 static int gPipDesiredEligible = 0;
 static AVAudioPlayer *sSilentKeepalivePlayer = nil;
@@ -1604,6 +1605,29 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                             os_unfair_lock_unlock(&gIosCaptureLock);
                         }
                     }];
+        [nc addObserverForName:UIKeyboardWillShowNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        (void)kuku_ios_suppress_wk_input_accessory_on_main();
+                    }];
+        if (!kuku_ios_suppress_wk_input_accessory_on_main()) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 150 * (int64_t)NSEC_PER_MSEC),
+                dispatch_get_main_queue(),
+                ^{
+                    if (!kuku_ios_suppress_wk_input_accessory_on_main()) {
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, 600 * (int64_t)NSEC_PER_MSEC),
+                            dispatch_get_main_queue(),
+                            ^{
+                                (void)kuku_ios_suppress_wk_input_accessory_on_main();
+                            }
+                        );
+                    }
+                }
+            );
+        }
     });
 }
 
@@ -2412,21 +2436,429 @@ void kuku_ios_pip_push_packet(const uint8_t *pkt, size_t len) {
     }
 }
 
+// MARK: - WKWebView Redundant 44pt Form `inputAccessoryView` (`▲ ▼ ✓`) Suppression
+
+static Class kuku_ios_find_wk_content_class(UIView *view) {
+    if (!view) {
+        return Nil;
+    }
+    Class uiViewCls = [UIView class];
+    Class uiRespCls = [UIResponder class];
+    Class cls = [view class];
+    while (cls && cls != uiViewCls && cls != uiRespCls) {
+        const char *rawName = class_getName(cls);
+        if (rawName && strncmp(rawName, "WKContent", 9) == 0) {
+            return cls;
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return Nil;
+}
+
+static BOOL kuku_ios_suppress_wk_accessory_in_view_on_main(
+    UIView *root,
+    Class wkWebViewCls,
+    BOOL insideWebView,
+    CFMutableSetRef swizzledClasses
+) {
+    if (!root || !swizzledClasses) {
+        return NO;
+    }
+    BOOL inWeb = insideWebView || (wkWebViewCls != Nil && [root isKindOfClass:wkWebViewCls]);
+    BOOL foundAny = NO;
+    if (inWeb) {
+        Class contentCls = kuku_ios_find_wk_content_class(root);
+        if (contentCls != Nil) {
+            foundAny = YES;
+            if (!CFSetContainsValue(swizzledClasses, (const void *)contentCls)) {
+                /*
+                 * KVO-safe & App-Store-compliant `inputAccessoryView` suppression:
+                 * Swizzle `@selector(inputAccessoryView)` directly on `[contentView class]` (never calling
+                 * `object_setClass` on the instance, which preserves any `NSKVONotifying_` runtime wrapper)
+                 * so iOS omits Apple's 44pt `▲ ▼ ✓` form toolbar above the soft keyboard while keeping
+                 * `KuKu Remote`'s own `MobileKeyboardDock` and native IME candidate bar intact.
+                 */
+                SEL sel = @selector(inputAccessoryView);
+                IMP nilAccessoryImp = imp_implementationWithBlock(^UIView *(__unused id selfObj) {
+                    return nil;
+                });
+                Method origMethod = class_getInstanceMethod(contentCls, sel);
+                const char *types = origMethod ? method_getTypeEncoding(origMethod) : "@@:";
+                if (!class_addMethod(contentCls, sel, nilAccessoryImp, types) && origMethod) {
+                    (void)method_setImplementation(origMethod, nilAccessoryImp);
+                }
+                CFSetAddValue(swizzledClasses, (const void *)contentCls);
+                if ([root isFirstResponder]) {
+                    [root reloadInputViews];
+                    __weak UIView *weakRoot = root;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        UIView *strongRoot = weakRoot;
+                        if (strongRoot && [strongRoot isFirstResponder]) {
+                            [strongRoot reloadInputViews];
+                        }
+                    });
+                }
+            }
+        }
+    }
+    for (UIView *sub in root.subviews) {
+        if (kuku_ios_suppress_wk_accessory_in_view_on_main(sub, wkWebViewCls, inWeb, swizzledClasses)) {
+            foundAny = YES;
+        }
+    }
+    return foundAny;
+}
+
+static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void) {
+    if (![NSThread isMainThread]) {
+        kuku_run_on_main_async(^{
+            (void)kuku_ios_suppress_wk_input_accessory_on_main();
+        });
+        return NO;
+    }
+    static CFMutableSetRef sSwizzledClasses = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sSwizzledClasses = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
+    });
+    if (!sSwizzledClasses) {
+        return NO;
+    }
+    Class wkWebViewCls = NSClassFromString(@"WKWebView");
+    BOOL foundAny = NO;
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *win in ws.windows) {
+            if (kuku_ios_suppress_wk_accessory_in_view_on_main(win, wkWebViewCls, NO, sSwizzledClasses)) {
+                foundAny = YES;
+            }
+        }
+    }
+    if (!foundAny) {
+        UIWindow *fallbackWin = kuku_ios_find_key_window_on_main();
+        if (fallbackWin &&
+            kuku_ios_suppress_wk_accessory_in_view_on_main(fallbackWin, wkWebViewCls, NO, sSwizzledClasses)) {
+            foundAny = YES;
+        }
+    }
+    return foundAny;
+}
+
 // MARK: - Native Screen Orientation & Immersive System Bars (iOS 14.0+)
 
 static NSInteger s_kuku_orientation_mode = 0; // 0 = auto, 1 = portrait, 2 = landscape
 static BOOL s_kuku_immersive_bars = NO;
+static BOOL s_kuku_hw_key_capture_enabled = NO;
+static BOOL s_kuku_trackpad_capture_enabled = NO;
 static __weak UIViewController *s_kuku_root_vc = nil;
 
 typedef UIInterfaceOrientationMask (*kuku_vc_orient_imp_t)(id, SEL);
 typedef BOOL (*kuku_vc_bool_imp_t)(id, SEL);
 typedef UIRectEdge (*kuku_vc_rect_edge_imp_t)(id, SEL);
+typedef void (*kuku_vc_presses_imp_t)(id, SEL, NSSet<UIPress *> *, UIPressesEvent *);
+typedef void (*kuku_wk_eval_js_imp_t)(id, SEL, NSString *, void (^)(id, NSError *));
 
 static IMP s_orig_supported_orientations = NULL;
 static IMP s_orig_should_autorotate = NULL;
 static IMP s_orig_prefers_status_bar_hidden = NULL;
 static IMP s_orig_prefers_home_indicator_auto_hidden = NULL;
 static IMP s_orig_preferred_screen_edges = NULL;
+static IMP s_orig_presses_began = NULL;
+static IMP s_orig_presses_ended = NULL;
+static IMP s_orig_presses_cancelled = NULL;
+
+static UIView *kuku_ios_find_wkwebview_in_view_on_main(UIView *root, Class wkCls) {
+    if (!root || !wkCls) return nil;
+    if ([root isKindOfClass:wkCls]) return root;
+    for (UIView *sub in root.subviews) {
+        UIView *found = kuku_ios_find_wkwebview_in_view_on_main(sub, wkCls);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIView *kuku_ios_find_active_wkwebview_on_main(void) {
+    Class wkCls = NSClassFromString(@"WKWebView");
+    if (!wkCls) return nil;
+    UIWindow *keyWin = kuku_ios_find_key_window_on_main();
+    if (keyWin) {
+        UIView *found = kuku_ios_find_wkwebview_in_view_on_main(keyWin, wkCls);
+        if (found) return found;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+            UIView *found = kuku_ios_find_wkwebview_in_view_on_main(win, wkCls);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+
+static void kuku_ios_eval_js_on_main(NSString *js) {
+    if (!js || js.length == 0) return;
+    UIView *wv = kuku_ios_find_active_wkwebview_on_main();
+    if (!wv) return;
+    SEL sel = NSSelectorFromString(@"evaluateJavaScript:completionHandler:");
+    if (![wv respondsToSelector:sel]) return;
+    IMP imp = [wv methodForSelector:sel];
+    if (!imp) return;
+    ((kuku_wk_eval_js_imp_t)(void *)imp)(wv, sel, js, nil);
+}
+
+static const char *kuku_ios_hid_usage_to_dom_code(NSInteger usage) {
+    static const char * const kAlphaCodes[26] = {
+        "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI",
+        "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR",
+        "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ"
+    };
+    static const char * const kDigitCodes[9] = {
+        "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9"
+    };
+    static const char * const kFnCodes[12] = {
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"
+    };
+    static const char * const kExtFnCodes[12] = {
+        "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24"
+    };
+    if (usage >= 0x04 && usage <= 0x1D) return kAlphaCodes[usage - 0x04];
+    if (usage >= 0x1E && usage <= 0x26) return kDigitCodes[usage - 0x1E];
+    if (usage >= 0x3A && usage <= 0x45) return kFnCodes[usage - 0x3A];
+    if (usage >= 0x68 && usage <= 0x73) return kExtFnCodes[usage - 0x68];
+    switch (usage) {
+        case 0x27: return "Digit0";
+        case 0x28: return "Enter";
+        case 0x29: return "Escape";
+        case 0x2A: return "Backspace";
+        case 0x2B: return "Tab";
+        case 0x2C: return "Space";
+        case 0x2D: return "Minus";
+        case 0x2E: return "Equal";
+        case 0x2F: return "BracketLeft";
+        case 0x30: return "BracketRight";
+        case 0x31:
+        case 0x32: return "Backslash";
+        case 0x33: return "Semicolon";
+        case 0x34: return "Quote";
+        case 0x35: return "Backquote";
+        case 0x36: return "Comma";
+        case 0x37: return "Period";
+        case 0x38: return "Slash";
+        case 0x39: return "CapsLock";
+        case 0x46: return "PrintScreen";
+        case 0x47: return "ScrollLock";
+        case 0x48: return "Pause";
+        case 0x49: return "Insert";
+        case 0x4A: return "Home";
+        case 0x4B: return "PageUp";
+        case 0x4C: return "Delete";
+        case 0x4D: return "End";
+        case 0x4E: return "PageDown";
+        case 0x4F: return "ArrowRight";
+        case 0x50: return "ArrowLeft";
+        case 0x51: return "ArrowDown";
+        case 0x52: return "ArrowUp";
+        case 0x53: return "NumLock";
+        case 0x54: return "NumpadDivide";
+        case 0x55: return "NumpadMultiply";
+        case 0x56: return "NumpadSubtract";
+        case 0x57: return "NumpadAdd";
+        case 0x58: return "NumpadEnter";
+        case 0x59: return "Numpad1";
+        case 0x5A: return "Numpad2";
+        case 0x5B: return "Numpad3";
+        case 0x5C: return "Numpad4";
+        case 0x5D: return "Numpad5";
+        case 0x5E: return "Numpad6";
+        case 0x5F: return "Numpad7";
+        case 0x60: return "Numpad8";
+        case 0x61: return "Numpad9";
+        case 0x62: return "Numpad0";
+        case 0x63: return "NumpadDecimal";
+        case 0x64: return "IntlBackslash";
+        case 0x65: return "ContextMenu";
+        case 0x67: return "NumpadEqual";
+        case 0x7F: return "AudioVolumeMute";
+        case 0x80: return "AudioVolumeUp";
+        case 0x81: return "AudioVolumeDown";
+        case 0xE0: return "ControlLeft";
+        case 0xE1: return "ShiftLeft";
+        case 0xE2: return "AltLeft";
+        case 0xE3: return "MetaLeft";
+        case 0xE4: return "ControlRight";
+        case 0xE5: return "ShiftRight";
+        case 0xE6: return "AltRight";
+        case 0xE7: return "MetaRight";
+        default: return NULL;
+    }
+}
+
+static BOOL kuku_ios_dispatch_magic_keyboard_presses(NSSet<UIPress *> *presses, BOOL isDown) {
+    if (!presses || presses.count == 0) return NO;
+    BOOL handledAny = NO;
+    if (@available(iOS 13.4, *)) {
+        for (UIPress *press in presses) {
+            UIKey *key = press.key;
+            if (!key) continue;
+            const char *domCode = kuku_ios_hid_usage_to_dom_code((NSInteger)key.keyCode);
+            if (!domCode) continue;
+            UIKeyModifierFlags mf = key.modifierFlags;
+            BOOL ctrl = (mf & UIKeyModifierControl) != 0;
+            BOOL shift = (mf & UIKeyModifierShift) != 0;
+            BOOL alt = (mf & UIKeyModifierAlternate) != 0;
+            BOOL meta = (mf & UIKeyModifierCommand) != 0;
+            BOOL caps = (mf & UIKeyModifierAlphaShift) != 0;
+            NSString *js = [NSString stringWithFormat:
+                @"window.__kukuOnNativeHardwareKey&&window.__kukuOnNativeHardwareKey(\"%s\",%@,%@,%@,%@,%@,%@,%@);",
+                domCode,
+                isDown ? @"true" : @"false",
+                @"false",
+                ctrl ? @"true" : @"false",
+                shift ? @"true" : @"false",
+                alt ? @"true" : @"false",
+                meta ? @"true" : @"false",
+                caps ? @"true" : @"false"
+            ];
+            kuku_ios_eval_js_on_main(js);
+            handledAny = YES;
+        }
+    }
+    return handledAny;
+}
+
+@interface KukuIosIndirectTrackpadRecognizerBridge : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UIView *attachedView;
+@property (nonatomic, strong) UIPinchGestureRecognizer *pinchRecognizer;
+@property (nonatomic, strong) UIRotationGestureRecognizer *rotateRecognizer;
+@property (nonatomic, assign) CGFloat lastPinchScale;
+@property (nonatomic, assign) CGFloat lastRotationRad;
+@end
+
+@implementation KukuIosIndirectTrackpadRecognizerBridge
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer;
+    (void)otherGestureRecognizer;
+    return YES;
+}
+
+- (void)emitTrackpadKind:(int)kind phase:(int)phase value:(double)val targetView:(UIView *)v recognizer:(UIGestureRecognizer *)gr {
+    if (!s_kuku_trackpad_capture_enabled || !v || !gr) return;
+    CGPoint pt = [gr locationInView:v];
+    NSString *js = [NSString stringWithFormat:
+        @"window.__kukuOnNativeTrackpadGesture&&window.__kukuOnNativeTrackpadGesture(%d,%d,%.6f,0,false,%.2f,%.2f);",
+        kind, phase, val, (double)pt.x, (double)pt.y
+    ];
+    kuku_ios_eval_js_on_main(js);
+}
+
+- (void)handleIndirectPinch:(UIPinchGestureRecognizer *)gr {
+    UIView *v = self.attachedView;
+    switch (gr.state) {
+        case UIGestureRecognizerStateBegan:
+            self.lastPinchScale = 1.0;
+            [self emitTrackpadKind:1 phase:1 value:0.0 targetView:v recognizer:gr];
+            break;
+        case UIGestureRecognizerStateChanged: {
+            CGFloat cur = gr.scale;
+            CGFloat prev = self.lastPinchScale > 0.001 ? self.lastPinchScale : 1.0;
+            double delta = (double)((cur - prev) / prev);
+            self.lastPinchScale = cur;
+            if (fabs(delta) >= 0.0005) {
+                [self emitTrackpadKind:1 phase:2 value:delta targetView:v recognizer:gr];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+            self.lastPinchScale = 1.0;
+            [self emitTrackpadKind:1 phase:3 value:0.0 targetView:v recognizer:gr];
+            break;
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            self.lastPinchScale = 1.0;
+            [self emitTrackpadKind:1 phase:4 value:0.0 targetView:v recognizer:gr];
+            break;
+        default:
+            break;
+    }
+}
+
+- (void)handleIndirectRotate:(UIRotationGestureRecognizer *)gr {
+    UIView *v = self.attachedView;
+    switch (gr.state) {
+        case UIGestureRecognizerStateBegan:
+            self.lastRotationRad = 0.0;
+            [self emitTrackpadKind:2 phase:1 value:0.0 targetView:v recognizer:gr];
+            break;
+        case UIGestureRecognizerStateChanged: {
+            CGFloat cur = gr.rotation;
+            double deg = -(double)(cur - self.lastRotationRad) * (180.0 / M_PI);
+            self.lastRotationRad = cur;
+            if (fabs(deg) >= 0.02) {
+                [self emitTrackpadKind:2 phase:2 value:deg targetView:v recognizer:gr];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+            self.lastRotationRad = 0.0;
+            [self emitTrackpadKind:2 phase:3 value:0.0 targetView:v recognizer:gr];
+            break;
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            self.lastRotationRad = 0.0;
+            [self emitTrackpadKind:2 phase:4 value:0.0 targetView:v recognizer:gr];
+            break;
+        default:
+            break;
+    }
+}
+
+- (void)syncWithWebView:(UIView *)wv enabled:(BOOL)enabled {
+    if (!wv) return;
+    if (@available(iOS 13.4, *)) {
+        if (self.attachedView != wv) {
+            if (self.attachedView) {
+                if (self.pinchRecognizer) [self.attachedView removeGestureRecognizer:self.pinchRecognizer];
+                if (self.rotateRecognizer) [self.attachedView removeGestureRecognizer:self.rotateRecognizer];
+            }
+            self.attachedView = wv;
+            UIPinchGestureRecognizer *pinch =
+                [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handleIndirectPinch:)];
+            pinch.allowedTouchTypes = @[ @(UITouchTypeIndirectPointer) ];
+            pinch.cancelsTouchesInView = NO;
+            pinch.delegate = self;
+            [wv addGestureRecognizer:pinch];
+            self.pinchRecognizer = pinch;
+
+            UIRotationGestureRecognizer *rot =
+                [[UIRotationGestureRecognizer alloc] initWithTarget:self action:@selector(handleIndirectRotate:)];
+            rot.allowedTouchTypes = @[ @(UITouchTypeIndirectPointer) ];
+            rot.cancelsTouchesInView = NO;
+            rot.delegate = self;
+            [wv addGestureRecognizer:rot];
+            self.rotateRecognizer = rot;
+        }
+        self.pinchRecognizer.enabled = enabled;
+        self.rotateRecognizer.enabled = enabled;
+    }
+}
+
+@end
+
+static KukuIosIndirectTrackpadRecognizerBridge *kuku_ios_trackpad_bridge_singleton(void) {
+    static KukuIosIndirectTrackpadRecognizerBridge *sBridge = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sBridge = [[KukuIosIndirectTrackpadRecognizerBridge alloc] init];
+    });
+    return sBridge;
+}
 
 static void kuku_ios_swizzle_vc_method(Class cls, SEL sel, IMP newImp, IMP *outOrigImp) {
     Method origMethod = class_getInstanceMethod(cls, sel);
@@ -2518,10 +2950,50 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
             return UIRectEdgeNone;
         });
         kuku_ios_swizzle_vc_method(vcClass, selEdges, newEdgesImp, &s_orig_preferred_screen_edges);
+
+        SEL selPressBegan = @selector(pressesBegan:withEvent:);
+        IMP newPressBeganImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
+            if (selfObj == s_kuku_root_vc && s_kuku_hw_key_capture_enabled) {
+                if (kuku_ios_dispatch_magic_keyboard_presses(presses, YES)) {
+                    return;
+                }
+            }
+            if (s_orig_presses_began) {
+                ((kuku_vc_presses_imp_t)(void *)s_orig_presses_began)(selfObj, selPressBegan, presses, event);
+            }
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selPressBegan, newPressBeganImp, &s_orig_presses_began);
+
+        SEL selPressEnded = @selector(pressesEnded:withEvent:);
+        IMP newPressEndedImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
+            if (selfObj == s_kuku_root_vc && kuku_ios_dispatch_magic_keyboard_presses(presses, NO)) {
+                if (s_kuku_hw_key_capture_enabled) {
+                    return;
+                }
+            }
+            if (s_orig_presses_ended) {
+                ((kuku_vc_presses_imp_t)(void *)s_orig_presses_ended)(selfObj, selPressEnded, presses, event);
+            }
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selPressEnded, newPressEndedImp, &s_orig_presses_ended);
+
+        SEL selPressCancelled = @selector(pressesCancelled:withEvent:);
+        IMP newPressCancelledImp = imp_implementationWithBlock(^void(id selfObj, NSSet<UIPress *> *presses, UIPressesEvent *event) {
+            if (selfObj == s_kuku_root_vc && kuku_ios_dispatch_magic_keyboard_presses(presses, NO)) {
+                if (s_kuku_hw_key_capture_enabled) {
+                    return;
+                }
+            }
+            if (s_orig_presses_cancelled) {
+                ((kuku_vc_presses_imp_t)(void *)s_orig_presses_cancelled)(selfObj, selPressCancelled, presses, event);
+            }
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selPressCancelled, newPressCancelledImp, &s_orig_presses_cancelled);
     });
 }
 
-static void kuku_ios_apply_orientation_on_main(void) {
+static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
+    (void)kuku_ios_suppress_wk_input_accessory_on_main();
     UIWindow *win = kuku_ios_find_key_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
@@ -2529,8 +3001,9 @@ static void kuku_ios_apply_orientation_on_main(void) {
     }
     kuku_ios_install_vc_swizzle_on_main(rootVC);
 
+    UIDevice *dev = [UIDevice currentDevice];
     UIInterfaceOrientationMask targetMask =
-        ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad)
+        (dev.userInterfaceIdiom == UIUserInterfaceIdiomPad)
             ? UIInterfaceOrientationMaskAll
             : UIInterfaceOrientationMaskAllButUpsideDown;
     if (s_kuku_orientation_mode == 2) {
@@ -2539,32 +3012,53 @@ static void kuku_ios_apply_orientation_on_main(void) {
         targetMask = UIInterfaceOrientationMaskPortrait;
     }
 
+    UIWindowScene *ws = win.windowScene;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIInterfaceOrientation curSceneOrient = ws ? ws.interfaceOrientation : UIInterfaceOrientationUnknown;
+#pragma clang diagnostic pop
+    UIDeviceOrientation physOrient = dev.orientation;
+    BOOL shouldSnapPhoneBackToPortrait =
+        (s_kuku_orientation_mode == 0)
+        && (prevMode == 2)
+        && (dev.userInterfaceIdiom == UIUserInterfaceIdiomPhone)
+        && UIInterfaceOrientationIsLandscape(curSceneOrient)
+        && (physOrient != UIDeviceOrientationLandscapeLeft)
+        && (physOrient != UIDeviceOrientationLandscapeRight);
+
     if (@available(iOS 16.0, *)) {
         [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
         if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 2) {
-            UIWindowScene *ws = win.windowScene;
             if (ws) {
                 UIWindowSceneGeometryPreferencesIOS *prefs =
                     [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:targetMask];
                 [ws requestGeometryUpdateWithPreferences:prefs
-                                            errorHandler:^(__unused NSError * _Nonnull error) {
+                                            errorHandler:^(NSError * _Nonnull error) {
+                    (void)error;
                 }];
             }
+        } else if (shouldSnapPhoneBackToPortrait && ws) {
+            UIWindowSceneGeometryPreferencesIOS *prefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+            [ws requestGeometryUpdateWithPreferences:prefs
+                                        errorHandler:^(NSError * _Nonnull error) {
+                (void)error;
+            }];
         }
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         [UIViewController attemptRotationToDeviceOrientation];
         NSNumber *orientNum = nil;
-        UIInterfaceOrientation cur = win.windowScene ? win.windowScene.interfaceOrientation : UIInterfaceOrientationUnknown;
-        if (s_kuku_orientation_mode == 2 && !UIInterfaceOrientationIsLandscape(cur)) {
+        if (s_kuku_orientation_mode == 2 && !UIInterfaceOrientationIsLandscape(curSceneOrient)) {
             orientNum = @(UIInterfaceOrientationLandscapeRight);
-        } else if (s_kuku_orientation_mode == 1 && cur != UIInterfaceOrientationPortrait) {
+        } else if ((s_kuku_orientation_mode == 1 && curSceneOrient != UIInterfaceOrientationPortrait)
+                   || shouldSnapPhoneBackToPortrait) {
             orientNum = @(UIInterfaceOrientationPortrait);
         }
         if (orientNum) {
             @try {
-                [[UIDevice currentDevice] setValue:orientNum forKey:@"orientation"];
+                [dev setValue:orientNum forKey:@"orientation"];
             } @catch (NSException * __unused ex) {
             }
             [UIViewController attemptRotationToDeviceOrientation];
@@ -2574,6 +3068,7 @@ static void kuku_ios_apply_orientation_on_main(void) {
 }
 
 static void kuku_ios_apply_immersive_on_main(void) {
+    (void)kuku_ios_suppress_wk_input_accessory_on_main();
     UIWindow *win = kuku_ios_find_key_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
@@ -2586,8 +3081,9 @@ static void kuku_ios_apply_immersive_on_main(void) {
 }
 
 static void kuku_ios_reapply_display_state_on_main(void) {
+    (void)kuku_ios_suppress_wk_input_accessory_on_main();
     if (s_kuku_orientation_mode != 0) {
-        kuku_ios_apply_orientation_on_main();
+        kuku_ios_apply_orientation_on_main(s_kuku_orientation_mode);
     }
     if (s_kuku_immersive_bars) {
         kuku_ios_apply_immersive_on_main();
@@ -2607,8 +3103,9 @@ bool kuku_ios_set_screen_orientation(const char *orientation_utf8) {
     }
     kuku_run_on_main_async(^{
         kuku_ios_register_lifecycle_observers_on_main();
+        NSInteger prevMode = s_kuku_orientation_mode;
         s_kuku_orientation_mode = nextMode;
-        kuku_ios_apply_orientation_on_main();
+        kuku_ios_apply_orientation_on_main(prevMode);
     });
     return orientation_utf8 != NULL;
 }
@@ -2619,5 +3116,35 @@ void kuku_ios_set_immersive_system_bars(bool immersive) {
         kuku_ios_register_lifecycle_observers_on_main();
         s_kuku_immersive_bars = nextImmersive;
         kuku_ios_apply_immersive_on_main();
+    });
+}
+
+void kuku_ios_set_hardware_key_capture(bool enabled) {
+    BOOL nextEnabled = enabled ? YES : NO;
+    kuku_run_on_main_async(^{
+        kuku_ios_register_lifecycle_observers_on_main();
+        s_kuku_hw_key_capture_enabled = nextEnabled;
+        UIWindow *win = kuku_ios_find_key_window_on_main();
+        UIViewController *rootVC = win.rootViewController;
+        if (rootVC) {
+            kuku_ios_install_vc_swizzle_on_main(rootVC);
+        }
+    });
+}
+
+void kuku_ios_set_trackpad_gesture_capture(bool enabled) {
+    BOOL nextEnabled = enabled ? YES : NO;
+    kuku_run_on_main_async(^{
+        kuku_ios_register_lifecycle_observers_on_main();
+        s_kuku_trackpad_capture_enabled = nextEnabled;
+        UIWindow *win = kuku_ios_find_key_window_on_main();
+        UIViewController *rootVC = win.rootViewController;
+        if (rootVC) {
+            kuku_ios_install_vc_swizzle_on_main(rootVC);
+        }
+        UIView *wv = kuku_ios_find_active_wkwebview_on_main();
+        if (wv) {
+            [kuku_ios_trackpad_bridge_singleton() syncWithWebView:wv enabled:nextEnabled];
+        }
     });
 }

@@ -21,6 +21,10 @@ use kuku_proto::{CursorShapeSync, KrpInputPacket};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use kuku_proto::{CursorShapeKind, NavActionCode};
 
+/// Virtual target ID representing all connected displays composited into a single combined desktop
+/// (`"全部显示器合并同屏"`, `Issue #3-3 Mode B`).
+pub const ALL_MONITORS_TARGET_ID: &str = "desktop-all";
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DesktopMonitorInfo {
     pub id: String,
@@ -33,6 +37,261 @@ pub struct DesktopMonitorInfo {
     pub is_primary: bool,
     pub is_virtual: bool,
     pub native_id: u64,
+}
+
+/// Computes the global virtual-desktop bounding box across all connected physical/virtual displays
+/// (`id != ALL_MONITORS_TARGET_ID`). Returns `None` when fewer than 2 displays are present.
+pub fn compute_virtual_desktop_bounds(
+    monitors: &[DesktopMonitorInfo],
+) -> Option<DesktopMonitorInfo> {
+    let mut count = 0usize;
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut max_hz = 0u32;
+
+    for m in monitors {
+        if m.id == ALL_MONITORS_TARGET_ID {
+            continue;
+        }
+        let ox = i64::from(m.origin_x);
+        let oy = i64::from(m.origin_y);
+        let rx = ox + i64::from(m.width.max(1));
+        let ry = oy + i64::from(m.height.max(1));
+        min_x = min_x.min(ox);
+        min_y = min_y.min(oy);
+        max_x = max_x.max(rx);
+        max_y = max_y.max(ry);
+        max_hz = max_hz.max(m.refresh_rate);
+        count += 1;
+    }
+
+    if count < 2 || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+
+    let total_w = (max_x - min_x).clamp(1, 32_768) as u32;
+    let total_h = (max_y - min_y).clamp(1, 32_768) as u32;
+    let origin_x = min_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let origin_y = min_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+
+    Some(DesktopMonitorInfo {
+        id: ALL_MONITORS_TARGET_ID.to_owned(),
+        name: "All Displays".to_owned(),
+        width: total_w,
+        height: total_h,
+        origin_x,
+        origin_y,
+        refresh_rate: if max_hz > 0 { max_hz } else { 60 },
+        is_primary: false,
+        is_virtual: false,
+        native_id: 0,
+    })
+}
+
+/// Resolves a target `DesktopMonitorInfo` for `monitor_id` (`Some("desktop-all")` resolves to
+/// `compute_virtual_desktop_bounds(monitors)`, falling back to the primary or first monitor).
+pub fn resolve_target_monitor(
+    monitors: &[DesktopMonitorInfo],
+    monitor_id: Option<&str>,
+) -> Option<DesktopMonitorInfo> {
+    if let Some(tid) = monitor_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if tid == ALL_MONITORS_TARGET_ID {
+            if let Some(all) = compute_virtual_desktop_bounds(monitors) {
+                return Some(all);
+            }
+        } else if let Some(found) = monitors.iter().find(|m| m.id == tid) {
+            return Some(found.clone());
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.id != ALL_MONITORS_TARGET_ID && m.is_primary)
+        .or_else(|| monitors.iter().find(|m| m.id != ALL_MONITORS_TARGET_ID))
+        .cloned()
+}
+
+/// Computes proportional even output dimensions `(canvas_w, canvas_h)` for a combined `"desktop-all"`
+/// virtual desktop of size `(total_w, total_h)` bounded by `3840 × 2160` (and optional `max_short_edge`)
+/// so Windows Media Foundation, macOS VideoToolbox, and WebCodecs hardware H.264/HEVC decoders never
+/// overflow Level 5.1/5.2 macroblock limits.
+pub fn compute_all_monitors_canvas_dims(
+    total_w: u32,
+    total_h: u32,
+    max_short_edge: u32,
+) -> (u32, u32) {
+    const MAX_CANVAS_W: u32 = 3840;
+    const MAX_CANVAS_H: u32 = 2160;
+    let tw = total_w.max(16);
+    let th = total_h.max(16);
+    let mut scale = 1.0_f64;
+    if tw > MAX_CANVAS_W {
+        scale = scale.min(f64::from(MAX_CANVAS_W) / f64::from(tw));
+    }
+    if th > MAX_CANVAS_H {
+        scale = scale.min(f64::from(MAX_CANVAS_H) / f64::from(th));
+    }
+    if max_short_edge > 0 {
+        let eff_short = max_short_edge.clamp(360, MAX_CANVAS_H);
+        let cur_short = (f64::from(tw.min(th)) * scale).round().max(1.0);
+        if cur_short > f64::from(eff_short) {
+            scale *= f64::from(eff_short) / cur_short;
+        }
+    }
+    let dw = (((f64::from(tw) * scale).round() as u32) & !1).clamp(16, MAX_CANVAS_W);
+    let dh = (((f64::from(th) * scale).round() as u32) & !1).clamp(16, MAX_CANVAS_H);
+    (dw, dh)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub(crate) struct MonitorRgbaSource<'a> {
+    pub monitor: &'a DesktopMonitorInfo,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub rgba: &'a [u8],
+}
+
+/// Composites multiple per-monitor RGBA framebuffers onto a single `(canvas_w, canvas_h)` virtual
+/// desktop RGBA8888 canvas according to each monitor's placement inside `virtual_bounds`
+/// (including negative `origin_x` / `origin_y` left/top secondary monitors and mixed-DPI setups).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub(crate) fn composite_monitors_into_rgba_canvas(
+    virtual_bounds: &DesktopMonitorInfo,
+    canvas_w: u32,
+    canvas_h: u32,
+    sources: &[MonitorRgbaSource<'_>],
+    out_rgba: &mut Vec<u8>,
+) -> bool {
+    if canvas_w == 0 || canvas_h == 0 || virtual_bounds.width == 0 || virtual_bounds.height == 0 {
+        return false;
+    }
+    let Some(total_bytes) = (canvas_w as usize)
+        .checked_mul(canvas_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    out_rgba.resize(total_bytes, 0);
+    // Initialize background (gaps between staggered-height monitors) to opaque black `[0, 0, 0, 255]`.
+    out_rgba.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+
+    let vw = u64::from(virtual_bounds.width.max(1));
+    let vh = u64::from(virtual_bounds.height.max(1));
+    let cw = u64::from(canvas_w);
+    let ch = u64::from(canvas_h);
+    let dst_stride = (canvas_w as usize) * 4;
+    let mut painted_any = false;
+
+    let sample_coord = |dst_idx: usize, src_len: usize, dst_len: usize| -> (usize, usize, u32) {
+        if src_len <= 1 || dst_len == 0 {
+            return (0, 0, 0);
+        }
+        let raw = (((2 * (dst_idx as u64) + 1) * (src_len as u64)) * 128) / (dst_len as u64);
+        if raw <= 128 {
+            return (0, 0, 0);
+        }
+        let pos = raw - 128;
+        let max_idx = (src_len - 1) as u64;
+        if (pos >> 8) >= max_idx {
+            let last = src_len - 1;
+            return (last, last, 0);
+        }
+        let s0 = (pos >> 8) as usize;
+        let w = (pos & 0xFF) as u32;
+        let s1 = if w == 0 { s0 } else { s0 + 1 };
+        (s0, s1, w)
+    };
+
+    for item in sources {
+        if item.src_w == 0 || item.src_h == 0 {
+            continue;
+        }
+        let Some(expected_src) = (item.src_w as usize)
+            .checked_mul(item.src_h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            continue;
+        };
+        if item.rgba.len() < expected_src {
+            continue;
+        }
+
+        let rel_x0 = (i64::from(item.monitor.origin_x) - i64::from(virtual_bounds.origin_x)).max(0) as u64;
+        let rel_y0 = (i64::from(item.monitor.origin_y) - i64::from(virtual_bounds.origin_y)).max(0) as u64;
+        let rel_x1 = (rel_x0 + u64::from(item.monitor.width)).min(vw);
+        let rel_y1 = (rel_y0 + u64::from(item.monitor.height)).min(vh);
+        if rel_x1 <= rel_x0 || rel_y1 <= rel_y0 {
+            continue;
+        }
+
+        let dst_x0 = ((rel_x0 * cw + vw / 2) / vw).min(cw) as usize;
+        let dst_y0 = ((rel_y0 * ch + vh / 2) / vh).min(ch) as usize;
+        let dst_x1 = ((rel_x1 * cw + vw / 2) / vw).min(cw) as usize;
+        let dst_y1 = ((rel_y1 * ch + vh / 2) / vh).min(ch) as usize;
+        if dst_x1 <= dst_x0 || dst_y1 <= dst_y0 {
+            continue;
+        }
+
+        let dst_w = dst_x1 - dst_x0;
+        let dst_h = dst_y1 - dst_y0;
+        let src_w = item.src_w as usize;
+        let src_h = item.src_h as usize;
+        let src_stride = src_w * 4;
+
+        if dst_w == src_w && dst_h == src_h {
+            let row_bytes = dst_w * 4;
+            for sy in 0..src_h {
+                let s_off = sy * src_stride;
+                let d_off = (dst_y0 + sy) * dst_stride + dst_x0 * 4;
+                out_rgba[d_off..d_off + row_bytes]
+                    .copy_from_slice(&item.rgba[s_off..s_off + row_bytes]);
+            }
+            painted_any = true;
+            continue;
+        }
+
+        let mut x_coords: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w);
+        for dx in 0..dst_w {
+            x_coords.push(sample_coord(dx, src_w, dst_w));
+        }
+
+        for dy in 0..dst_h {
+            let (sy0, sy1, wy) = sample_coord(dy, src_h, dst_h);
+            let row0 = &item.rgba[sy0 * src_stride..(sy0 + 1) * src_stride];
+            let row1 = &item.rgba[sy1 * src_stride..(sy1 + 1) * src_stride];
+            let d_row_start = (dst_y0 + dy) * dst_stride + dst_x0 * 4;
+            let dst_row = &mut out_rgba[d_row_start..d_row_start + dst_w * 4];
+            let inv_wy = 256 - wy;
+
+            for (out_px, &(sx0, sx1, wx)) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_coords.iter()) {
+                let o0 = sx0 * 4;
+                let o1 = sx1 * 4;
+                let inv_wx = 256 - wx;
+                if wy == 0 {
+                    out_px[0] = ((u32::from(row0[o0]) * inv_wx + u32::from(row0[o1]) * wx + 128) >> 8) as u8;
+                    out_px[1] = ((u32::from(row0[o0 + 1]) * inv_wx + u32::from(row0[o1 + 1]) * wx + 128) >> 8) as u8;
+                    out_px[2] = ((u32::from(row0[o0 + 2]) * inv_wx + u32::from(row0[o1 + 2]) * wx + 128) >> 8) as u8;
+                } else {
+                    let tr = u32::from(row0[o0]) * inv_wx + u32::from(row0[o1]) * wx;
+                    let br = u32::from(row1[o0]) * inv_wx + u32::from(row1[o1]) * wx;
+                    out_px[0] = ((tr * inv_wy + br * wy + 32_768) >> 16) as u8;
+
+                    let tg = u32::from(row0[o0 + 1]) * inv_wx + u32::from(row0[o1 + 1]) * wx;
+                    let bg = u32::from(row1[o0 + 1]) * inv_wx + u32::from(row1[o1 + 1]) * wx;
+                    out_px[1] = ((tg * inv_wy + bg * wy + 32_768) >> 16) as u8;
+
+                    let tb = u32::from(row0[o0 + 2]) * inv_wx + u32::from(row0[o1 + 2]) * wx;
+                    let bb = u32::from(row1[o0 + 2]) * inv_wx + u32::from(row1[o1 + 2]) * wx;
+                    out_px[2] = ((tb * inv_wy + bb * wy + 32_768) >> 16) as u8;
+                }
+                out_px[3] = 255;
+            }
+        }
+        painted_any = true;
+    }
+
+    painted_any
 }
 
 pub fn score_display_mode_fit(req_w: u32, req_h: u32, mw: u32, mh: u32) -> f64 {
@@ -61,6 +320,8 @@ pub struct DesktopInputState {
     pub last_rel_move_ms: u64,
     pub multitouch_down: bool,
     pub held_modifier_mask: u8,
+    pub fn_globe_held: bool,
+    pub pinch_zoom_accum: f32,
     pub last_left_down_ms: u64,
     pub last_left_down_x: f64,
     pub last_left_down_y: f64,
@@ -651,6 +912,7 @@ pub fn hid_usage_to_macos_keycode(usage: u16) -> Option<u16> {
         0x62 => 0x52, // Keypad0
         0x63 => 0x41, // KeypadDecimal
         0x65 => 0x6E, // ContextualMenu
+        0x67 => 0x51, // KeypadEquals (Apple Magic Keyboard with Numeric Keypad)
         0x68 => 0x69, // F13
         0x69 => 0x6B, // F14
         0x6A => 0x71, // F15
@@ -659,6 +921,9 @@ pub fn hid_usage_to_macos_keycode(usage: u16) -> Option<u16> {
         0x6D => 0x4F, // F18
         0x6E => 0x50, // F19
         0x6F => 0x5A, // F20
+        0x7F => 0x4A, // Mute
+        0x80 => 0x48, // VolumeUp
+        0x81 => 0x49, // VolumeDown
         0xE0 => 0x3B, // LeftControl
         0xE1 => 0x38, // LeftShift
         0xE2 => 0x3A, // LeftAlt/Option
@@ -667,6 +932,7 @@ pub fn hid_usage_to_macos_keycode(usage: u16) -> Option<u16> {
         0xE5 => 0x3C, // RightShift
         0xE6 => 0x3D, // RightAlt/Option
         0xE7 => 0x36, // RightGUI/Command
+        0xEE => 0x3F, // Fn / Globe (kVK_Function on Apple Magic Keyboard)
         _ => return None,
     };
     Some(code)
@@ -720,6 +986,7 @@ pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
         0x63 => 0x6E,                         // VK_DECIMAL
         0x64 => 0xE2,                         // VK_OEM_102
         0x65 => 0x5D,                         // VK_APPS (Context Menu)
+        0x67 => 0xBB,                         // KeypadEquals -> VK_OEM_PLUS
         0x68..=0x73 => 0x7C + (usage - 0x68), // VK_F13..=VK_F24
         0x7F => 0xAD,                         // VK_VOLUME_MUTE
         0x80 => 0xAF,                         // VK_VOLUME_UP
@@ -732,9 +999,30 @@ pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
         0xE5 => 0xA1,                         // VK_RSHIFT
         0xE6 => 0xA5,                         // VK_RMENU
         0xE7 => 0x5C,                         // VK_RWIN
+        0xE8 => 0xB3,                         // VK_MEDIA_PLAY_PAUSE
+        0xE9 => 0xB0,                         // VK_MEDIA_NEXT_TRACK
+        0xEA => 0xB1,                         // VK_MEDIA_PREV_TRACK
         _ => return None,
     };
     Some(vk)
+}
+
+/// Maps Apple Magic Keyboard media / consumer HID usages to IOKit `NX_KEYTYPE_*` codes
+/// (`<IOKit/hidsystem/ev_keymap.h>`, injected via `NSEventTypeSystemDefined` subtype `8` on macOS).
+pub fn macos_media_nx_keytype(usage: u16) -> Option<i32> {
+    let nx = match usage {
+        0x7F => 7,  // NX_KEYTYPE_MUTE
+        0x80 => 0,  // NX_KEYTYPE_SOUND_UP
+        0x81 => 1,  // NX_KEYTYPE_SOUND_DOWN
+        0xE8 => 16, // NX_KEYTYPE_PLAY
+        0xE9 => 17, // NX_KEYTYPE_NEXT
+        0xEA => 18, // NX_KEYTYPE_PREVIOUS
+        0xEB => 3,  // NX_KEYTYPE_BRIGHTNESS_DOWN
+        0xEC => 2,  // NX_KEYTYPE_BRIGHTNESS_UP
+        0xED => 14, // NX_KEYTYPE_EJECT
+        _ => return None,
+    };
+    Some(nx)
 }
 
 /// Returns whether a Win32 Virtual-Key requires `KEYEVENTF_EXTENDEDKEY` (`0x0001`) so games,
@@ -745,7 +1033,23 @@ pub fn is_windows_extended_vk(vk: u16, hid_usage: u16) -> bool {
     }
     matches!(
         vk,
-        0x21..=0x28 | 0x2C | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5
+        0x21..=0x28
+            | 0x2C
+            | 0x2D
+            | 0x2E
+            | 0x5B
+            | 0x5C
+            | 0x5D
+            | 0x6F
+            | 0x90
+            | 0xA3
+            | 0xA5
+            | 0xAD
+            | 0xAE
+            | 0xAF
+            | 0xB0
+            | 0xB1
+            | 0xB3
     )
 }
 
@@ -952,19 +1256,19 @@ pub(crate) mod platform;
 mod platform;
 
 pub use platform::{
-    create_virtual_display, current_cursor_shape, dispatch_input, ensure_capture_started,
-    get_clipboard, init_process_dpi_awareness, inspect_active_file_drag, inspect_ui_tree,
-    is_virtual_display_ready, latest_capture_seq, latest_h264_seq, list_monitor_display_modes,
-    list_monitors, monitor_topology_epoch, permission_status, query_session_lock_state,
-    read_local_clipboard_bundle, release_all_modifiers, release_single_instance_mutex,
-    remove_virtual_display, request_h264_keyframe, request_permission, resolve_drop_target_at,
-    restore_all_display_resolutions, send_key_combo, set_capture_fps, set_clipboard,
-    set_h264_bitrate, set_h264_mode, set_hevc_mode, set_host_cursor_hidden, set_max_height,
-    set_monitor_display_resolution, set_privacy_blackout, start_native_outbound_file_drag,
-    startup_recover_host_cursor_cloak, stop_capture, supports_host_cursor_cloak,
-    sync_host_power_keepawake, take_captured_audio, take_captured_h264, take_captured_rgba,
-    take_captured_video, try_acquire_single_instance_or_signal_existing, wake_capture,
-    write_local_clipboard_files,
+    core_capture_input_permissions, create_virtual_display, current_cursor_shape, dispatch_input,
+    ensure_capture_started, get_clipboard, init_process_dpi_awareness, inspect_active_file_drag,
+    inspect_ui_tree, is_virtual_display_ready, latest_capture_seq, latest_h264_seq,
+    list_monitor_display_modes, list_monitors, monitor_topology_epoch, permission_status,
+    query_session_lock_state, read_local_clipboard_bundle, release_all_modifiers,
+    release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
+    request_permission, resolve_drop_target_at, restore_all_display_resolutions, send_key_combo,
+    set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode,
+    set_host_cursor_hidden, set_max_height, set_monitor_display_resolution, set_privacy_blackout,
+    start_native_outbound_file_drag, startup_recover_host_cursor_cloak, stop_capture,
+    supports_host_cursor_cloak, sync_host_power_keepawake, take_captured_audio, take_captured_h264,
+    take_captured_rgba, take_captured_video, try_acquire_single_instance_or_signal_existing,
+    wake_capture, write_local_clipboard_files,
 };
 
 #[cfg(target_os = "macos")]
@@ -974,11 +1278,32 @@ pub use platform::sync_controller_app_nap_keepawake;
 pub use platform::{
     UacBoundCaptureState, UacHelperCaptureOutcome, bind_fresh_thread_to_active_input_desktop,
     capture_monitor_rgba_now, dispatch_input_on_bound_desktop,
-    ensure_windows_firewall_rules_if_elevated, init_worker_dpi_and_timer, is_process_elevated,
+    ensure_windows_firewall_rules_if_elevated, exclude_hwnd_from_capture,
+    has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
     latest_captured_rgba_arc, mark_system_desktop_worker_mode, query_active_input_desktop_name,
     recycle_rgba_arc, register_frame_notify, restore_auto_virtual_display_if_active,
 };
+
+/// Enables cross-integrity (`Medium-IL explorer.exe` -> `High-IL requireAdministrator`) native file
+/// drag-and-drop on a Win32 `HWND` via `ChangeWindowMessageFilterEx` + `DragAcceptFiles` +
+/// `WM_DROPFILES` interception (`Issue #2`). Clean no-op on non-Windows targets.
+pub fn enable_window_uipi_file_drop<F>(hwnd_isize: isize, on_files_dropped: F)
+where
+    F: Fn(Vec<String>, i32, i32) + Send + Sync + 'static,
+{
+    #[cfg(target_os = "windows")]
+    {
+        platform::enable_window_uipi_file_drop_impl(
+            hwnd_isize,
+            std::sync::Arc::new(on_files_dropped),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_isize, on_files_dropped);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1056,12 +1381,17 @@ mod tests {
         assert_eq!(hid_usage_to_macos_keycode(0x04), Some(0x00)); // A
         assert_eq!(hid_usage_to_macos_keycode(0x28), Some(0x24)); // Enter
         assert_eq!(hid_usage_to_macos_keycode(0x58), Some(0x4C)); // KeypadEnter
+        assert_eq!(hid_usage_to_macos_keycode(0x67), Some(0x51)); // KeypadEquals
         assert_eq!(hid_usage_to_macos_keycode(0x68), Some(0x69)); // F13
         assert_eq!(hid_usage_to_macos_keycode(0x6F), Some(0x5A)); // F20
         assert_eq!(hid_usage_to_macos_keycode(0xE3), Some(0x37)); // Left Command
+        assert_eq!(hid_usage_to_macos_keycode(0xEE), Some(0x3F)); // Fn / Globe
+        assert_eq!(macos_media_nx_keytype(0xE8), Some(16)); // Play/Pause
+        assert_eq!(macos_media_nx_keytype(0x80), Some(0)); // Sound Up
         assert_eq!(hid_usage_to_windows_vk(0x04), Some(0x41)); // VK_A
         assert_eq!(hid_usage_to_windows_vk(0x28), Some(0x0D)); // VK_RETURN
         assert_eq!(hid_usage_to_windows_vk(0xE3), Some(0x5B)); // VK_LWIN
+        assert_eq!(hid_usage_to_windows_vk(0xE8), Some(0xB3)); // VK_MEDIA_PLAY_PAUSE
         assert_eq!(hid_usage_to_windows_vk(0x58), Some(0x0D)); // Numpad Enter
         assert_eq!(hid_usage_to_windows_vk(0x59), Some(0x61)); // VK_NUMPAD1
         assert_eq!(hid_usage_to_windows_vk(0x65), Some(0x5D)); // VK_APPS
@@ -1229,5 +1559,162 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compute_virtual_desktop_bounds_and_pointer_mapping_handle_negative_origins() {
+        let single = vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Display 1 (Primary)".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 1,
+        }];
+        assert!(compute_virtual_desktop_bounds(&single).is_none());
+
+        // Single physical monitor + already-present `"desktop-all"` entry must still return `None`.
+        let mut with_existing = single.clone();
+        with_existing.push(DesktopMonitorInfo {
+            id: ALL_MONITORS_TARGET_ID.into(),
+            name: "All Displays".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: false,
+            is_virtual: false,
+            native_id: 0,
+        });
+        assert!(compute_virtual_desktop_bounds(&with_existing).is_none());
+
+        // Dual monitor with secondary monitor arranged to the LEFT and ABOVE primary:
+        // Monitor 2 (`-2560..-0`, `-360..1080` @ 144Hz), Monitor 1 (`0..1920`, `0..1080` @ 60Hz)
+        // -> Combined bounding box `(-2560, -360)` with `width = 4480`, `height = 1440`, `refresh_rate = 144`.
+        let monitors = vec![
+            DesktopMonitorInfo {
+                id: "display-0".into(),
+                name: "Display 1 (Primary)".into(),
+                width: 1920,
+                height: 1080,
+                origin_x: 0,
+                origin_y: 0,
+                refresh_rate: 60,
+                is_primary: true,
+                is_virtual: false,
+                native_id: 1,
+            },
+            DesktopMonitorInfo {
+                id: "display-1".into(),
+                name: "Display 2".into(),
+                width: 2560,
+                height: 1440,
+                origin_x: -2560,
+                origin_y: -360,
+                refresh_rate: 144,
+                is_primary: false,
+                is_virtual: false,
+                native_id: 2,
+            },
+        ];
+
+        let all = compute_virtual_desktop_bounds(&monitors).expect("2 monitors produce desktop-all");
+        assert_eq!(all.id, ALL_MONITORS_TARGET_ID);
+        assert_eq!(all.origin_x, -2560);
+        assert_eq!(all.origin_y, -360);
+        assert_eq!(all.width, 4480);
+        assert_eq!(all.height, 1440);
+        assert_eq!(all.refresh_rate, 144);
+        assert!(!all.is_primary);
+        assert!(!all.is_virtual);
+
+        let resolved =
+            resolve_target_monitor(&monitors, Some(ALL_MONITORS_TARGET_ID)).expect("resolves desktop-all");
+        assert_eq!(resolved.id, ALL_MONITORS_TARGET_ID);
+        assert_eq!((resolved.origin_x, resolved.origin_y), (-2560, -360));
+
+        // Top-left corner `(0, 0)` maps to `(-2560, -360)` on negative-origin Monitor 2
+        let (tl_x, tl_y) = map_pointer_to_monitor(&all, 0, 0);
+        assert_eq!((tl_x.round() as i32, tl_y.round() as i32), (-2560, -360));
+
+        // Bottom-right corner `(65535, 65535)` maps to `(1919, 1079)` on Monitor 1
+        let (br_x, br_y) = map_pointer_to_monitor(&all, 65_535, 65_535);
+        assert_eq!((br_x.round() as i32, br_y.round() as i32), (1919, 1079));
+
+        // Exact boundary click inside Monitor 2 (`x = -1280, y = 360`) via normalized coords
+        let norm_m2_x = (((-1280.0_f64 - (-2560.0_f64)) / 4479.0_f64) * 65_535.0_f64).round() as i32;
+        let norm_m2_y = (((360.0_f64 - (-360.0_f64)) / 1439.0_f64) * 65_535.0_f64).round() as i32;
+        let (m2_gx, m2_gy) = map_pointer_to_monitor(&all, norm_m2_x, norm_m2_y);
+        assert_eq!((m2_gx.round() as i32, m2_gy.round() as i32), (-1280, 360));
+
+        // Canvas sizing caps dual-4K (`7680x2160`) proportionally to `3840x1080` even dimensions
+        assert_eq!(compute_all_monitors_canvas_dims(7680, 2160, 0), (3840, 1080));
+        assert_eq!(compute_all_monitors_canvas_dims(3840, 1080, 0), (3840, 1080));
+        assert_eq!(compute_all_monitors_canvas_dims(3840, 4320, 0), (1920, 2160));
+        let (cw, ch) = compute_all_monitors_canvas_dims(4480, 1440, 0);
+        assert_eq!(cw, 3840);
+        assert_eq!(ch % 2, 0);
+        assert!(ch <= 2160);
+
+        // Compositor paints negative-origin left monitor (Red) and primary right monitor (Blue)
+        let left_mon = DesktopMonitorInfo {
+            id: "display-1".into(),
+            name: "Left".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: -1920,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: false,
+            is_virtual: false,
+            native_id: 2,
+        };
+        let right_mon = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Right".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 1,
+        };
+        let pair = [right_mon.clone(), left_mon.clone()];
+        let vbounds = compute_virtual_desktop_bounds(&pair).unwrap();
+        let red_rgba: Vec<u8> = [220u8, 20, 30, 255].repeat(40 * 20);
+        let blue_rgba: Vec<u8> = [10u8, 80, 240, 255].repeat(40 * 20);
+        let mut canvas = Vec::new();
+        assert!(composite_monitors_into_rgba_canvas(
+            &vbounds,
+            80,
+            20,
+            &[
+                MonitorRgbaSource {
+                    monitor: &left_mon,
+                    src_w: 40,
+                    src_h: 20,
+                    rgba: &red_rgba,
+                },
+                MonitorRgbaSource {
+                    monitor: &right_mon,
+                    src_w: 40,
+                    src_h: 20,
+                    rgba: &blue_rgba,
+                },
+            ],
+            &mut canvas,
+        ));
+        assert_eq!(canvas.len(), 80 * 20 * 4);
+        let left_px_off = (10 * 80 + 10) * 4;
+        let right_px_off = (10 * 80 + 60) * 4;
+        assert_eq!(&canvas[left_px_off..left_px_off + 4], &[220, 20, 30, 255]);
+        assert_eq!(&canvas[right_px_off..right_px_off + 4], &[10, 80, 240, 255]);
     }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { listenHostEvent, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
@@ -15,6 +16,36 @@ interface ControlCenterSsoSectionProps {
   onSuccess: (session: AccountSessionView, trustMode: string, ticketId?: string) => void;
 }
 
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand below for restricted mobile WebViews.
+    }
+  }
+  if (typeof document !== "undefined") {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "true");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function ControlCenterSsoSection({
   t,
   cloudUrl,
@@ -25,6 +56,7 @@ export function ControlCenterSsoSection({
   const [providers, setProviders] = useState<PublicOAuthProviderBrief[]>([]);
   const [challenge, setChallenge] = useState<AppSsoChallengeView | null>(null);
   const [startingCode, setStartingCode] = useState<string | null>(null);
+  const [copyConfirmOpen, setCopyConfirmOpen] = useState(false);
 
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
@@ -65,6 +97,7 @@ export function ControlCenterSsoSection({
     const finishApproved = (res: AppSsoChallengeView) => {
       if (!res.session || completedTicketRef.current === res.ticket_id) return;
       completedTicketRef.current = res.ticket_id;
+      setCopyConfirmOpen(false);
       setChallenge(null);
       onSuccessRef.current(res.session, res.trust_mode, res.ticket_id);
     };
@@ -81,6 +114,7 @@ export function ControlCenterSsoSection({
           if (res.status === "approved" && res.session) {
             finishApproved(res);
           } else if (res.status === "expired" || res.status === "cancelled") {
+            setCopyConfirmOpen(false);
             setChallenge(res);
           }
         })
@@ -140,6 +174,7 @@ export function ControlCenterSsoSection({
       ? `${authScope}:${providerHint || "__control__"}`
       : providerHint || "__control__";
     completedTicketRef.current = "";
+    setCopyConfirmOpen(false);
     setStartingCode(tag);
     void remoteApi
       .startControlAppSsoLogin(providerHint ?? null, cloudUrl, authScope ?? null)
@@ -159,75 +194,168 @@ export function ControlCenterSsoSection({
 
   if (challenge && challenge.status === "pending") {
     return (
-      <div
-        style={{
-          padding: "12px",
-          borderRadius: 10,
-          background: "var(--bg-elevated)",
-          border: "1px solid var(--accent-border, var(--border-subtle))",
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-        }}
-      >
-        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", textAlign: "center" }}>
-          {t("app.ssoPairCodeHint")}
-        </div>
+      <>
         <div
           style={{
-            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-            fontSize: 22,
-            fontWeight: 800,
-            letterSpacing: "0.14em",
-            textAlign: "center",
-            color: "var(--text-primary)",
-            padding: "4px 0",
+            padding: "12px",
+            borderRadius: 10,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--accent-border, var(--border-subtle))",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
           }}
         >
-          {challenge.verification_code}
-        </div>
-        <div style={{ fontSize: 11.5, color: "var(--text-muted)", textAlign: "center", lineHeight: 1.5 }}>
-          {t("app.ssoWaitingBrowserDesc")}
-        </div>
-        <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
-          <button
-            type="button"
-            className="kr-btn primary"
-            style={{ flex: 1, fontSize: 12 }}
-            onClick={() => {
-              void remoteApi
-                .openExternalUrl(challenge.authorize_url)
-                .catch((e) => onShowToast(String(e)));
+          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", textAlign: "center" }}>
+            {t("app.ssoPairCodeHint")}
+          </div>
+          <div
+            style={{
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              fontSize: 22,
+              fontWeight: 800,
+              letterSpacing: "0.14em",
+              textAlign: "center",
+              color: "var(--text-primary)",
+              padding: "4px 0",
             }}
           >
-            {t("app.ssoReopenBrowserBtn")}
-          </button>
-          <button
-            type="button"
-            className="kr-btn"
-            style={{ fontSize: 12 }}
-            onClick={() => {
-              void navigator.clipboard
-                ?.writeText(challenge.authorize_url)
-                .then(() => onShowToast(t("app.ssoLinkCopiedToast")))
-                .catch(() => {});
+            {challenge.verification_code}
+          </div>
+          <div style={{ fontSize: 11.5, color: "var(--text-muted)", textAlign: "center", lineHeight: 1.5 }}>
+            {t("app.ssoWaitingBrowserDesc")}
+          </div>
+          <div
+            style={{
+              padding: "7px 10px",
+              borderRadius: 8,
+              background: "rgba(239, 68, 68, 0.14)",
+              border: "1px solid rgba(239, 68, 68, 0.48)",
+              color: "var(--danger-text, #dc2626)",
+              fontSize: 11.5,
+              fontWeight: 700,
+              textAlign: "center",
+              lineHeight: 1.45,
             }}
           >
-            {t("app.ssoCopyLinkBtn")}
-          </button>
-          <button
-            type="button"
-            className="kr-btn"
-            style={{ fontSize: 12 }}
-            onClick={() => {
-              setChallenge(null);
-              void remoteApi.cancelControlAppSsoLogin().catch(() => {});
-            }}
-          >
-            {t("app.cancel")}
-          </button>
+            {t("app.ssoCopyLinkRiskHint")}
+          </div>
+          <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+            <button
+              type="button"
+              className="kr-btn primary"
+              style={{ flex: 1, fontSize: 12 }}
+              onClick={() => {
+                void remoteApi
+                  .openExternalUrl(challenge.authorize_url)
+                  .catch((e) => onShowToast(String(e)));
+              }}
+            >
+              {t("app.ssoReopenBrowserBtn")}
+            </button>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ fontSize: 12 }}
+              onClick={() => {
+                setCopyConfirmOpen(true);
+              }}
+            >
+              {t("app.ssoCopyLinkBtn")}
+            </button>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ fontSize: 12 }}
+              onClick={() => {
+                setCopyConfirmOpen(false);
+                setChallenge(null);
+                void remoteApi.cancelControlAppSsoLogin().catch(() => {});
+              }}
+            >
+              {t("app.cancel")}
+            </button>
+          </div>
         </div>
-      </div>
+
+        {copyConfirmOpen &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="kr-modal-backdrop"
+              style={{ zIndex: 92 }}
+              onClick={() => setCopyConfirmOpen(false)}
+            >
+              <div
+                className="kr-modal"
+                role="alertdialog"
+                aria-modal="true"
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  width: "min(390px, 100%)",
+                  border: "1.5px solid rgba(239, 68, 68, 0.65)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 15,
+                    fontWeight: 800,
+                    color: "var(--danger-text, #dc2626)",
+                  }}
+                >
+                  <span aria-hidden="true">⚠️</span>
+                  <span>{t("app.ssoCopyLinkConfirmTitle")}</span>
+                </div>
+                <div
+                  style={{
+                    padding: "11px 12px",
+                    borderRadius: 10,
+                    background: "rgba(239, 68, 68, 0.14)",
+                    border: "1px solid rgba(239, 68, 68, 0.5)",
+                    color: "var(--danger-text, #dc2626)",
+                    fontSize: 13,
+                    fontWeight: 700,
+                    lineHeight: 1.55,
+                  }}
+                >
+                  {t("app.ssoCopyLinkConfirmDesc")}
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    onClick={() => setCopyConfirmOpen(false)}
+                  >
+                    {t("app.cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-btn danger"
+                    style={{ fontWeight: 700 }}
+                    onClick={() => {
+                      const url = challenge.authorize_url;
+                      setCopyConfirmOpen(false);
+                      void copyTextSafe(url).then((ok) => {
+                        if (ok) {
+                          onShowToast(t("app.ssoLinkCopiedToast"));
+                        }
+                      });
+                    }}
+                  >
+                    {t("app.ssoCopyLinkConfirmBtn")}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body
+          )}
+      </>
     );
   }
 

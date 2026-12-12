@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { remoteApi } from "../api/remote";
+import { copyTextSafe, remoteApi } from "../api/remote";
 import { useOfficialAnnouncementsState } from "./UpdateAndAnnouncementCenter";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import type {
@@ -122,6 +122,14 @@ export interface DesktopSplitHomeProps {
   onDisconnectHost: (hostId: string) => void;
   onToggleLocalHosting: (enable: boolean) => void;
   onDisconnectAllControllers: () => void;
+  onUpdateHostPreferences?: (opts: {
+    rememberHostingState?: boolean;
+    launchAtLogin?: boolean;
+    closeToTray?: boolean;
+    silentAutostart?: boolean;
+    lanOnlyMode?: boolean;
+    guardBannerMode?: string;
+  }) => void;
   onShowToast: (msg: string) => void;
   pendingConnect?: {
     label: string;
@@ -249,6 +257,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     pendingConnect = null,
     onCancelPendingConnect,
     onRemoveBookmark,
+    onUpdateHostPreferences,
     localAvatar = "",
     onOpenAvatarPicker,
     hasWirelessSecondDisplayTarget = false,
@@ -1608,6 +1617,126 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   </button>
                 </div>
 
+                {(() => {
+                  const lanPort = agentHostStatus?.krp_port || 17582;
+                  const lanIps = (agentHostStatus?.local_lan_ips ?? []).filter((ip) =>
+                    Boolean(ip && ip.trim())
+                  );
+                  const primaryLanAddr = lanIps.length > 0 ? `${lanIps[0]}:${lanPort}` : "";
+                  const extraLanAddrs =
+                    lanIps.length > 1
+                      ? lanIps
+                          .slice(1)
+                          .map((ip) => `${ip}:${lanPort}`)
+                          .join(" / ")
+                      : "";
+                  const hostNameStr = agentHostStatus?.host_name?.trim() || "";
+                  if (!primaryLanAddr && !hostNameStr) return null;
+                  const copyTarget =
+                    primaryLanAddr || (hostNameStr ? `${hostNameStr}:${lanPort}` : "");
+                  return (
+                    <div className="kr-pro-local-id-box" style={{ gap: 10 }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                          {t("kuku.lanDirectInfoLabel")}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            fontVariantNumeric: "tabular-nums",
+                            color: "var(--text-strong)",
+                            marginTop: 4,
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {primaryLanAddr && hostNameStr
+                            ? t("kuku.lanDirectInfoValue", {
+                                addr: primaryLanAddr,
+                                host: hostNameStr,
+                              })
+                            : primaryLanAddr
+                            ? primaryLanAddr
+                            : t("kuku.lanDirectHostOnlyValue", {
+                                host: hostNameStr,
+                                port: lanPort,
+                              })}
+                        </div>
+                        {extraLanAddrs && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-secondary)",
+                              marginTop: 2,
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            {extraLanAddrs}
+                          </div>
+                        )}
+                      </div>
+                      {copyTarget && (
+                        <button
+                          type="button"
+                          className="kr-btn"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => {
+                            void copyTextSafe(copyTarget);
+                            onShowToast(t("kuku.lanDirectCopiedToast"));
+                          }}
+                        >
+                          {t("kuku.lanDirectCopyBtn")}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {agentHostStatus?.supported && (
+                  <label
+                    className="kr-pro-local-id-box"
+                    style={{
+                      gap: 12,
+                      cursor: "pointer",
+                      alignItems: "center",
+                    }}
+                  >
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          color: "var(--text-strong)",
+                        }}
+                      >
+                        {t("kuku.lanOnlyModeTitle")}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-secondary)",
+                          marginTop: 2,
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {t("kuku.lanOnlyModeDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(agentHostStatus.lan_only_mode)}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        if (onUpdateHostPreferences) {
+                          onUpdateHostPreferences({ lanOnlyMode: next });
+                        } else {
+                          void remoteApi.setAgentHostPreferences({ lanOnlyMode: next });
+                        }
+                      }}
+                    />
+                  </label>
+                )}
+
                 {agentHostStatus?.supported && (
                   <button
                     type="button"
@@ -2312,10 +2441,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             <PlatformBadgeIcon kind={selectedItem.platformKind} size={34} />
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
-                                {t("stage.proDisplayTabLabel", {
-                                  index: idx + 1,
-                                  host: selectedItem.displayTitle,
-                                })}
+                                {disp.id === "desktop-all"
+                                  ? `${t("stage.allDisplaysTab")} · ${selectedItem.displayTitle}`
+                                  : t("stage.proDisplayTabLabel", {
+                                      index: idx + 1,
+                                      host: selectedItem.displayTitle,
+                                    })}
                               </div>
                               <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                                 {disp.resolution[0]}×{disp.resolution[1]} · {disp.refresh_rate}Hz

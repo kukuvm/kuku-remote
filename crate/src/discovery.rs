@@ -1517,10 +1517,88 @@ pub fn is_usable_direct_ipv6(ip: std::net::Ipv6Addr) -> bool {
     is_global || is_ula
 }
 
+const LOCAL_LAN_RAW_IPS_CACHE_TTL: Duration = Duration::from_millis(10_000);
+
+#[allow(clippy::type_complexity)]
+static LOCAL_LAN_RAW_IPS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(Instant, Vec<std::net::IpAddr>)>>,
+> = std::sync::OnceLock::new();
+
+#[allow(clippy::type_complexity)]
+static LOCAL_GLOBAL_IPV6_PREFIXES_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<Option<(Instant, Vec<[u16; 4]>)>>,
+> = std::sync::OnceLock::new();
+
+/// Invalidates the process-wide `detect_local_lan_ips` raw IP cache and `/64` IPv6 prefix cache
+/// so interface transitions or transport resets immediately re-query OS network adapters.
+pub fn invalidate_local_lan_ip_cache() {
+    if let Some(lock) = LOCAL_LAN_RAW_IPS_CACHE.get()
+        && let Ok(mut g) = lock.lock()
+    {
+        *g = None;
+    }
+    if let Some(v6_lock) = LOCAL_GLOBAL_IPV6_PREFIXES_CACHE.get()
+        && let Ok(mut w) = v6_lock.write()
+    {
+        *w = None;
+    }
+}
+
+fn probe_udp_route_v4(target: SocketAddr) -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok()?;
+    sock.connect(target).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if is_usable_lan_ipv4(v4) => Some(v4),
+        _ => None,
+    }
+}
+
+fn probe_udp_route_v6(target: SocketAddr) -> Option<std::net::Ipv6Addr> {
+    let sock = std::net::UdpSocket::bind(SocketAddr::from(([0u16; 8], 0))).ok()?;
+    sock.connect(target).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V6(v6) if is_usable_direct_ipv6(v6) => Some(v6),
+        _ => None,
+    }
+}
+
+fn probe_fallback_udp_routes(
+    raw_ips: &mut Vec<std::net::IpAddr>,
+    excluded_v4s: &[std::net::Ipv4Addr],
+) {
+    for probe in [
+        SocketAddr::from(([192, 168, 255, 254], 1)),
+        SocketAddr::from(([10, 255, 255, 254], 1)),
+        SocketAddr::from(([223, 5, 5, 5], 80)),
+        SocketAddr::from(([8, 8, 8, 8], 80)),
+    ] {
+        if let Some(v4) = probe_udp_route_v4(probe)
+            && !excluded_v4s.contains(&v4)
+        {
+            let ip = std::net::IpAddr::V4(v4);
+            if !raw_ips.contains(&ip) {
+                raw_ips.push(ip);
+            }
+        }
+    }
+
+    for v6_probe in [
+        SocketAddr::from(([0x2400, 0x3200, 0, 0, 0, 0, 0, 1], 53)),
+        SocketAddr::from(([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], 53)),
+    ] {
+        if let Some(v6) = probe_udp_route_v6(v6_probe) {
+            let ip = std::net::IpAddr::V6(v6);
+            if !raw_ips.contains(&ip) {
+                raw_ips.push(ip);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
-fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
+fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
     use std::ffi::CStr;
-    let mut candidates: Vec<(u8, String)> = Vec::new();
+    let mut candidates: Vec<(u8, std::net::IpAddr)> = Vec::new();
     let (v4_entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
     for e in v4_entries {
         let is_physical_iface = e.name.starts_with("en")
@@ -1543,7 +1621,7 @@ fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
                     (false, _, _) => 4,
                 }
             };
-            candidates.push((prio, format!("{}:{krp_port}", e.ip)));
+            candidates.push((prio, std::net::IpAddr::V4(e.ip)));
         }
     }
 
@@ -1579,7 +1657,7 @@ fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
                         && (!is_p2p || is_overlay_v6)
                     {
                         let prio = if is_physical_iface { 2 } else { 3 };
-                        candidates.push((prio, format!("[{v6}]:{krp_port}")));
+                        candidates.push((prio, std::net::IpAddr::V6(v6)));
                     }
                 }
                 cur = ifa.ifa_next;
@@ -1589,107 +1667,199 @@ fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
     }
     candidates.sort_by_key(|(prio, _)| *prio);
     let mut out = Vec::new();
-    for (_, addr) in candidates {
-        if !out.contains(&addr) {
-            out.push(addr);
+    for (_, ip) in candidates {
+        if !out.contains(&ip) {
+            out.push(ip);
         }
     }
+    probe_fallback_udp_routes(&mut out, &[]);
     out
+}
+
+#[cfg(not(unix))]
+fn resolve_hostname_fallback_ips(excluded_v4s: &[std::net::Ipv4Addr]) -> Vec<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    let mut win_candidates: Vec<(u8, u32, std::net::IpAddr)> = Vec::new();
+    if let Ok(host) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let clean = host.trim();
+        if !clean.is_empty()
+            && let Ok(resolved) = (clean, 0u16).to_socket_addrs()
+        {
+            for sa in resolved {
+                match sa.ip() {
+                    std::net::IpAddr::V4(v4)
+                        if is_usable_lan_ipv4(v4) && !excluded_v4s.contains(&v4) =>
+                    {
+                        let o = v4.octets();
+                        let is_virtual_bridge =
+                            o[0] == 172 && (16..=31).contains(&o[1]) && o[3] == 1;
+                        let prio = match (o[0], is_virtual_bridge) {
+                            (192, false) => 1,
+                            (10, false) => 2,
+                            (172, false) => 3,
+                            (100, false) if is_cgnat_or_sdwan_ipv4(v4) => 2,
+                            (_, true) => 4,
+                            _ => 3,
+                        };
+                        win_candidates.push((prio, 500, std::net::IpAddr::V4(v4)));
+                    }
+                    std::net::IpAddr::V6(v6) if is_usable_direct_ipv6(v6) => {
+                        win_candidates.push((2, 500, std::net::IpAddr::V6(v6)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    win_candidates.sort_by_key(|(p, m, _)| (*p, *m));
+    let mut list = Vec::new();
+    for (_, _, ip) in win_candidates {
+        if !list.contains(&ip) {
+            list.push(ip);
+        }
+    }
+    list
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_lan_raw_ips() -> Vec<std::net::IpAddr> {
+    let mut win_candidates: Vec<(u8, u32, std::net::IpAddr)> = Vec::new();
+    let mut tun_proxy_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
+    let (v4_adapters, v6_adapters) = collect_windows_adapters();
+    for ad in v4_adapters {
+        if ad.is_tun_proxy {
+            tun_proxy_v4s.push(ad.ip);
+            continue;
+        }
+        if is_usable_lan_ipv4(ad.ip) {
+            let prio = match (!ad.is_virtual, ad.has_gateway) {
+                (true, true) => 0u8,
+                (true, false) => 1u8,
+                (false, _) => 2u8,
+            };
+            win_candidates.push((prio, ad.ipv4_metric, std::net::IpAddr::V4(ad.ip)));
+        }
+    }
+    for (metric, v6, is_phys) in v6_adapters {
+        let prio = if is_phys { 2u8 } else { 3u8 };
+        win_candidates.push((prio, metric, std::net::IpAddr::V6(v6)));
+    }
+    win_candidates.sort_by_key(|(p, m, _)| (*p, *m));
+    let mut raw_ips = Vec::with_capacity(win_candidates.len());
+    for (_, _, ip) in win_candidates {
+        if !raw_ips.contains(&ip) {
+            raw_ips.push(ip);
+        }
+    }
+
+    if !raw_ips.is_empty() {
+        // Fast path: adapters enumerated cleanly — skip blocking COMPUTERNAME DNS/LLMNR/NetBIOS
+        // resolution and run at most 1 IPv4 route probe (+ 1 IPv6 probe only when IPv6 exists)
+        // to promote the active primary egress IP.
+        if let Some(v4) = probe_udp_route_v4(SocketAddr::from(([1, 1, 1, 1], 80)))
+            && !tun_proxy_v4s.contains(&v4)
+        {
+            let target_ip = std::net::IpAddr::V4(v4);
+            if let Some(pos) = raw_ips.iter().position(|&ip| ip == target_ip) {
+                if pos > 0 {
+                    let ip = raw_ips.remove(pos);
+                    raw_ips.insert(0, ip);
+                }
+            } else {
+                raw_ips.insert(0, target_ip);
+            }
+        }
+        if raw_ips.iter().any(std::net::IpAddr::is_ipv6)
+            && let Some(v6) = probe_udp_route_v6(SocketAddr::from((
+                [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111],
+                80,
+            )))
+        {
+            let target_ip = std::net::IpAddr::V6(v6);
+            let first_v6_idx = raw_ips
+                .iter()
+                .position(std::net::IpAddr::is_ipv6)
+                .unwrap_or(0);
+            if let Some(pos) = raw_ips.iter().position(|&ip| ip == target_ip) {
+                if pos > first_v6_idx {
+                    let ip = raw_ips.remove(pos);
+                    raw_ips.insert(first_v6_idx, ip);
+                }
+            } else {
+                raw_ips.insert(first_v6_idx, target_ip);
+            }
+        }
+        raw_ips
+    } else {
+        let mut fallback = resolve_hostname_fallback_ips(&tun_proxy_v4s);
+        probe_fallback_udp_routes(&mut fallback, &tun_proxy_v4s);
+        fallback
+    }
+}
+
+#[cfg(all(not(unix), not(target_os = "windows")))]
+fn collect_non_unix_fallback_lan_raw_ips() -> Vec<std::net::IpAddr> {
+    let mut raw_ips = resolve_hostname_fallback_ips(&[]);
+    probe_fallback_udp_routes(&mut raw_ips, &[]);
+    raw_ips
+}
+
+fn cap_ipv6_ips_per_64_prefix(
+    ips: Vec<std::net::IpAddr>,
+    max_per_prefix: usize,
+) -> Vec<std::net::IpAddr> {
+    let limit = max_per_prefix.max(1);
+    let mut counts: HashMap<[u16; 4], usize> = HashMap::new();
+    let mut out = Vec::with_capacity(ips.len());
+    for ip in ips {
+        if let std::net::IpAddr::V6(v6) = ip {
+            let segs = v6.segments();
+            let prefix = [segs[0], segs[1], segs[2], segs[3]];
+            let entry = counts.entry(prefix).or_insert(0);
+            if *entry >= limit {
+                continue;
+            }
+            *entry += 1;
+        }
+        out.push(ip);
+    }
+    out
+}
+
+fn detect_local_lan_raw_ips() -> Vec<std::net::IpAddr> {
+    let lock = LOCAL_LAN_RAW_IPS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((cached_at, ref ips)) = *guard
+        && !ips.is_empty()
+        && cached_at.elapsed() < LOCAL_LAN_RAW_IPS_CACHE_TTL
+    {
+        return ips.clone();
+    }
+
+    #[cfg(unix)]
+    let raw = collect_unix_lan_raw_ips();
+    #[cfg(target_os = "windows")]
+    let raw = collect_windows_lan_raw_ips();
+    #[cfg(all(not(unix), not(target_os = "windows")))]
+    let raw = collect_non_unix_fallback_lan_raw_ips();
+
+    let capped = cap_ipv6_ips_per_64_prefix(raw, 2);
+    if !capped.is_empty()
+        && let Ok(mut guard) = lock.lock()
+    {
+        *guard = Some((Instant::now(), capped.clone()));
+    }
+    capped
 }
 
 /// Detects the machine's active non-loopback, non-FakeIP LAN IPv4 (`"{ip}:{krp_port}"`) and
 /// routable Global/ULA IPv6 (`"[{ipv6}]:{krp_port}"`) addresses, prioritizing physical Wi-Fi/Ethernet
 /// interfaces followed by native ISP IPv6 and virtual overlay P2P addresses.
 pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
-    #[cfg(unix)]
-    let mut addrs = collect_unix_lan_addrs(krp_port);
-    #[cfg(not(unix))]
-    let mut addrs = {
-        use std::net::ToSocketAddrs;
-        let mut win_candidates: Vec<(u8, u32, String)> = Vec::new();
-        #[cfg(target_os = "windows")]
-        {
-            let (v4_adapters, v6_adapters) = collect_windows_adapters();
-            for ad in v4_adapters {
-                if is_usable_lan_ipv4(ad.ip) && !ad.is_tun_proxy {
-                    let prio = match (!ad.is_virtual, ad.has_gateway) {
-                        (true, true) => 0u8,
-                        (true, false) => 1u8,
-                        (false, _) => 2u8,
-                    };
-                    win_candidates.push((prio, ad.ipv4_metric, format!("{}:{krp_port}", ad.ip)));
-                }
-            }
-            for (metric, v6, is_phys) in v6_adapters {
-                let prio = if is_phys { 2u8 } else { 3u8 };
-                win_candidates.push((prio, metric, format!("[{v6}]:{krp_port}")));
-            }
-        }
-        if let Ok(host) = std::env::var("COMPUTERNAME") {
-            let clean = host.trim();
-            if !clean.is_empty()
-                && let Ok(resolved) = (clean, krp_port).to_socket_addrs()
-            {
-                for sa in resolved {
-                    match sa.ip() {
-                        std::net::IpAddr::V4(v4) if is_usable_lan_ipv4(v4) => {
-                            let o = v4.octets();
-                            let is_virtual_bridge =
-                                o[0] == 172 && (16..=31).contains(&o[1]) && o[3] == 1;
-                            let prio = match (o[0], is_virtual_bridge) {
-                                (192, false) => 1,
-                                (10, false) => 2,
-                                (172, false) => 3,
-                                (100, false) if is_cgnat_or_sdwan_ipv4(v4) => 2,
-                                (_, true) => 4,
-                                _ => 3,
-                            };
-                            win_candidates.push((prio, 500, format!("{v4}:{krp_port}")));
-                        }
-                        std::net::IpAddr::V6(v6) if is_usable_direct_ipv6(v6) => {
-                            win_candidates.push((2, 500, format!("[{v6}]:{krp_port}")));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        win_candidates.sort_by_key(|(p, m, _)| (*p, *m));
-        let mut list = Vec::new();
-        for (_, _, a) in win_candidates {
-            if !list.contains(&a) {
-                list.push(a);
-            }
-        }
-        list
-    };
-
-    for probe in ["192.168.255.254:1", "10.255.255.254:1", "223.5.5.5:80", "8.8.8.8:80"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
-            && sock.connect(probe).is_ok()
-                && let Ok(local) = sock.local_addr()
-                    && let std::net::IpAddr::V4(v4) = local.ip()
-                        && is_usable_lan_ipv4(v4) {
-                            let s = format!("{v4}:{krp_port}");
-                            if !addrs.contains(&s) {
-                                addrs.push(s);
-                            }
-                        }
-    }
-
-    for v6_probe in ["[2400:3200::1]:53", "[2606:4700:4700::1111]:53"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0")
-            && sock.connect(v6_probe).is_ok()
-                && let Ok(local) = sock.local_addr()
-                    && let std::net::IpAddr::V6(v6) = local.ip()
-                        && is_usable_direct_ipv6(v6) {
-                            let s = format!("[{v6}]:{krp_port}");
-                            if !addrs.contains(&s) {
-                                addrs.push(s);
-                            }
-                        }
-    }
-    cap_ipv6_addrs_per_64_prefix(addrs, 2)
+    detect_local_lan_raw_ips()
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, krp_port).to_string())
+        .collect()
 }
 
 /// Caps IPv6 endpoint strings (`"[v6]:port"` or `"udp://[v6]:port"`) to at most `max_per_prefix`
@@ -1719,20 +1889,16 @@ pub fn cap_ipv6_addrs_per_64_prefix(addrs: Vec<String>, max_per_prefix: usize) -
 }
 
 fn cached_local_global_ipv6_prefixes_64() -> Vec<[u16; 4]> {
-    static CACHE: std::sync::OnceLock<std::sync::RwLock<(Instant, Vec<[u16; 4]>)>> =
-        std::sync::OnceLock::new();
-    let lock = CACHE.get_or_init(|| {
-        std::sync::RwLock::new((Instant::now() - Duration::from_secs(60), Vec::new()))
-    });
+    let lock = LOCAL_GLOBAL_IPV6_PREFIXES_CACHE.get_or_init(|| std::sync::RwLock::new(None));
     if let Ok(g) = lock.read()
-        && g.0.elapsed() < Duration::from_secs(3)
+        && let Some((cached_at, ref prefixes)) = *g
+        && cached_at.elapsed() < Duration::from_secs(3)
     {
-        return g.1.clone();
+        return prefixes.clone();
     }
     let mut prefixes: Vec<[u16; 4]> = Vec::new();
-    for raw in detect_local_lan_ips(0) {
-        if let Ok(sa) = raw.parse::<SocketAddr>()
-            && let std::net::IpAddr::V6(v6) = sa.ip()
+    for ip in detect_local_lan_raw_ips() {
+        if let std::net::IpAddr::V6(v6) = ip
             && is_usable_direct_ipv6(v6)
         {
             let s = v6.segments();
@@ -1743,7 +1909,7 @@ fn cached_local_global_ipv6_prefixes_64() -> Vec<[u16; 4]> {
         }
     }
     if let Ok(mut w) = lock.write() {
-        *w = (Instant::now(), prefixes.clone());
+        *w = Some((Instant::now(), prefixes.clone()));
     }
     prefixes
 }
@@ -1948,5 +2114,28 @@ mod tests {
         assert!(!is_endpoint_on_local_lan("100.81.12.3:17582", false));
         assert!(!is_endpoint_on_local_lan("[fd7a:115c:a1e0::99]:17582", false));
         assert!(!is_endpoint_on_local_lan("udp://112.48.75.107:46204", false));
+    }
+
+    #[test]
+    fn local_lan_ip_cache_remaps_ports_and_supports_invalidation() {
+        invalidate_local_lan_ip_cache();
+        let lock = LOCAL_LAN_RAW_IPS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        *lock.lock().unwrap() = Some((
+            Instant::now(),
+            vec![
+                std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 31, 88)),
+                std::net::IpAddr::V6("2409:8a34:1f93:b90::7".parse::<Ipv6Addr>().unwrap()),
+            ],
+        ));
+        assert_eq!(
+            detect_local_lan_ips(0),
+            vec!["192.168.31.88:0", "[2409:8a34:1f93:b90::7]:0"]
+        );
+        assert_eq!(
+            detect_local_lan_ips(17582),
+            vec!["192.168.31.88:17582", "[2409:8a34:1f93:b90::7]:17582"]
+        );
+        invalidate_local_lan_ip_cache();
+        assert!(lock.lock().unwrap().is_none());
     }
 }

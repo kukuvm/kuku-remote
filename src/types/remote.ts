@@ -12,7 +12,19 @@ export type StreamQualityPreset =
   | "low"
   | "ultra_low";
 
-export function resolveStreamQualityWire(preset: StreamQualityPreset): {
+export interface ResolveStreamQualityOptions {
+  forceNative1To1?: boolean;
+  viewerPhysicalShortPx?: number;
+  viewerPhysicalLongPx?: number;
+  targetWidthPx?: number;
+  targetHeightPx?: number;
+  minAutoShortPx?: number;
+}
+
+export function resolveStreamQualityWire(
+  preset: StreamQualityPreset,
+  options?: ResolveStreamQualityOptions
+): {
   wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
   maxHeightPx: number | null;
 } {
@@ -33,8 +45,33 @@ export function resolveStreamQualityWire(preset: StreamQualityPreset): {
     case "original":
       return { wirePreset: "original", maxHeightPx: null };
     case "auto":
-    default:
+    default: {
+      if (options?.forceNative1To1) {
+        return { wirePreset: "original", maxHeightPx: null };
+      }
+      const viewerShort = Math.max(0, Math.round(options?.viewerPhysicalShortPx ?? 0));
+      const viewerLong = Math.max(0, Math.round(options?.viewerPhysicalLongPx ?? 0));
+      const tW = Math.max(0, Math.round(options?.targetWidthPx ?? 0));
+      const tH = Math.max(0, Math.round(options?.targetHeightPx ?? 0));
+      const tShort = tW > 0 && tH > 0 ? Math.min(tW, tH) : 0;
+      const minAutoShort = Math.max(0, Math.round(options?.minAutoShortPx ?? 0));
+      if (viewerShort >= 1320 || viewerLong >= 2400) {
+        const desiredShort = Math.min(
+          2160,
+          Math.max(
+            1440,
+            viewerShort,
+            tShort > 1440 ? Math.min(2160, tShort) : 0,
+            minAutoShort
+          )
+        );
+        return { wirePreset: "auto", maxHeightPx: desiredShort };
+      }
+      if (minAutoShort > 1080) {
+        return { wirePreset: "auto", maxHeightPx: Math.min(2160, minAutoShort) };
+      }
       return { wirePreset: "auto", maxHeightPx: null };
+    }
   }
 }
 export interface PipelineDiagnostics {
@@ -138,6 +175,7 @@ export interface BuildFlavorInfo {
   application_id: string;
   supports_controller_ui: boolean;
   supports_agent_target: boolean;
+  supports_trackpad_gestures?: boolean;
   os_platform: string;
   policy: EntitlementPolicy;
   is_community_build?: boolean;
@@ -256,6 +294,7 @@ export interface DesktopTargetCapabilities {
   supports_hide_host_cursor?: boolean;
   virtual_display_ready?: boolean | null;
   supports_power_control?: boolean;
+  supports_multi_display_streams?: boolean;
 }
 
 export interface LocalDropExpandedFile {
@@ -462,6 +501,7 @@ export interface TargetCapabilities {
     gamepad: boolean;
     relative_mouse: boolean;
     cursor_shape_sync: boolean;
+    trackpad_gestures?: boolean;
   };
   transfer: {
     clipboard_sync: boolean;
@@ -687,6 +727,7 @@ export interface ActiveControllerSessionView {
   client_platform: string;
   peer_addr: string;
   is_relay: boolean;
+  is_lan?: boolean;
   connected_at_ms: number;
   last_activity_kind: string;
   last_activity_detail?: string | null;
@@ -700,6 +741,9 @@ export interface AgentHostStatusView {
   listening: boolean;
   shield_paused: boolean;
   krp_port: number;
+  lan_only_mode?: boolean;
+  guard_banner_mode?: "lan_silent" | "always_show" | "always_silent" | string;
+  local_lan_ips?: string[];
   hosting_remembered?: boolean;
   remember_hosting_state?: boolean;
   launch_at_login?: boolean;

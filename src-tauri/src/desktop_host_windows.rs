@@ -434,6 +434,24 @@ unsafe extern "system" {
     fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
     fn GetCursorPos(lp_point: *mut POINT) -> i32;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    fn IsWindow(hwnd: *mut c_void) -> i32;
+    fn ChangeWindowMessageFilterEx(
+        hwnd: *mut c_void,
+        message: u32,
+        action: u32,
+        p_change_filter_struct: *mut c_void,
+    ) -> i32;
+    #[cfg(target_pointer_width = "64")]
+    fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+    #[cfg(target_pointer_width = "32")]
+    fn SetWindowLongW(hwnd: *mut c_void, n_index: i32, dw_new_long: i32) -> i32;
+    fn CallWindowProcW(
+        lp_prev_wnd_func: isize,
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize;
 }
 
 type WinEventProc = unsafe extern "system" fn(
@@ -449,6 +467,7 @@ type WinEventProc = unsafe extern "system" fn(
 #[link(name = "winmm")]
 unsafe extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -580,6 +599,9 @@ unsafe extern "system" {
         lpsz_file: *mut u16,
         cch: u32,
     ) -> u32;
+    fn DragAcceptFiles(hwnd: *mut c_void, f_accept: i32);
+    fn DragQueryPoint(h_drop: *mut c_void, ppt: *mut POINT) -> i32;
+    fn DragFinish(h_drop: *mut c_void);
     fn SHGetKnownFolderPath(
         rfid: *const windows::core::GUID,
         dw_flags: u32,
@@ -745,7 +767,7 @@ static LAST_CAPTURE_EMBEDDED_CURSOR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 static WIN_TARGET_MAX_HEIGHT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(1080);
+    std::sync::atomic::AtomicU32::new(0);
 static WIN_TARGET_CAPTURE_FPS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(60);
 static WIN_CURSOR_CONFIG_EPOCH: std::sync::atomic::AtomicU32 =
@@ -764,7 +786,20 @@ static WIN_FRAME_NOTIFY: std::sync::OnceLock<
 static WIN_CAPTURE_TIER_LOGGED: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0); // 1=DXGI, 2=WGC, 3=GDI
 
-const WIN_RGBA_POOL_CAP: usize = 6;
+const WIN_RGBA_POOL_CAP: usize = 8;
+
+#[inline]
+fn compute_win_capture_max_h(w: u32, h: u32, raw_max_h: u32) -> u32 {
+    if raw_max_h == 0 {
+        return 0;
+    }
+    let max_w = (raw_max_h.saturating_mul(16) / 9).max(1920);
+    if h > raw_max_h || w > max_w {
+        raw_max_h
+    } else {
+        0
+    }
+}
 
 pub fn register_frame_notify(notify: &std::sync::Arc<tokio::sync::Notify>) {
     let cell = WIN_FRAME_NOTIFY.get_or_init(|| std::sync::RwLock::new(None));
@@ -810,11 +845,20 @@ fn take_pooled_rgba_vec(len: usize) -> Vec<u8> {
     if let Ok(mut guard) = pool.lock() {
         if let Some(pos) = guard.iter().position(|v| v.capacity() >= len) {
             let mut buf = guard.swap_remove(pos);
-            buf.resize(len, 255);
+            if buf.len() >= len {
+                // O(1) length trim with zero `memset`: every caller overwrites `0..len` before returning.
+                buf.truncate(len);
+            } else {
+                buf.resize(len, 255);
+            }
             return buf;
         }
         if let Some(mut buf) = guard.pop() {
-            buf.resize(len, 255);
+            if buf.len() >= len {
+                buf.truncate(len);
+            } else {
+                buf.resize(len, 255);
+            }
             return buf;
         }
     }
@@ -967,7 +1011,6 @@ unsafe fn read_d3d11_mapped_to_rgba(
     let (dst_w, dst_h) = kuku_remote::h264_vt::compute_scaled_even_dims(src_w, src_h, max_h);
     let dst_row_bytes = (dst_w as usize).checked_mul(4)?;
     let total_bytes = dst_row_bytes.checked_mul(dst_h as usize)?;
-    let mut rgba = take_pooled_rgba_vec(total_bytes);
 
     let is_bgra8 = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     let is_rgba8 = format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -976,6 +1019,7 @@ unsafe fn read_d3d11_mapped_to_rgba(
     if !is_bgra8 && !is_rgba8 && !is_rgb10 && !is_fp16 {
         return None;
     }
+    let mut rgba = take_pooled_rgba_vec(total_bytes);
 
     #[cfg(target_arch = "x86_64")]
     let has_sse41 = std::arch::is_x86_feature_detected!("sse4.1");
@@ -1011,81 +1055,107 @@ unsafe fn read_d3d11_mapped_to_rgba(
         return Some((dst_w, dst_h, rgba));
     }
 
-    // Stream only the `dst_h` required source scanlines out of USWC memory into a cached L1
-    // scratch row, then gather `dst_w` pixels into the pooled output buffer!
-    let mut row_scratch = vec![0u8; src_row_bytes];
-    let x_map: Vec<usize> = (0..(dst_w as usize))
-        .map(|dx| (((dx as u64) * (src_w as u64)) / (dst_w as u64)).min((src_w - 1) as u64) as usize)
-        .collect();
+    // Stream each distinct needed source scanline out of mapped GPU USWC memory AT MOST ONCE into
+    // an L1-cached 2-row RGBA8 center-aligned bilinear / 2x2 area-box filter (`RgbaBilinearRowScaler`),
+    // preserving 1px ClearType & CJK font strokes with zero per-frame heap allocations!
+    struct ReadbackScratch {
+        row_copy_buf: Vec<u8>,
+        scaler: kuku_remote::h264_vt::RgbaBilinearRowScaler,
+    }
+    thread_local! {
+        static TLS_READBACK_SCRATCH: std::cell::RefCell<ReadbackScratch> = const {
+            std::cell::RefCell::new(ReadbackScratch {
+                row_copy_buf: Vec::new(),
+                scaler: kuku_remote::h264_vt::RgbaBilinearRowScaler::new(),
+            })
+        };
+    }
     let lut = if is_fp16 {
         Some(scrgb_f16_to_srgb_lut())
     } else {
         None
     };
 
-    for dy in 0..(dst_h as usize) {
-        let sy = (((dy as u64) * (src_h as u64)) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
-        let row_ptr = unsafe { base.add(sy * pitch) };
-        #[cfg(target_arch = "x86_64")]
-        if has_sse41 {
-            unsafe { stream_copy_uswc_row_sse41(row_ptr, &mut row_scratch) };
-        } else {
-            let src_row = unsafe { std::slice::from_raw_parts(row_ptr, src_row_bytes) };
-            row_scratch.copy_from_slice(src_row);
+    TLS_READBACK_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        if sc.row_copy_buf.len() < src_row_bytes {
+            sc.row_copy_buf.resize(src_row_bytes, 0);
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let src_row = unsafe { std::slice::from_raw_parts(row_ptr, src_row_bytes) };
-            row_scratch.copy_from_slice(src_row);
-        }
-        let dst_row = &mut rgba[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
-        if is_bgra8 {
-            for (dx, &sx) in x_map.iter().enumerate() {
-                let s = sx * 4;
-                let d = dx * 4;
-                dst_row[d] = row_scratch[s + 2];
-                dst_row[d + 1] = row_scratch[s + 1];
-                dst_row[d + 2] = row_scratch[s];
-                dst_row[d + 3] = 255;
-            }
-        } else if is_rgba8 {
-            for (dx, &sx) in x_map.iter().enumerate() {
-                let s = sx * 4;
-                let d = dx * 4;
-                dst_row[d] = row_scratch[s];
-                dst_row[d + 1] = row_scratch[s + 1];
-                dst_row[d + 2] = row_scratch[s + 2];
-                dst_row[d + 3] = 255;
-            }
-        } else if is_rgb10 {
-            for (dx, &sx) in x_map.iter().enumerate() {
-                let s = sx * 4;
-                let d = dx * 4;
-                let px = u32::from_le_bytes([
-                    row_scratch[s],
-                    row_scratch[s + 1],
-                    row_scratch[s + 2],
-                    row_scratch[s + 3],
-                ]);
-                dst_row[d] = ((px & 0x3ff) >> 2) as u8;
-                dst_row[d + 1] = (((px >> 10) & 0x3ff) >> 2) as u8;
-                dst_row[d + 2] = (((px >> 20) & 0x3ff) >> 2) as u8;
-                dst_row[d + 3] = 255;
-            }
-        } else if let Some(table) = lut {
-            for (dx, &sx) in x_map.iter().enumerate() {
-                let s = sx * 8;
-                let d = dx * 4;
-                let r16 = u16::from_le_bytes([row_scratch[s], row_scratch[s + 1]]) as usize;
-                let g16 = u16::from_le_bytes([row_scratch[s + 2], row_scratch[s + 3]]) as usize;
-                let b16 = u16::from_le_bytes([row_scratch[s + 4], row_scratch[s + 5]]) as usize;
-                dst_row[d] = table[r16];
-                dst_row[d + 1] = table[g16];
-                dst_row[d + 2] = table[b16];
-                dst_row[d + 3] = 255;
-            }
-        }
-    }
+        let ReadbackScratch {
+            ref mut row_copy_buf,
+            ref mut scaler,
+        } = *sc;
+        let raw_buf = &mut row_copy_buf[..src_row_bytes];
+
+        scaler.scale_rows_into(
+            (src_w, src_h),
+            (dst_w, dst_h),
+            &mut rgba[..total_bytes],
+            |sy, out_rgba_row| {
+                let row_ptr = unsafe { base.add(sy * pitch) };
+                if is_bgra8 {
+                    #[cfg(target_arch = "x86_64")]
+                    if has_sse41 {
+                        unsafe { stream_bgra_to_rgba_row_sse41(row_ptr, out_rgba_row) };
+                        return;
+                    }
+                    let src_row = unsafe { std::slice::from_raw_parts(row_ptr, src_row_bytes) };
+                    raw_buf.copy_from_slice(src_row);
+                    super::bgra_to_rgba_u32(raw_buf, out_rgba_row);
+                    return;
+                }
+                if is_rgba8 {
+                    #[cfg(target_arch = "x86_64")]
+                    if has_sse41 {
+                        unsafe { stream_copy_uswc_row_sse41(row_ptr, out_rgba_row) };
+                        return;
+                    }
+                    let src_row = unsafe { std::slice::from_raw_parts(row_ptr, src_row_bytes) };
+                    out_rgba_row.copy_from_slice(src_row);
+                    return;
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                if has_sse41 {
+                    unsafe { stream_copy_uswc_row_sse41(row_ptr, raw_buf) };
+                } else {
+                    let src_row = unsafe { std::slice::from_raw_parts(row_ptr, src_row_bytes) };
+                    raw_buf.copy_from_slice(src_row);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let src_row = unsafe { std::slice::from_raw_parts(row_ptr, src_row_bytes) };
+                    raw_buf.copy_from_slice(src_row);
+                }
+
+                if is_rgb10 {
+                    for (src_px, dst_px) in raw_buf
+                        .chunks_exact(4)
+                        .zip(out_rgba_row.chunks_exact_mut(4))
+                    {
+                        let px = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
+                        dst_px[0] = ((px & 0x3ff) >> 2) as u8;
+                        dst_px[1] = (((px >> 10) & 0x3ff) >> 2) as u8;
+                        dst_px[2] = (((px >> 20) & 0x3ff) >> 2) as u8;
+                        dst_px[3] = 255;
+                    }
+                } else if let Some(table) = lut {
+                    for (src_px, dst_px) in raw_buf
+                        .chunks_exact(8)
+                        .zip(out_rgba_row.chunks_exact_mut(4))
+                    {
+                        let r16 = u16::from_le_bytes([src_px[0], src_px[1]]) as usize;
+                        let g16 = u16::from_le_bytes([src_px[2], src_px[3]]) as usize;
+                        let b16 = u16::from_le_bytes([src_px[4], src_px[5]]) as usize;
+                        dst_px[0] = table[r16];
+                        dst_px[1] = table[g16];
+                        dst_px[2] = table[b16];
+                        dst_px[3] = 255;
+                    }
+                }
+            },
+        );
+    });
     Some((dst_w, dst_h, rgba))
 }
 
@@ -1400,7 +1470,21 @@ fn draw_cursor_onto_rgba(
         {
             return;
         }
-        let hot_and_dims = cursor_hotspot_and_dims_win32(ci.h_cursor);
+        thread_local! {
+            static TLS_CURSOR_HOT_DIMS: std::cell::Cell<(usize, (i32, i32, i32, i32))> =
+                const { std::cell::Cell::new((0, (0, 0, 32, 32))) };
+        }
+        let hcur_key = ci.h_cursor as usize;
+        let hot_and_dims = TLS_CURSOR_HOT_DIMS.with(|c| {
+            let (cached_h, cached_v) = c.get();
+            if cached_h == hcur_key && cached_h != 0 {
+                cached_v
+            } else {
+                let fresh = cursor_hotspot_and_dims_win32(ci.h_cursor);
+                c.set((hcur_key, fresh));
+                fresh
+            }
+        });
         let Some((draw_x, draw_y, draw_w, draw_h)) = compute_scaled_cursor_draw_params(
             ci.pt_screen_pos.x,
             ci.pt_screen_pos.y,
@@ -1876,11 +1960,7 @@ impl WinDxgiDuplicator {
                             subresource: 0,
                         };
                         let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                        let max_h = if st_desc.Height > 1600 || st_desc.Width > 3840 {
-                            raw_max_h
-                        } else {
-                            0
-                        };
+                        let max_h = compute_win_capture_max_h(st_desc.Width, st_desc.Height, raw_max_h);
                         read_d3d11_mapped_to_rgba(
                             mapped.pData as *const u8,
                             mapped.RowPitch as usize,
@@ -1966,7 +2046,7 @@ impl WinDxgiDuplicator {
                         subresource: 0,
                     };
                     let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                    let max_h = if h > 1600 || w > 3840 { raw_max_h } else { 0 };
+                    let max_h = compute_win_capture_max_h(w, h, raw_max_h);
                     read_d3d11_mapped_to_rgba(
                         mapped.pData as *const u8,
                         mapped.RowPitch as usize,
@@ -2299,7 +2379,7 @@ impl WinWgcCapturer {
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .ok()?;
                 let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                let max_h = if h > 1600 || w > 3840 { raw_max_h } else { 0 };
+                let max_h = compute_win_capture_max_h(w, h, raw_max_h);
                 let res = read_d3d11_mapped_to_rgba(
                     mapped.pData as *const u8,
                     mapped.RowPitch as usize,
@@ -2724,7 +2804,7 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         prev_sig = cached_sig;
         if cached_ep == cur_epoch
             && cached_vr == cur_vrect
-            && ts.elapsed() < std::time::Duration::from_millis(2000)
+            && ts.elapsed() < std::time::Duration::from_millis(30_000)
         {
             return cached.clone();
         }
@@ -2928,26 +3008,45 @@ fn run_windows_idd_toggle(enable: bool) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Some(helper) = find_windows_idd_installer() {
-        return std::process::Command::new(helper)
+        let ok = std::process::Command::new(helper)
             .creation_flags(CREATE_NO_WINDOW)
             .args(["enableidd", if enable { "1" } else { "0" }])
             .output()
             .is_ok_and(|o| o.status.success());
+        if ok {
+            invalidate_windows_vdd_cache();
+        }
+        return ok;
     }
     if enable
         && is_process_elevated_win32()
         && let Some(inf) = find_windows_idd_inf()
     {
-        return std::process::Command::new("pnputil")
+        let ok = std::process::Command::new("pnputil")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/add-driver", &inf.to_string_lossy(), "/install"])
             .output()
             .is_ok_and(|o| o.status.success());
+        if ok {
+            invalidate_windows_vdd_cache();
+        }
+        return ok;
     }
     false
 }
 
-fn has_windows_virtual_display_driver() -> bool {
+const WIN_VDD_CACHE_TTL_MS: u64 = 60_000;
+// 0 = uncached/invalidated, 1 = cached false, 2 = cached true
+static WIN_VDD_CACHE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static WIN_VDD_CACHE_TS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WIN_VDD_CACHE_TOPOLOGY_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn invalidate_windows_vdd_cache() {
+    WIN_VDD_CACHE_STATE.store(0, Ordering::Release);
+}
+
+fn probe_windows_virtual_display_driver_uncached() -> bool {
     if crate::win_vdd::is_mtt_vdd_wudf_registered()
         || find_windows_idd_installer().is_some()
         || find_windows_idd_inf().is_some()
@@ -3009,6 +3108,23 @@ fn has_windows_virtual_display_driver() -> bool {
         }
     }
     false
+}
+
+fn has_windows_virtual_display_driver() -> bool {
+    let cur_epoch = WIN_TOPOLOGY_EPOCH.load(Ordering::Acquire);
+    let now_ms = win_monotonic_ms();
+    let state = WIN_VDD_CACHE_STATE.load(Ordering::Acquire);
+    if (state == 1 || state == 2)
+        && WIN_VDD_CACHE_TOPOLOGY_EPOCH.load(Ordering::Acquire) == cur_epoch
+        && now_ms.saturating_sub(WIN_VDD_CACHE_TS_MS.load(Ordering::Acquire)) < WIN_VDD_CACHE_TTL_MS
+    {
+        return state == 2;
+    }
+    let detected = probe_windows_virtual_display_driver_uncached();
+    WIN_VDD_CACHE_TOPOLOGY_EPOCH.store(cur_epoch, Ordering::Release);
+    WIN_VDD_CACHE_TS_MS.store(now_ms, Ordering::Release);
+    WIN_VDD_CACHE_STATE.store(if detected { 2 } else { 1 }, Ordering::Release);
+    detected
 }
 
 fn apply_mode_to_windows_display_device(
@@ -3638,6 +3754,7 @@ fn create_virtual_display_internal(
             target_hz,
             desired_mtt_count,
         )?;
+        invalidate_windows_vdd_cache();
         provisioned_mtt = true;
     } else {
         if crate::win_vdd::is_mtt_vdd_wudf_registered() {
@@ -3647,6 +3764,7 @@ fn create_virtual_display_internal(
                 target_hz,
                 desired_mtt_count,
             );
+            invalidate_windows_vdd_cache();
             provisioned_mtt = true;
         }
         let _ = run_windows_idd_toggle(true);
@@ -3664,6 +3782,7 @@ fn create_virtual_display_internal(
                 target_hz,
                 desired_mtt_count,
             )?;
+            invalidate_windows_vdd_cache();
         }
 
         let max_attempts = if allow_auto_install { 24u8 } else { 6u8 };
@@ -3737,7 +3856,13 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
 
-    let remove_all = target_id.trim().eq_ignore_ascii_case("all") || target_id.trim().is_empty();
+    let trimmed = target_id.trim();
+    if trimmed == super::ALL_MONITORS_TARGET_ID {
+        return Err(
+            "VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: combined desktop target cannot be removed".into(),
+        );
+    }
+    let remove_all = trimmed.eq_ignore_ascii_case("all") || trimmed.is_empty();
     let to_detach: Vec<String> = if remove_all {
         WIN_ATTACHED_VIRTUAL_OUTPUTS
             .get()
@@ -4362,6 +4487,24 @@ fn restore_all_windows_dpi_scales() {
 pub fn list_monitor_display_modes(
     monitor: &DesktopMonitorInfo,
 ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        let vb = super::compute_virtual_desktop_bounds(&list_monitors())
+            .unwrap_or_else(|| monitor.clone());
+        let cur = (vb.width.max(320), vb.height.max(240));
+        return Ok(kuku_proto::DisplayModesSnapshot {
+            current: cur,
+            original: cur,
+            modes: vec![kuku_proto::DisplayResolutionOption {
+                width: cur.0,
+                height: cur.1,
+                is_native: true,
+                has_hi_dpi: false,
+                has_lo_dpi: true,
+            }],
+            current_hi_dpi: false,
+            supports_hi_dpi: false,
+        });
+    }
     let Some((sz_dev, dev_key)) = resolve_win_monitor_device(monitor) else {
         let cur = (monitor.width, monitor.height);
         return Ok(kuku_proto::DisplayModesSnapshot {
@@ -4595,6 +4738,12 @@ pub fn set_monitor_display_resolution(
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
     const ENUM_REGISTRY_MODE: u32 = 0xFFFF_FFFE;
 
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        return Err(
+            "COMBINED_DESKTOP_FIXED_TOPOLOGY: display resolution cannot be changed on combined All Displays view"
+                .into(),
+        );
+    }
     let (sz_dev, dev_key) = resolve_win_monitor_device(monitor)
         .ok_or_else(|| "找不到指定的 Windows 显示器句柄".to_owned())?;
     let saved_lock =
@@ -4906,13 +5055,114 @@ unsafe extern "system" fn win_console_ctrl_cleanup_handler(ctrl_type: u32) -> i3
     0
 }
 
-/// Lightweight DPI + 1ms timer setup for background `SYSTEM` helper/worker processes without
-/// probing `GetDC(NULL)` on `Default` or spawning `netsh` firewall checks.
-pub fn init_worker_dpi_and_timer() {
+const WIN_ACTIVE_SESSION_FLAG_PATH: &str = r"C:\ProgramData\KuKuRemote\SystemHost\active_session.flag";
+
+static WIN_HIGH_RES_TIMER_LOCK: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Dynamically acquires or releases the 1ms OS timer quantum (`timeBeginPeriod(1)` /
+/// `timeEndPeriod(1)`), `ABOVE_NORMAL_PRIORITY_CLASS`, and Windows 11 `ProcessPowerThrottling`
+/// execution-speed exemption so idle / controller-only processes keep default EcoQoS and deep CPU
+/// C-states (15.625ms ticks) while active 60–144fps DXGI host screen capture runs unthrottled.
+fn set_win_high_res_timer_active(active: bool) {
+    if cfg!(test) {
+        return;
+    }
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    let Ok(mut guard) = WIN_HIGH_RES_TIMER_LOCK.lock() else {
+        return;
+    };
+    if *guard == active {
+        return;
+    }
+    *guard = active;
     unsafe {
-        let _ = timeBeginPeriod(1);
-        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        let cur_proc = GetCurrentProcess();
+        if active {
+            let _ = timeBeginPeriod(1);
+            let _ = SetPriorityClass(cur_proc, ABOVE_NORMAL_PRIORITY_CLASS);
+        } else {
+            let _ = timeEndPeriod(1);
+            let _ = SetPriorityClass(cur_proc, NORMAL_PRIORITY_CLASS);
+        }
+        let k32 = wide_z("kernel32.dll");
+        let hk32 = GetModuleHandleW(k32.as_ptr());
+        if !hk32.is_null() {
+            let proc = GetProcAddress(hk32, c"SetProcessInformation".as_ptr());
+            if !proc.is_null() {
+                let set_info: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    *const ProcessPowerThrottlingState,
+                    u32,
+                ) -> i32 = std::mem::transmute(proc);
+                let state = ProcessPowerThrottlingState {
+                    version: 1,
+                    control_mask: if active {
+                        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                    } else {
+                        0
+                    },
+                    state_mask: 0,
+                };
+                let _ = set_info(
+                    cur_proc,
+                    PROCESS_POWER_THROTTLING,
+                    &state,
+                    size_of::<ProcessPowerThrottlingState>() as u32,
+                );
+            }
+        }
+    }
+}
+
+pub fn has_active_remote_session_flag() -> bool {
+    WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)
+        || std::path::Path::new(WIN_ACTIVE_SESSION_FLAG_PATH).exists()
+}
+
+/// Excludes a local UI window (e.g. `host-guard-banner`) from DXGI Desktop Duplication / WGC
+/// capture on Windows 10 2004+ (`WDA_EXCLUDEFROMCAPTURE = 0x11`) so the security banner stays
+/// visible on the physical monitor without covering the remote desktop stream or self-dirtying
+/// DWM every second. Reverts to `WDA_NONE (0)` on RDP or pre-2004 drivers so it never renders black.
+pub fn exclude_hwnd_from_capture(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = hwnd_raw as *mut c_void;
+    unsafe {
+        const SM_REMOTESESSION: i32 = 0x1000;
+        const WDA_NONE: u32 = 0x0000_0000;
+        const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+        if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+            return false;
+        }
+        let ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+        let mut verified: u32 = 0;
+        if ok
+            && GetWindowDisplayAffinity(hwnd, &mut verified) != 0
+            && verified == WDA_EXCLUDEFROMCAPTURE
+        {
+            true
+        } else {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            false
+        }
+    }
+}
+
+/// Lightweight DPI setup for background `SYSTEM` helper/worker processes without probing
+/// `GetDC(NULL)` on `Default`, spawning `netsh` firewall checks, or holding `timeBeginPeriod(1)` while idle.
+pub fn init_worker_dpi_and_timer() {
+    unsafe {
         let user32 = wide_z("user32.dll");
         let hmod = GetModuleHandleW(user32.as_ptr());
         if !hmod.is_null() {
@@ -4936,47 +5186,6 @@ pub fn init_process_dpi_awareness() {
     let _ = CTRL_HANDLER_REGISTERED.get_or_init(|| unsafe {
         let _ = SetConsoleCtrlHandler(Some(win_console_ctrl_cleanup_handler), 1);
     });
-    #[repr(C)]
-    struct ProcessPowerThrottlingState {
-        version: u32,
-        control_mask: u32,
-        state_mask: u32,
-    }
-    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
-    const PROCESS_POWER_THROTTLING: u32 = 4;
-    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
-
-    // Request 1ms high-resolution OS timer quantum + disable Windows 11 EcoQoS throttling so
-    // 60–144Hz frame pacing, UDP micro-pacers, and WebView2 IPC never stall on 15.625ms ticks!
-    unsafe {
-        let _ = timeBeginPeriod(1);
-        let cur_proc = GetCurrentProcess();
-        let _ = SetPriorityClass(cur_proc, ABOVE_NORMAL_PRIORITY_CLASS);
-        let k32 = wide_z("kernel32.dll");
-        let hk32 = GetModuleHandleW(k32.as_ptr());
-        if !hk32.is_null() {
-            let proc = GetProcAddress(hk32, c"SetProcessInformation".as_ptr());
-            if !proc.is_null() {
-                let set_info: unsafe extern "system" fn(
-                    *mut c_void,
-                    u32,
-                    *const ProcessPowerThrottlingState,
-                    u32,
-                ) -> i32 = std::mem::transmute(proc);
-                let state = ProcessPowerThrottlingState {
-                    version: 1,
-                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                    state_mask: 0,
-                };
-                let _ = set_info(
-                    cur_proc,
-                    PROCESS_POWER_THROTTLING,
-                    &state,
-                    size_of::<ProcessPowerThrottlingState>() as u32,
-                );
-            }
-        }
-    }
     // Warm up Windows Defender Firewall inbound rules off the Win32 main UI thread.
     std::thread::spawn(|| {
         let _ = permission_status();
@@ -5056,7 +5265,24 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     } else {
         ES_CONTINUOUS
     };
-    WIN_HAS_REMOTE_CONTROLLER.store(active_controllers > 0, Ordering::Release);
+    let has_ctrl = active_controllers > 0;
+    let prev_ctrl = WIN_HAS_REMOTE_CONTROLLER.swap(has_ctrl, Ordering::AcqRel);
+    if has_ctrl {
+        set_win_high_res_timer_active(true);
+    } else if !any_win_vblank_slot_active(win_monotonic_ms()) {
+        set_win_high_res_timer_active(false);
+    }
+    if has_ctrl != prev_ctrl && !cfg!(test) {
+        let flag_path = std::path::Path::new(WIN_ACTIVE_SESSION_FLAG_PATH);
+        if has_ctrl {
+            if let Some(parent) = flag_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(flag_path, b"1");
+        } else {
+            let _ = std::fs::remove_file(flag_path);
+        }
+    }
     if active_controllers == 0 && WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
         std::thread::spawn(|| {
             restore_auto_virtual_display_if_active();
@@ -5542,27 +5768,30 @@ fn current_windows_exe_clean() -> Option<String> {
 }
 
 fn is_process_elevated_win32() -> bool {
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_ELEVATION_CLASS: u32 = 20;
-    unsafe {
-        let mut token: *mut c_void = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
-            || token.is_null()
-        {
-            return false;
+    static ELEVATED_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED_CACHE.get_or_init(|| {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        unsafe {
+            let mut token: *mut c_void = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return false;
+            }
+            let mut elevation: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut u32) as *mut c_void,
+                size_of::<u32>() as u32,
+                &mut ret_len,
+            );
+            let _ = CloseHandle(token);
+            ok != 0 && elevation != 0
         }
-        let mut elevation: u32 = 0;
-        let mut ret_len: u32 = 0;
-        let ok = GetTokenInformation(
-            token,
-            TOKEN_ELEVATION_CLASS,
-            (&mut elevation as *mut u32) as *mut c_void,
-            size_of::<u32>() as u32,
-            &mut ret_len,
-        );
-        let _ = CloseHandle(token);
-        ok != 0 && elevation != 0
-    }
+    })
 }
 
 static WIN_LAST_DESKTOP_NAME: std::sync::OnceLock<std::sync::Mutex<String>> =
@@ -5643,6 +5872,11 @@ pub fn bind_fresh_thread_to_active_input_desktop() -> Option<String> {
 fn resolve_live_monitor_on_current_desktop(req_mon: &DesktopMonitorInfo) -> DesktopMonitorInfo {
     enter_per_monitor_dpi_v2_thread();
     let live = enumerate_sorted_monitors_win32();
+    if req_mon.id == super::ALL_MONITORS_TARGET_ID
+        && let Some(vb) = super::compute_virtual_desktop_bounds(&live)
+    {
+        return vb;
+    }
     live.iter()
         .find(|m| m.id == req_mon.id)
         .or_else(|| {
@@ -5798,14 +6032,19 @@ impl UacBoundCaptureState {
         ensure_uac_dwm_composition_anchor_window();
         let _ = sync_calling_thread_to_input_desktop();
         let mon = resolve_live_monitor_on_current_desktop(req_mon);
-        let w = mon.width.clamp(320, 7680) as i32;
-        let h = mon.height.clamp(240, 4320) as i32;
+        let is_all_monitors = mon.id == super::ALL_MONITORS_TARGET_ID;
+        let w = mon.width.clamp(320, if is_all_monitors { 15_360 } else { 7680 }) as i32;
+        let h = mon.height.clamp(240, if is_all_monitors { 8640 } else { 4320 }) as i32;
         if want_cursor != self.last_want_cursor {
             self.last_want_cursor = want_cursor;
             self.has_out_hash = false;
         }
         let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-        let max_h = if h > 1440 || w > 2560 {
+        let max_h = if is_all_monitors {
+            let (cw, ch) =
+                super::compute_all_monitors_canvas_dims(w as u32, h as u32, raw_max_h);
+            cw.min(ch)
+        } else if h > 1440 || w > 2560 {
             if raw_max_h > 0 {
                 raw_max_h.min(1440)
             } else {
@@ -5814,9 +6053,6 @@ impl UacBoundCaptureState {
         } else {
             raw_max_h
         };
-        if max_h > 0 {
-            WIN_TARGET_MAX_HEIGHT.store(max_h, Ordering::Relaxed);
-        }
 
         // 1. Primary path inside `WinSta0\Winlogon`: DXGI `IDXGIOutputDuplication` captures the
         //    DWM-composited desktop output (including Windows 10/11 XAML / DirectComposition
@@ -5824,8 +6060,9 @@ impl UacBoundCaptureState {
         //    during desktop switch transitions, back off for 220ms before rebuilding `DuplicateOutput`
         //    while seamlessly serving `BitBlt(SRCCOPY | CAPTUREBLT)` frames in the meantime.
         let now = std::time::Instant::now();
-        let dxgi_allowed = self.dxgi.is_some()
-            || self.next_dxgi_retry_at.is_none_or(|dl| now >= dl);
+        let dxgi_allowed = !is_all_monitors
+            && (self.dxgi.is_some()
+                || self.next_dxgi_retry_at.is_none_or(|dl| now >= dl));
         if dxgi_allowed {
             let needs_init = match self.dxgi.as_ref() {
                 Some(d) => !d.matches_monitor(&mon),
@@ -6075,13 +6312,15 @@ fn probe_screen_capture_win32(force: bool) -> bool {
 }
 
 fn probe_input_desktop_win32() -> bool {
-    const DESKTOP_INTERACTIVE_ACCESS: u32 = 0x0081;
-    let (synced_ok, _) = sync_calling_thread_to_input_desktop();
-    if synced_ok {
-        return true;
-    }
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const DESKTOP_HOOKCONTROL: u32 = 0x0008;
+    const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
     unsafe {
-        let hdesk = OpenInputDesktop(0, 0, DESKTOP_INTERACTIVE_ACCESS);
+        let hdesk = OpenInputDesktop(
+            0,
+            0,
+            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL,
+        );
         if hdesk.is_null() {
             return false;
         }
@@ -6323,6 +6562,21 @@ fn shell_execute_w(
     }
 }
 
+/// Fast `(screen_capture_granted, input_control_granted)` check without VDD disk/registry/display
+/// enumeration or firewall registry scans.
+pub fn core_capture_input_permissions() -> (bool, bool) {
+    let elevated = is_process_elevated_win32();
+    let secure_with_svc = elevated
+        && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+        && is_secure_desktop_active_cached()
+        && crate::win_service::get_windows_prelogin_status().service_running;
+    if secure_with_svc {
+        (true, true)
+    } else {
+        (probe_screen_capture_win32(false), probe_input_desktop_win32())
+    }
+}
+
 pub fn permission_status() -> DesktopPermissionStatus {
     let elevated = is_process_elevated_win32();
     let fw_ready = check_firewall_ready(false);
@@ -6341,23 +6595,12 @@ pub fn permission_status() -> DesktopPermissionStatus {
             })
             .ok();
     }
-    let secure_with_svc = elevated
-        && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
-        && is_secure_desktop_active()
-        && crate::win_service::get_windows_prelogin_status().service_running;
+    let (screen_capture_granted, input_control_granted) = core_capture_input_permissions();
     DesktopPermissionStatus {
         supported: true,
         platform: "windows".into(),
-        screen_capture_granted: if secure_with_svc {
-            true
-        } else {
-            probe_screen_capture_win32(false)
-        },
-        input_control_granted: if secure_with_svc {
-            true
-        } else {
-            probe_input_desktop_win32()
-        },
+        screen_capture_granted,
+        input_control_granted,
         is_elevated: elevated,
         firewall_ready: fw_ready,
         virtual_display_ready: has_windows_virtual_display_driver(),
@@ -6413,20 +6656,28 @@ pub fn request_permission(kind: &str) -> bool {
             shell_execute_w(Some("runas"), &exe, Some("--relaunch-elevated"), 1) > 32
         }
         "vdd" | "virtual_display" => {
+            invalidate_windows_vdd_cache();
             if has_windows_virtual_display_driver() && run_windows_idd_toggle(true) {
+                invalidate_windows_vdd_cache();
                 return true;
             }
             if crate::win_vdd::ensure_windows_vdd_provisioned_and_active(1920, 1080, 60, 0).is_ok()
             {
+                invalidate_windows_vdd_cache();
                 return true;
             }
             if let Some(inf) = find_windows_idd_inf() {
                 if is_process_elevated_win32() {
-                    return run_windows_idd_toggle(true);
+                    let ok = run_windows_idd_toggle(true);
+                    invalidate_windows_vdd_cache();
+                    return ok;
                 }
                 let cmd = format!("/c pnputil /add-driver \"{}\" /install", inf.to_string_lossy());
-                return shell_execute_w(Some("runas"), "cmd.exe", Some(&cmd), 0) > 32;
+                let launched = shell_execute_w(Some("runas"), "cmd.exe", Some(&cmd), 0) > 32;
+                invalidate_windows_vdd_cache();
+                return launched;
             }
+            invalidate_windows_vdd_cache();
             has_windows_virtual_display_driver()
         }
         _ => false,
@@ -6776,7 +7027,7 @@ impl WinThreadLocalCaptureEngine {
             self.gdi.last_hash = hash;
             self.gdi.has_hash = true;
             let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-            let max_h = if h > 1600 || w > 3840 { raw_max_h } else { 0 };
+            let max_h = compute_win_capture_max_h(w as u32, h as u32, raw_max_h);
             let (out_w, out_h, rgba) = if let Some(scaled) = read_d3d11_mapped_to_rgba(
                 self.gdi.bits as *const u8,
                 (w as usize) * 4,
@@ -6842,7 +7093,7 @@ impl WinThreadLocalCaptureEngine {
         let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
         let mut returned_from_secure = false;
         if !is_system_worker {
-            let secure_now = is_secure_desktop_active();
+            let secure_now = is_secure_desktop_active_cached();
             let was_secure = std::mem::replace(&mut self.was_secure_desktop, secure_now);
             if secure_now != was_secure {
                 self.release_all();
@@ -6872,7 +7123,20 @@ impl WinThreadLocalCaptureEngine {
         }
 
         // Dedicated VBlank thread owns zero HWNDs -> `SetThreadDesktop` never hits ERROR_BUSY!
-        let (_, desktop_switched) = sync_calling_thread_to_input_desktop();
+        // Throttle redundant `OpenInputDesktop` kernel handle churn when a live frame is already active.
+        thread_local! {
+            static TLS_LAST_DESK_SYNC_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let now_desk_ms = win_monotonic_ms();
+        let should_sync_desk = !has_live_frame
+            || returned_from_secure
+            || TLS_LAST_DESK_SYNC_MS.with(|c| now_desk_ms.saturating_sub(c.get()) >= 120);
+        let desktop_switched = if should_sync_desk {
+            TLS_LAST_DESK_SYNC_MS.with(|c| c.set(now_desk_ms));
+            sync_calling_thread_to_input_desktop().1
+        } else {
+            false
+        };
         if desktop_switched {
             self.release_all();
             self.post_desktop_switch_until =
@@ -6947,7 +7211,7 @@ impl WinThreadLocalCaptureEngine {
                     let should_probe_gdi = (input_recent
                         && since_dxgi_frame >= 360
                         && since_probe >= 220)
-                        || (since_dxgi_frame >= 2_000 && since_probe >= 1_500);
+                        || (since_dxgi_frame >= 15_000 && since_probe >= 15_000);
                     if should_probe_gdi {
                         self.dxgi.last_stall_probe_ms = now_ms;
                         if let Some((out_w, out_h, rgba, tenths)) =
@@ -7157,6 +7421,9 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             }
             if !any_win_vblank_slot_active(win_monotonic_ms()) {
                 trim_rgba_pool_to(1);
+                if !WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
+                    set_win_high_res_timer_active(false);
+                }
             }
 
             let mut guard = slot.wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -7169,6 +7436,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             }
             *guard = false;
             drop(guard);
+            set_win_high_res_timer_active(true);
             last_emit_us = 0;
             continue;
         }
@@ -7202,7 +7470,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone());
-        let target_fps = WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed).clamp(15, 144);
+        let target_fps = WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed).clamp(8, 144);
         let mon_hz = mon.refresh_rate.clamp(30, 240);
 
         let has_live_frame = slot.latest_seq.load(Ordering::Acquire) > 0
@@ -7321,6 +7589,378 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
     }
 }
 
+fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+
+    ensure_win_timer_1ms_once();
+    enter_per_monitor_dpi_v2_thread();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+
+    let mut observed_reset_epoch = WIN_CAPTURE_RESET_EPOCH.load(Ordering::Acquire);
+    let mut observed_cursor_epoch = WIN_CURSOR_CONFIG_EPOCH.load(Ordering::Acquire);
+    let mut observed_keyframe_epoch = WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire);
+    let mut last_child_seqs: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::with_capacity(6);
+    let mut last_topo_sig = 0u64;
+    let mut last_canvas_dims = (0u32, 0u32);
+    let mut last_emit_us = 0u64;
+    let mut was_secure_desktop = false;
+    let mut uac_frame_delivered = false;
+
+    loop {
+        let now_ms = win_monotonic_ms();
+        let last_poll = slot.last_poll_ms.load(Ordering::Acquire);
+        if last_poll == 0 || now_ms.saturating_sub(last_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS {
+            last_child_seqs.clear();
+            last_topo_sig = 0;
+            last_canvas_dims = (0, 0);
+            let evicted = {
+                let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+                let recheck_poll = slot.last_poll_ms.load(Ordering::Acquire);
+                let now2 = win_monotonic_ms();
+                if recheck_poll == 0
+                    || now2.saturating_sub(recheck_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS
+                {
+                    slot.latest_seq.store(0, Ordering::Release);
+                    g.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = evicted {
+                recycle_rgba_arc(old.rgba);
+            }
+            if !any_win_vblank_slot_active(win_monotonic_ms()) {
+                trim_rgba_pool_to(1);
+                if !WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
+                    set_win_high_res_timer_active(false);
+                }
+            }
+
+            let mut guard = slot.wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            while {
+                let poll_now = slot.last_poll_ms.load(Ordering::Acquire);
+                poll_now == 0
+                    || win_monotonic_ms().saturating_sub(poll_now) > WIN_CAPTURE_IDLE_TIMEOUT_MS
+            } {
+                guard = slot.wake_pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            *guard = false;
+            drop(guard);
+            set_win_high_res_timer_active(true);
+            last_emit_us = 0;
+            continue;
+        }
+
+        let cur_reset = WIN_CAPTURE_RESET_EPOCH.load(Ordering::Acquire);
+        if cur_reset != observed_reset_epoch {
+            observed_reset_epoch = cur_reset;
+            last_child_seqs.clear();
+            last_topo_sig = 0;
+            let evicted = {
+                let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+                slot.latest_seq.store(0, Ordering::Release);
+                g.take()
+            };
+            if let Some(old) = evicted {
+                recycle_rgba_arc(old.rgba);
+            }
+            last_emit_us = 0;
+        }
+
+        let cur_cursor_ep = WIN_CURSOR_CONFIG_EPOCH.load(Ordering::Acquire);
+        let mut force_recomposite = false;
+        if cur_cursor_ep != observed_cursor_epoch {
+            observed_cursor_epoch = cur_cursor_ep;
+            force_recomposite = true;
+        }
+        let cur_kf_ep = WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire);
+        if cur_kf_ep != observed_keyframe_epoch {
+            observed_keyframe_epoch = cur_kf_ep;
+            force_recomposite = true;
+        }
+
+        let has_live_frame = slot.latest_seq.load(Ordering::Acquire) > 0
+            && slot
+                .latest
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+        let target_fps = WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed).clamp(8, 60);
+
+        if has_live_frame && !force_recomposite && last_emit_us > 0 {
+            let min_gap_us = (1_000_000u64 / u64::from(target_fps)).saturating_sub(1_000);
+            let elapsed_us = win_monotonic_us().saturating_sub(last_emit_us);
+            if elapsed_us < min_gap_us {
+                let wait_us = min_gap_us - elapsed_us;
+                let mut g = slot.wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !*g {
+                    let (ng, _) = slot
+                        .wake_pair
+                        .1
+                        .wait_timeout(g, std::time::Duration::from_micros(wait_us))
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = ng;
+                }
+                *g = false;
+            }
+        }
+
+        let t_step = std::time::Instant::now();
+        let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
+        if !is_system_worker {
+            let secure_now = is_secure_desktop_active_cached();
+            if secure_now != was_secure_desktop {
+                was_secure_desktop = secure_now;
+                uac_frame_delivered = false;
+                last_child_seqs.clear();
+                force_recomposite = true;
+            }
+            if secure_now {
+                let mon_snapshot = slot
+                    .monitor
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                let want_cursor = super::is_cursor_capture_enabled();
+                match WinThreadLocalCaptureEngine::capture_via_uac_bridge(
+                    &mon_snapshot,
+                    want_cursor,
+                    !uac_frame_delivered || !has_live_frame || force_recomposite,
+                ) {
+                    WinStepResult::Frame {
+                        width,
+                        height,
+                        rgba,
+                        capture_tenths_ms,
+                    } => {
+                        uac_frame_delivered = true;
+                        last_emit_us = win_monotonic_us();
+                        let seq = WIN_CAPTURE_SEQ
+                            .fetch_add(1, Ordering::Relaxed)
+                            .wrapping_add(1)
+                            .max(1);
+                        let new_frame = WinCapturedFrame {
+                            width,
+                            height,
+                            seq,
+                            rgba: std::sync::Arc::new(rgba),
+                        };
+                        let evicted = {
+                            let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+                            let old = g.replace(new_frame);
+                            slot.last_capture_tenths_ms
+                                .store(capture_tenths_ms, Ordering::Relaxed);
+                            slot.latest_seq.store(seq, Ordering::Release);
+                            slot.ready_cv.notify_all();
+                            old
+                        };
+                        notify_win_frame_waiters();
+                        if let Some(old) = evicted {
+                            recycle_rgba_arc(old.rgba);
+                        }
+                        continue;
+                    }
+                    _ => {
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let mons: Vec<DesktopMonitorInfo> = list_monitors()
+            .into_iter()
+            .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID)
+            .take(6)
+            .collect();
+
+        if mons.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+
+        if mons.len() == 1 {
+            let single = &mons[0];
+            if let Some((sw, sh, cseq, _rot, arc_rgba)) =
+                latest_captured_rgba_arc(single, target_fps)
+            {
+                let prev_cseq = last_child_seqs.get(&single.id).copied().unwrap_or(0);
+                if cseq != prev_cseq || !has_live_frame || force_recomposite {
+                    last_child_seqs.clear();
+                    last_child_seqs.insert(single.id.clone(), cseq);
+                    last_emit_us = win_monotonic_us();
+                    let seq = WIN_CAPTURE_SEQ
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1)
+                        .max(1);
+                    let tenths = (t_step.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
+                    let new_frame = WinCapturedFrame {
+                        width: sw,
+                        height: sh,
+                        seq,
+                        rgba: arc_rgba,
+                    };
+                    let evicted = {
+                        let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+                        let old = g.replace(new_frame);
+                        slot.last_capture_tenths_ms.store(tenths, Ordering::Relaxed);
+                        slot.latest_seq.store(seq, Ordering::Release);
+                        slot.ready_cv.notify_all();
+                        old
+                    };
+                    notify_win_frame_waiters();
+                    if let Some(old) = evicted {
+                        recycle_rgba_arc(old.rgba);
+                    }
+                    continue;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+
+        let Some(vbounds) = super::compute_virtual_desktop_bounds(&mons) else {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        };
+
+        if let Ok(mut mg) = slot.monitor.write()
+            && (mg.width != vbounds.width
+                || mg.height != vbounds.height
+                || mg.origin_x != vbounds.origin_x
+                || mg.origin_y != vbounds.origin_y
+                || mg.refresh_rate != vbounds.refresh_rate)
+        {
+            *mg = vbounds.clone();
+        }
+
+        let topo_sig = super::hash_monitor_topology(&mons);
+        let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
+        let (canvas_w, canvas_h) =
+            super::compute_all_monitors_canvas_dims(vbounds.width, vbounds.height, raw_max_h);
+        let mut any_dirty = force_recomposite
+            || !has_live_frame
+            || topo_sig != last_topo_sig
+            || (canvas_w, canvas_h) != last_canvas_dims;
+        last_topo_sig = topo_sig;
+        last_canvas_dims = (canvas_w, canvas_h);
+        last_child_seqs.retain(|id, _| mons.iter().any(|m| &m.id == id));
+
+        let child_poll_now = win_monotonic_ms().max(1);
+        let mut child_frames: Vec<(usize, u32, u32, std::sync::Arc<Vec<u8>>)> =
+            Vec::with_capacity(mons.len());
+
+        for (idx, m) in mons.iter().enumerate() {
+            let child_slot = get_or_spawn_win_vblank_slot(m);
+            let prev_child_poll = child_slot.last_poll_ms.swap(child_poll_now, Ordering::AcqRel);
+            if (prev_child_poll == 0
+                || child_poll_now.saturating_sub(prev_child_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS
+                || child_slot.latest_seq.load(Ordering::Acquire) == 0)
+                && let Ok(mut ready) = child_slot.wake_pair.0.lock()
+            {
+                *ready = true;
+                child_slot.wake_pair.1.notify_all();
+            }
+            let mut cg = child_slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+            if cg.is_none() && !has_live_frame {
+                let wait_dl =
+                    std::time::Instant::now() + std::time::Duration::from_millis(60);
+                while cg.is_none() {
+                    let now_i = std::time::Instant::now();
+                    if now_i >= wait_dl {
+                        break;
+                    }
+                    let (ng, tr) = child_slot
+                        .ready_cv
+                        .wait_timeout(cg, wait_dl - now_i)
+                        .unwrap_or_else(|e| e.into_inner());
+                    cg = ng;
+                    if tr.timed_out() {
+                        break;
+                    }
+                }
+            }
+            if let Some(cf) = cg.as_ref() {
+                let prev_seq = last_child_seqs.get(&m.id).copied().unwrap_or(0);
+                if cf.seq != prev_seq {
+                    last_child_seqs.insert(m.id.clone(), cf.seq);
+                    any_dirty = true;
+                }
+                child_frames.push((idx, cf.width, cf.height, std::sync::Arc::clone(&cf.rgba)));
+            }
+        }
+
+        if any_dirty && !child_frames.is_empty() {
+            let mut sources = Vec::with_capacity(child_frames.len());
+            for (idx, cw, ch, rgba_arc) in &child_frames {
+                sources.push(super::MonitorRgbaSource {
+                    monitor: &mons[*idx],
+                    src_w: *cw,
+                    src_h: *ch,
+                    rgba: rgba_arc.as_slice(),
+                });
+            }
+            let needed_bytes = (canvas_w as usize) * (canvas_h as usize) * 4;
+            let mut out_rgba = take_pooled_rgba_vec(needed_bytes);
+            if super::composite_monitors_into_rgba_canvas(
+                &vbounds,
+                canvas_w,
+                canvas_h,
+                &sources,
+                &mut out_rgba,
+            ) {
+                last_emit_us = win_monotonic_us();
+                let seq = WIN_CAPTURE_SEQ
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1)
+                    .max(1);
+                let tenths = (t_step.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
+                let new_frame = WinCapturedFrame {
+                    width: canvas_w,
+                    height: canvas_h,
+                    seq,
+                    rgba: std::sync::Arc::new(out_rgba),
+                };
+                let evicted = {
+                    let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+                    let old = g.replace(new_frame);
+                    slot.last_capture_tenths_ms.store(tenths, Ordering::Relaxed);
+                    slot.latest_seq.store(seq, Ordering::Release);
+                    slot.ready_cv.notify_all();
+                    old
+                };
+                notify_win_frame_waiters();
+                if let Some(old) = evicted {
+                    recycle_rgba_arc(old.rgba);
+                }
+                continue;
+            }
+            return_pooled_rgba_vec(out_rgba);
+        }
+
+        let rem_ms = 8u32.saturating_sub(t_step.elapsed().as_millis() as u32);
+        if rem_ms > 0 {
+            let mut g = slot.wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !*g {
+                let (ng, _) = slot
+                    .wake_pair
+                    .1
+                    .wait_timeout(g, std::time::Duration::from_millis(u64::from(rem_ms)))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = ng;
+            }
+            *g = false;
+        }
+    }
+}
+
 fn get_or_spawn_win_vblank_slot(
     monitor: &DesktopMonitorInfo,
 ) -> std::sync::Arc<WinMonitorVblankSlot> {
@@ -7352,10 +7992,15 @@ fn get_or_spawn_win_vblank_slot(
         .is_ok()
     {
         let worker_slot = std::sync::Arc::clone(&slot);
+        let is_all = monitor.id == super::ALL_MONITORS_TARGET_ID;
         let tname = format!("kuku-vblank-{}", monitor.id);
-        let _ = std::thread::Builder::new()
-            .name(tname)
-            .spawn(move || run_win_monitor_vblank_loop(worker_slot));
+        let _ = std::thread::Builder::new().name(tname).spawn(move || {
+            if is_all {
+                run_win_all_monitors_compositor_loop(worker_slot);
+            } else {
+                run_win_monitor_vblank_loop(worker_slot);
+            }
+        });
     }
     slot
 }
@@ -7364,8 +8009,9 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     if cfg!(test) {
         return true;
     }
+    set_win_high_res_timer_active(true);
     ensure_win_display_topology_watcher();
-    WIN_TARGET_CAPTURE_FPS.store(fps.clamp(15, 144), Ordering::Relaxed);
+    WIN_TARGET_CAPTURE_FPS.store(fps.clamp(8, 144), Ordering::Relaxed);
     let slot = get_or_spawn_win_vblank_slot(monitor);
     let now_ms = win_monotonic_ms().max(1);
     let prev_poll = slot.last_poll_ms.swap(now_ms, Ordering::AcqRel);
@@ -7451,7 +8097,7 @@ pub fn set_max_height(max_h: u32) {
     WIN_TARGET_MAX_HEIGHT.store(max_h, Ordering::Relaxed);
 }
 pub fn set_capture_fps(fps: u32) {
-    WIN_TARGET_CAPTURE_FPS.store(fps.clamp(15, 144), Ordering::Relaxed);
+    WIN_TARGET_CAPTURE_FPS.store(fps.clamp(8, 144), Ordering::Relaxed);
 }
 pub fn request_h264_keyframe() {
     WIN_FORCE_KEYFRAME_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -7698,6 +8344,7 @@ fn ensure_win_wasapi_loopback_worker() {
                 };
                 open_fail_streak = 0;
                 accum.clear();
+                let mut silent_frame_streak: u32 = 0;
 
                 let mut last_default_check_ms = win_monotonic_ms();
                 loop {
@@ -7778,7 +8425,17 @@ fn ensure_win_wasapi_loopback_worker() {
 
                         while accum.len() >= 960 {
                             let frame_slice = &accum[..960];
-                            if let Some(pkt) = encoder.encode_frame(frame_slice) {
+                            let is_digital_silence = frame_slice.iter().all(|&s| s == 0);
+                            if is_digital_silence {
+                                silent_frame_streak = silent_frame_streak.saturating_add(1);
+                            } else {
+                                silent_frame_streak = 0;
+                            }
+                            // Gate pure digital silence after a 200ms (10 × 20ms) tail so idle
+                            // desktops stop encoding & sending 50 silent ADPCM packets/sec.
+                            if silent_frame_streak <= 10
+                                && let Some(pkt) = encoder.encode_frame(frame_slice)
+                            {
                                 let seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                                 if let Ok(mut q) = ring_lock.lock() {
                                     while q.len() >= 28 {
@@ -7857,10 +8514,7 @@ pub fn latest_h264_seq() -> u32 {
 }
 
 fn ensure_win_timer_1ms_once() {
-    static TIMER_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    let _ = TIMER_INIT.get_or_init(|| unsafe {
-        let _ = timeBeginPeriod(1);
-    });
+    set_win_high_res_timer_active(true);
 }
 
 /// Returns the latest VBlank-captured RGBA8888 frame for `monitor` (waking the monitor's
@@ -7885,7 +8539,7 @@ static WIN_SECURE_DESK_CACHE_VAL: std::sync::atomic::AtomicBool =
 fn is_secure_desktop_active_cached() -> bool {
     let now_ms = win_monotonic_ms();
     let prev_ms = WIN_SECURE_DESK_CACHE_MS.load(Ordering::Acquire);
-    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 16 {
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 48 {
         return WIN_SECURE_DESK_CACHE_VAL.load(Ordering::Acquire);
     }
     is_secure_desktop_active()
@@ -7960,32 +8614,43 @@ pub fn dispatch_input(
                     let hmon = mon.native_id as usize as *mut c_void;
                     (unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0).then_some(mi.rc_monitor)
                 };
-                let rc = resolve_rect(monitor)
-                    .or_else(|| {
-                        // Stale HMONITOR after hotplug / DPI / mode switch: refresh immediately
-                        if let Some(mc) = WIN_MONITOR_CACHE.get()
-                            && let Ok(mut g) = mc.lock()
-                        {
-                            *g = None;
-                        }
-                        let refreshed = list_monitors();
-                        refreshed
-                            .iter()
-                            .find(|m| m.id == monitor.id)
-                            .or_else(|| refreshed.first())
-                            .map(|m| RECT {
-                                left: m.origin_x,
-                                top: m.origin_y,
-                                right: m.origin_x + (m.width as i32),
-                                bottom: m.origin_y + (m.height as i32),
-                            })
-                    })
-                    .unwrap_or(RECT {
-                        left: monitor.origin_x,
-                        top: monitor.origin_y,
-                        right: monitor.origin_x + (monitor.width as i32),
-                        bottom: monitor.origin_y + (monitor.height as i32),
-                    });
+                let rc = if monitor.id == super::ALL_MONITORS_TARGET_ID {
+                    let vb = super::compute_virtual_desktop_bounds(&list_monitors())
+                        .unwrap_or_else(|| monitor.clone());
+                    RECT {
+                        left: vb.origin_x,
+                        top: vb.origin_y,
+                        right: vb.origin_x + (vb.width as i32),
+                        bottom: vb.origin_y + (vb.height as i32),
+                    }
+                } else {
+                    resolve_rect(monitor)
+                        .or_else(|| {
+                            // Stale HMONITOR after hotplug / DPI / mode switch: refresh immediately
+                            if let Some(mc) = WIN_MONITOR_CACHE.get()
+                                && let Ok(mut g) = mc.lock()
+                            {
+                                *g = None;
+                            }
+                            let refreshed = list_monitors();
+                            refreshed
+                                .iter()
+                                .find(|m| m.id == monitor.id)
+                                .or_else(|| refreshed.first())
+                                .map(|m| RECT {
+                                    left: m.origin_x,
+                                    top: m.origin_y,
+                                    right: m.origin_x + (m.width as i32),
+                                    bottom: m.origin_y + (m.height as i32),
+                                })
+                        })
+                        .unwrap_or(RECT {
+                            left: monitor.origin_x,
+                            top: monitor.origin_y,
+                            right: monitor.origin_x + (monitor.width as i32),
+                            bottom: monitor.origin_y + (monitor.height as i32),
+                        })
+                };
                 let mw = (rc.right - rc.left).max(1) as f64;
                 let mh = (rc.bottom - rc.top).max(1) as f64;
                 let nx = (*x_or_dx).clamp(0, 65_535) as f64 / 65_535.0;
@@ -8137,7 +8802,12 @@ pub fn dispatch_input(
                 return dispatch_input(monitor, state, &synthetic);
             }
         }
-        KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+        KrpInputPacket::WheelScroll {
+            line_units,
+            dx,
+            dy,
+            ..
+        } => {
             let (v_opt, h_opt) = compute_windows_wheel_deltas(*line_units, *dx, *dy);
             let mut batch = Vec::with_capacity(2);
             if let Some(v) = v_opt {
@@ -8171,6 +8841,95 @@ pub fn dispatch_input(
                 });
             }
             send_inputs(&batch);
+        }
+        KrpInputPacket::TrackpadGesture {
+            kind,
+            phase,
+            value,
+            ..
+        } => {
+            use kuku_proto::{TrackpadGestureKind, TrackpadGesturePhase};
+            match kind {
+                TrackpadGestureKind::Magnify => {
+                    match phase {
+                        TrackpadGesturePhase::Began => {
+                            state.pinch_zoom_accum = *value;
+                        }
+                        TrackpadGesturePhase::Changed | TrackpadGesturePhase::None => {
+                            state.pinch_zoom_accum += *value;
+                        }
+                        TrackpadGesturePhase::Ended | TrackpadGesturePhase::Cancelled => {
+                            state.pinch_zoom_accum += *value;
+                        }
+                        TrackpadGesturePhase::MayBegin => {}
+                    }
+                    if state.pinch_zoom_accum.abs() >= 0.015 {
+                        let wheel_delta =
+                            (state.pinch_zoom_accum * 480.0).round().clamp(-960.0, 960.0) as i32;
+                        state.pinch_zoom_accum = 0.0;
+                        if wheel_delta != 0 && !cfg!(test) {
+                            let need_ctrl = (state.held_modifier_mask & 0x11) == 0;
+                            let mut batch = Vec::with_capacity(3);
+                            if need_ctrl {
+                                batch.push(make_vk_input(0xA2, 0xE0, true));
+                            }
+                            batch.push(INPUT {
+                                r#type: INPUT_MOUSE,
+                                u: INPUT_UNION {
+                                    mi: MOUSEINPUT {
+                                        dx: 0,
+                                        dy: 0,
+                                        mouse_data: wheel_delta as u32,
+                                        dw_flags: MOUSEEVENTF_WHEEL,
+                                        time: 0,
+                                        dw_extra_info: 0,
+                                    },
+                                },
+                            });
+                            if need_ctrl {
+                                batch.push(make_vk_input(0xA2, 0xE0, false));
+                            }
+                            send_inputs(&batch);
+                        }
+                    }
+                    if matches!(
+                        phase,
+                        TrackpadGesturePhase::Ended | TrackpadGesturePhase::Cancelled
+                    ) {
+                        state.pinch_zoom_accum = 0.0;
+                    }
+                }
+                TrackpadGestureKind::Rotate => {}
+                TrackpadGestureKind::SmartMagnify => {
+                    send_vk_chord(&[0x11, 0x30]); // Ctrl+0 (Reset / Smart Zoom)
+                }
+                TrackpadGestureKind::SwipeNav => {
+                    if *value < -0.05 {
+                        send_vk_tap(0xA6); // VK_BROWSER_BACK
+                    } else if *value > 0.05 {
+                        send_vk_tap(0xA7); // VK_BROWSER_FORWARD
+                    }
+                }
+                TrackpadGestureKind::MissionControl | TrackpadGestureKind::AppExpose => {
+                    send_vk_chord(&[0x5B, 0x09]); // Win+Tab (Task View)
+                }
+                TrackpadGestureKind::SwitchSpace => {
+                    if *value < -0.05 {
+                        send_vk_chord(&[0x11, 0x5B, 0x25]); // Ctrl+Win+Left
+                    } else if *value > 0.05 {
+                        send_vk_chord(&[0x11, 0x5B, 0x27]); // Ctrl+Win+Right
+                    }
+                }
+                TrackpadGestureKind::Launchpad => {
+                    send_vk_tap(0x5B); // Windows Start
+                }
+                TrackpadGestureKind::ShowDesktop => {
+                    send_vk_chord(&[0x5B, 0x44]); // Win+D
+                }
+                TrackpadGestureKind::LookupQuickLook => {
+                    send_vk_tap(0x20); // Space (QuickLook / preview conventions)
+                }
+            }
         }
         KrpInputPacket::HidKey {
             usb_hid_usage,
@@ -8412,6 +9171,8 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) {
             st.last_buttons = 0;
             st.multitouch_down = false;
             st.held_modifier_mask = 0;
+            st.fn_globe_held = false;
+            st.pinch_zoom_accum = 0.0;
         }
         return;
     }
@@ -8487,6 +9248,8 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) {
         st.last_buttons = 0;
         st.multitouch_down = false;
         st.held_modifier_mask = 0;
+        st.fn_globe_held = false;
+        st.pinch_zoom_accum = 0.0;
         b
     } else {
         let mut b = 0u8;
@@ -9098,19 +9861,18 @@ pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), Stri
 
 pub fn current_cursor_shape() -> CursorShapeSync {
     let want_video_cursor = super::is_cursor_capture_enabled();
-    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
-        return if want_video_cursor {
-            CursorShapeSync {
-                shape: CursorShapeKind::EmbeddedInVideo,
-                visible: true,
-                hot_x: 0,
-                hot_y: 0,
-            }
-        } else {
-            CursorShapeSync::default()
+    if want_video_cursor {
+        return CursorShapeSync {
+            shape: CursorShapeKind::EmbeddedInVideo,
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
         };
     }
-    let embedded = !want_video_cursor && LAST_CAPTURE_EMBEDDED_CURSOR.load(Ordering::Acquire);
+    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
+        return CursorShapeSync::default();
+    }
+    let embedded = want_video_cursor || LAST_CAPTURE_EMBEDDED_CURSOR.load(Ordering::Acquire);
     unsafe {
         let mut ci = CURSORINFO {
             cb_size: size_of::<CURSORINFO>() as u32,
@@ -9392,9 +10154,33 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                 }
                 Ok("locked Windows workstation".into())
             }
-            "mission_control" => {
+            "mission_control" | "app_expose" => {
                 send_vk_chord(&[0x5B, 0x09]); // Win+Tab (Windows Task View)
                 Ok("sent Win+Tab".into())
+            }
+            "launchpad" => {
+                send_vk_tap(0x5B); // Windows Start
+                Ok("sent Windows Start".into())
+            }
+            "space_left" => {
+                send_vk_chord(&[0x11, 0x5B, 0x25]); // Ctrl+Win+Left
+                Ok("sent Ctrl+Win+Left".into())
+            }
+            "space_right" => {
+                send_vk_chord(&[0x11, 0x5B, 0x27]); // Ctrl+Win+Right
+                Ok("sent Ctrl+Win+Right".into())
+            }
+            "input_source_switch" => {
+                send_vk_chord(&[0x5B, 0x20]); // Win+Space
+                Ok("sent Win+Space".into())
+            }
+            "emoji_picker" => {
+                send_vk_chord(&[0x5B, 0xBE]); // Win+.
+                Ok("sent Win+.".into())
+            }
+            "lookup_quicklook" => {
+                send_vk_tap(0x20); // Space
+                Ok("sent Space".into())
             }
             "show_desktop" => {
                 send_vk_chord(&[0x5B, 0x44]); // Win+D
@@ -9707,6 +10493,10 @@ struct WIN_DROPFILES {
     f_wide: i32,
 }
 
+static WIN_CLIPBOARD_BUNDLE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(u64, super::LocalClipboardBundle)>>,
+> = std::sync::OnceLock::new();
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
     #[cfg(test)]
@@ -9715,6 +10505,14 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
     }
     unsafe {
         let seq = u64::from(GetClipboardSequenceNumber());
+        let cache = WIN_CLIPBOARD_BUNDLE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if seq != 0
+            && let Ok(guard) = cache.lock()
+            && let Some((cached_seq, ref cached_bundle)) = *guard
+            && cached_seq == seq
+        {
+            return Ok(cached_bundle.clone());
+        }
         if !open_clipboard_with_retry() {
             return Err(format!(
                 "OpenClipboard failed after 200ms retry (win32 err={})",
@@ -9764,61 +10562,68 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
             }
         }
 
-        if !raw_paths.is_empty() {
+        let bundle = if !raw_paths.is_empty() {
             CloseClipboard();
             let files = super::build_clipboard_file_entries(&raw_paths, 64);
             if !files.is_empty() {
-                return Ok(super::LocalClipboardBundle {
+                super::LocalClipboardBundle {
                     kind: "files".into(),
                     text: String::new(),
                     files,
                     seq,
-                });
-            }
-            return Ok(super::LocalClipboardBundle {
-                kind: "empty".into(),
-                text: String::new(),
-                files: Vec::new(),
-                seq,
-            });
-        }
-
-        let mut text = String::new();
-        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
-            let h = GetClipboardData(CF_UNICODETEXT);
-            if !h.is_null() {
-                let ptr_u16 = GlobalLock(h) as *const u16;
-                if !ptr_u16.is_null() {
-                    let max_u16 = (GlobalSize(h) / std::mem::size_of::<u16>()).min(1_048_576);
-                    let mut len = 0usize;
-                    while len < max_u16 && *ptr_u16.add(len) != 0 {
-                        len += 1;
-                    }
-                    if len > 0 {
-                        let slice = std::slice::from_raw_parts(ptr_u16, len);
-                        text = String::from_utf16_lossy(slice);
-                    }
-                    GlobalUnlock(h);
+                }
+            } else {
+                super::LocalClipboardBundle {
+                    kind: "empty".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
                 }
             }
-        }
-        CloseClipboard();
-
-        if !text.is_empty() {
-            Ok(super::LocalClipboardBundle {
-                kind: "text".into(),
-                text,
-                files: Vec::new(),
-                seq,
-            })
         } else {
-            Ok(super::LocalClipboardBundle {
-                kind: "empty".into(),
-                text: String::new(),
-                files: Vec::new(),
-                seq,
-            })
+            let mut text = String::new();
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+                let h = GetClipboardData(CF_UNICODETEXT);
+                if !h.is_null() {
+                    let ptr_u16 = GlobalLock(h) as *const u16;
+                    if !ptr_u16.is_null() {
+                        let max_u16 = (GlobalSize(h) / std::mem::size_of::<u16>()).min(1_048_576);
+                        let mut len = 0usize;
+                        while len < max_u16 && *ptr_u16.add(len) != 0 {
+                            len += 1;
+                        }
+                        if len > 0 {
+                            let slice = std::slice::from_raw_parts(ptr_u16, len);
+                            text = String::from_utf16_lossy(slice);
+                        }
+                        GlobalUnlock(h);
+                    }
+                }
+            }
+            CloseClipboard();
+
+            if !text.is_empty() {
+                super::LocalClipboardBundle {
+                    kind: "text".into(),
+                    text,
+                    files: Vec::new(),
+                    seq,
+                }
+            } else {
+                super::LocalClipboardBundle {
+                    kind: "empty".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                }
+            }
+        };
+        if seq != 0
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = Some((seq, bundle.clone()));
         }
+        Ok(bundle)
     }
 }
 
@@ -10933,6 +11738,282 @@ pub fn set_privacy_blackout(enabled: bool) {
         });
 }
 
+type WinUipiFilesDroppedCb = std::sync::Arc<dyn Fn(Vec<String>, i32, i32) + Send + Sync>;
+
+struct WinUipiDropHookEntry {
+    prev_wndproc: isize,
+    on_drop: WinUipiFilesDroppedCb,
+}
+
+static WIN_UIPI_DROP_HOOKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<isize, WinUipiDropHookEntry>>,
+> = std::sync::OnceLock::new();
+
+const WM_DROPFILES_MSG: u32 = 0x0233;
+const WM_COPYDATA_MSG: u32 = 0x004A;
+const WM_COPYGLOBALDATA_MSG: u32 = 0x0049;
+const WM_NCDESTROY_MSG: u32 = 0x0082;
+const MSGFLT_ALLOW_ACTION: u32 = 1;
+const GWLP_WNDPROC_INDEX: i32 = -4;
+const KUKU_UIPI_DROP_SUBCLASS_ID: usize = 0x4B55_4B55_4452_5031;
+
+type WinSubclassProcFn = unsafe extern "system" fn(
+    hwnd: *mut c_void,
+    u_msg: u32,
+    w_param: usize,
+    l_param: isize,
+    u_id_subclass: usize,
+    dw_ref_data: usize,
+) -> isize;
+
+type SetWindowSubclassFn = unsafe extern "system" fn(
+    hwnd: *mut c_void,
+    pfn_subclass: WinSubclassProcFn,
+    u_id_subclass: usize,
+    dw_ref_data: usize,
+) -> i32;
+
+type DefSubclassProcFn = unsafe extern "system" fn(
+    hwnd: *mut c_void,
+    u_msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize;
+
+type RemoveWindowSubclassFn = unsafe extern "system" fn(
+    hwnd: *mut c_void,
+    pfn_subclass: WinSubclassProcFn,
+    u_id_subclass: usize,
+) -> i32;
+
+#[derive(Clone, Copy)]
+struct ComctlSubclassFns {
+    set_subclass: SetWindowSubclassFn,
+    def_subclass: DefSubclassProcFn,
+    remove_subclass: RemoveWindowSubclassFn,
+}
+
+fn comctl_subclass_fns() -> Option<ComctlSubclassFns> {
+    static FNS: std::sync::OnceLock<Option<ComctlSubclassFns>> = std::sync::OnceLock::new();
+    *FNS.get_or_init(|| unsafe {
+        let dll = wide_z("comctl32.dll");
+        let mut hmod = GetModuleHandleW(dll.as_ptr());
+        if hmod.is_null() {
+            hmod = LoadLibraryW(dll.as_ptr());
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let p_set = GetProcAddress(hmod, c"SetWindowSubclass".as_ptr());
+        let p_def = GetProcAddress(hmod, c"DefSubclassProc".as_ptr());
+        let p_rem = GetProcAddress(hmod, c"RemoveWindowSubclass".as_ptr());
+        if p_set.is_null() || p_def.is_null() || p_rem.is_null() {
+            return None;
+        }
+        Some(ComctlSubclassFns {
+            set_subclass: std::mem::transmute::<*const c_void, SetWindowSubclassFn>(p_set),
+            def_subclass: std::mem::transmute::<*const c_void, DefSubclassProcFn>(p_def),
+            remove_subclass: std::mem::transmute::<*const c_void, RemoveWindowSubclassFn>(p_rem),
+        })
+    })
+}
+
+fn win_uipi_hooks_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<isize, WinUipiDropHookEntry>> {
+    WIN_UIPI_DROP_HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+unsafe fn set_window_wndproc_ptr(hwnd: *mut c_void, new_proc: isize) -> isize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC_INDEX, new_proc) }
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        unsafe { SetWindowLongW(hwnd, GWLP_WNDPROC_INDEX, new_proc as i32) as isize }
+    }
+}
+
+unsafe fn allow_uipi_drop_messages_on_hwnd(hwnd: *mut c_void) {
+    unsafe {
+        let _ =
+            ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES_MSG, MSGFLT_ALLOW_ACTION, ptr::null_mut());
+        let _ =
+            ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA_MSG, MSGFLT_ALLOW_ACTION, ptr::null_mut());
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd,
+            WM_COPYGLOBALDATA_MSG,
+            MSGFLT_ALLOW_ACTION,
+            ptr::null_mut(),
+        );
+        DragAcceptFiles(hwnd, 1);
+    }
+}
+
+fn dispatch_uipi_wm_dropfiles(hwnd_key: isize, hdrop: *mut c_void) {
+    if hdrop.is_null() {
+        return;
+    }
+    let mut paths = Vec::new();
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, ptr::null_mut(), 0).min(512);
+        paths.reserve(count as usize);
+        for i in 0..count {
+            let cch = DragQueryFileW(hdrop, i, ptr::null_mut(), 0);
+            if cch == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; (cch as usize) + 1];
+            let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), cch + 1);
+            if copied > 0 {
+                let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                if !s.trim().is_empty() {
+                    paths.push(s);
+                }
+            }
+        }
+        let _ = DragQueryPoint(hdrop, &mut pt);
+        DragFinish(hdrop);
+    }
+
+    if paths.is_empty() {
+        return;
+    }
+    let cb_opt = win_uipi_hooks_map()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&hwnd_key).map(|e| std::sync::Arc::clone(&e.on_drop)));
+    if let Some(cb) = cb_opt {
+        cb(paths, pt.x, pt.y);
+    }
+}
+
+unsafe extern "system" fn win_uipi_drop_subclass_proc(
+    hwnd: *mut c_void,
+    u_msg: u32,
+    w_param: usize,
+    l_param: isize,
+    u_id_subclass: usize,
+    _dw_ref_data: usize,
+) -> isize {
+    let hwnd_key = hwnd as isize;
+    if u_msg == WM_DROPFILES_MSG {
+        dispatch_uipi_wm_dropfiles(hwnd_key, w_param as *mut c_void);
+        return 0;
+    }
+    if u_msg == WM_NCDESTROY_MSG {
+        if let Ok(mut g) = win_uipi_hooks_map().lock() {
+            g.remove(&hwnd_key);
+        }
+        if let Some(fns) = comctl_subclass_fns() {
+            unsafe {
+                let _ = (fns.remove_subclass)(hwnd, win_uipi_drop_subclass_proc, u_id_subclass);
+                return (fns.def_subclass)(hwnd, u_msg, w_param, l_param);
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, u_msg, w_param, l_param) };
+    }
+    if let Some(fns) = comctl_subclass_fns() {
+        unsafe { (fns.def_subclass)(hwnd, u_msg, w_param, l_param) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, u_msg, w_param, l_param) }
+    }
+}
+
+unsafe extern "system" fn win_uipi_drop_wnd_proc(
+    hwnd: *mut c_void,
+    u_msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    let hwnd_key = hwnd as isize;
+    if u_msg == WM_DROPFILES_MSG {
+        dispatch_uipi_wm_dropfiles(hwnd_key, w_param as *mut c_void);
+        return 0;
+    }
+    let prev_proc = if u_msg == WM_NCDESTROY_MSG {
+        win_uipi_hooks_map()
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&hwnd_key).map(|e| e.prev_wndproc))
+            .unwrap_or(0)
+    } else {
+        win_uipi_hooks_map()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&hwnd_key).map(|e| e.prev_wndproc))
+            .unwrap_or(0)
+    };
+    let self_proc = win_uipi_drop_wnd_proc as *const () as usize as isize;
+    if prev_proc != 0 && prev_proc != self_proc {
+        unsafe { CallWindowProcW(prev_proc, hwnd, u_msg, w_param, l_param) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, u_msg, w_param, l_param) }
+    }
+}
+
+pub(super) fn enable_window_uipi_file_drop_impl(
+    hwnd_isize: isize,
+    on_files_dropped: WinUipiFilesDroppedCb,
+) {
+    if cfg!(test) || hwnd_isize == 0 {
+        return;
+    }
+    let hwnd = hwnd_isize as *mut c_void;
+    if unsafe { IsWindow(hwnd) == 0 } {
+        return;
+    }
+    unsafe {
+        allow_uipi_drop_messages_on_hwnd(hwnd);
+    }
+
+    {
+        let mut map = win_uipi_hooks_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get_mut(&hwnd_isize) {
+            existing.on_drop = on_files_dropped;
+            return;
+        }
+        map.insert(
+            hwnd_isize,
+            WinUipiDropHookEntry {
+                prev_wndproc: 0,
+                on_drop: on_files_dropped,
+            },
+        );
+    }
+
+    let wnd_tid = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    if wnd_tid != 0
+        && wnd_tid == cur_tid
+        && let Some(fns) = comctl_subclass_fns()
+        && unsafe {
+            (fns.set_subclass)(
+                hwnd,
+                win_uipi_drop_subclass_proc,
+                KUKU_UIPI_DROP_SUBCLASS_ID,
+                0,
+            ) != 0
+        }
+    {
+        return;
+    }
+
+    let new_proc = win_uipi_drop_wnd_proc as *const () as usize as isize;
+    let prev = unsafe { set_window_wndproc_ptr(hwnd, new_proc) };
+    let mut map = win_uipi_hooks_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if prev == 0 || prev == new_proc {
+        map.remove(&hwnd_isize);
+    } else if let Some(entry) = map.get_mut(&hwnd_isize) {
+        entry.prev_wndproc = prev;
+    }
+}
+
 #[cfg(test)]
 mod win_unit_tests {
     use super::*;
@@ -11105,5 +12186,48 @@ mod win_unit_tests {
         let mut lit = black;
         lit[0] = 12;
         assert!(!is_sampled_rgba_all_black(&lit));
+    }
+
+    #[test]
+    fn d3d11_mapped_bilinear_downscale_preserves_1px_strokes_at_1080p_and_2k() {
+        const SRC_W: usize = 3840;
+        const SRC_H: usize = 2160;
+        let mut bgra_4k = vec![0u8; SRC_W * SRC_H * 4];
+        let vx = 1921usize;
+        let hy = 1081usize;
+        for y in 0..SRC_H {
+            let row_start = y * SRC_W * 4;
+            if y == hy {
+                bgra_4k[row_start..row_start + SRC_W * 4].fill(255);
+            } else {
+                let p = row_start + vx * 4;
+                bgra_4k[p..p + 4].fill(255);
+            }
+        }
+
+        for &(max_h, exp_w, exp_h) in &[(1080u32, 1920u32, 1080u32), (1440u32, 2560u32, 1440u32)] {
+            let (out_w, out_h, rgba) = unsafe {
+                read_d3d11_mapped_to_rgba(
+                    bgra_4k.as_ptr(),
+                    SRC_W * 4,
+                    SRC_W as u32,
+                    SRC_H as u32,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    max_h,
+                )
+            }
+            .expect("read_d3d11_mapped_to_rgba must succeed");
+            assert_eq!((out_w, out_h), (exp_w, exp_h));
+            for row in rgba.chunks_exact((out_w as usize) * 4) {
+                let row_max = row.chunks_exact(4).map(|px| px[0]).max().unwrap_or(0);
+                assert!(row_max >= 64, "1px vertical stroke dropped out at max_h={max_h}");
+            }
+            let best_h = rgba
+                .chunks_exact((out_w as usize) * 4)
+                .map(|row| row.chunks_exact(4).map(|px| px[0]).min().unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            assert!(best_h >= 64, "1px horizontal stroke dropped out at max_h={max_h}");
+        }
     }
 }

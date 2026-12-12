@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { capturePointerSafe, copyTextSafe, remoteApi } from "../api/remote";
+import { capturePointerSafe, copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -43,6 +43,8 @@ export interface DesktopStageBarProps {
   singleWindowMode: boolean;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
+  isOneToOneFullscreen?: boolean;
+  onToggleOneToOneFullscreen?: () => void;
   activeHost: ConnectedHostView | null;
   activeTarget: RemoteTargetSummary | null;
   isDesktopTarget: boolean;
@@ -95,6 +97,8 @@ export interface DesktopStageBarProps {
   onToggleSmartMacWinMap?: () => void;
   captureSystemShortcuts?: boolean;
   onToggleCaptureSystemShortcuts?: () => void;
+  trackpadGesturePassthrough?: boolean;
+  onToggleTrackpadGesturePassthrough?: () => void;
   cssRotated90: boolean;
   onToggleRotateScreen?: () => void;
   viewport: ViewportTransform;
@@ -128,7 +132,7 @@ export interface DesktopStageBarProps {
   lockHostOnExit: boolean;
   onToggleLockHostOnExit?: () => void;
   fitWindowResolution?: boolean;
-  onChangeFitWindowResolution?: (enabled: boolean) => void;
+  onChangeFitWindowResolution?: (enabled: boolean, restoreHostResolution?: boolean) => void;
   hiDpiOverride?: boolean;
   onChangeHiDpiOverride?: (enabled: boolean) => void;
   hostCursorHidden?: boolean;
@@ -186,11 +190,36 @@ function resolveTransportBadge(
   return resolveStageTransportBadge(t, host, udpFastActive);
 }
 
+function isAllDisplaysTarget(target: RemoteTargetSummary): boolean {
+  return target.id.trim().toLowerCase() === "desktop-all";
+}
+
+function formatDisplayShortName(
+  t: (key: string, params?: Record<string, string | number>) => string,
+  target: RemoteTargetSummary
+): string {
+  if (isAllDisplaysTarget(target)) {
+    return t("stage.allDisplaysTab");
+  }
+  const displayMatch = /^display-(\d+)$/i.exec(target.id.trim());
+  if (displayMatch) {
+    return t("stage.displayShortLabel", { index: Number(displayMatch[1]) + 1 });
+  }
+  const nameDisplayMatch = /display\s*(\d+)/i.exec(target.name);
+  if (nameDisplayMatch) {
+    return t("stage.displayShortLabel", { index: Number(nameDisplayMatch[1]) });
+  }
+  return target.name;
+}
+
 function formatTabTitle(
   t: (key: string, params?: Record<string, string | number>) => string,
   host: ConnectedHostView,
   target: RemoteTargetSummary
 ): string {
+  if (isAllDisplaysTarget(target)) {
+    return t("stage.allDisplaysTab");
+  }
   const displayMatch = /^display-(\d+)$/i.exec(target.id.trim());
   if (displayMatch) {
     const idx = Number(displayMatch[1]) + 1;
@@ -219,6 +248,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     singleWindowMode,
     isFullscreen,
     onToggleFullscreen,
+    isOneToOneFullscreen = false,
+    onToggleOneToOneFullscreen,
     activeHost,
     activeTarget,
     isDesktopTarget,
@@ -269,6 +300,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleSmartMacWinMap,
     captureSystemShortcuts = true,
     onToggleCaptureSystemShortcuts,
+    trackpadGesturePassthrough = true,
+    onToggleTrackpadGesturePassthrough,
     cssRotated90,
     onToggleRotateScreen,
     viewport,
@@ -321,11 +354,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
   const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
   const [hoverTopFullscreen, setHoverTopFullscreen] = useState(false);
-  const [rttHistory, setRttHistory] = useState<{ sum: number; count: number; max: number }>({
-    sum: 0,
-    count: 0,
-    max: 0,
-  });
+  const rttHistoryRef = useRef<number[]>([]);
   const [copiedTelem, setCopiedTelem] = useState(false);
   const [viewBarHidden, setViewBarHidden] = useState(false);
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
@@ -359,17 +388,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   useEffect(() => {
     sessionStartRef.current = Date.now();
-    setRttHistory({ sum: 0, count: 0, max: 0 });
+    rttHistoryRef.current = [];
   }, [activeSessionKey]);
 
   useEffect(() => {
     const r = liveRttMs > 0 ? Math.round(liveRttMs) : activeHost?.rtt_ms || 0;
     if (r <= 0 || !activeHost?.connected) return;
-    setRttHistory((prev) => ({
-      sum: prev.sum + r,
-      count: prev.count + 1,
-      max: Math.max(prev.max, r),
-    }));
+    const hist = rttHistoryRef.current;
+    if (hist.length >= 240) {
+      hist.shift();
+    }
+    hist.push(r);
   }, [liveRttMs, activeHost?.rtt_ms, activeHost?.connected]);
 
   useEffect(() => {
@@ -486,11 +515,34 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       .finally(() => setSwitchingDisplayRes(false));
   };
 
+  const handleToggleFitWindowResolution = () => {
+    if (!activeHost || !activeTarget || switchingDisplayRes || !isTargetRunning) return;
+    const nextEnabled = !fitWindowResolution;
+    if (nextEnabled) {
+      onResetViewport?.();
+      if (stageScaleMode !== "adaptive") {
+        onChangeStageScaleMode?.("adaptive");
+      }
+      onChangeFitWindowResolution?.(true, false);
+      const cur = displayModesInfo?.current ?? activeTarget.resolution;
+      onShowToast?.(
+        t("stage.proHostDisplayResFitWindowToast", {
+          res: `${cur[0]}×${cur[1]}`,
+        })
+      );
+    } else {
+      onChangeFitWindowResolution?.(false, true);
+    }
+  };
+
   const handleSelectHostDisplayRes = (rawVal: string) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
     if (rawVal === "fit_window") {
       onResetViewport?.();
-      onChangeFitWindowResolution?.(true);
+      if (stageScaleMode !== "adaptive") {
+        onChangeStageScaleMode?.("adaptive");
+      }
+      onChangeFitWindowResolution?.(true, false);
       const cur = displayModesInfo?.current ?? activeTarget.resolution;
       onShowToast?.(
         t("stage.proHostDisplayResFitWindowToast", {
@@ -599,8 +651,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     : "KuKu";
 
   const effRtt = liveRttMs > 0 ? Math.round(liveRttMs) : activeHost?.rtt_ms || 0;
-  const avgRtt = rttHistory.count > 0 ? Math.round(rttHistory.sum / rttHistory.count) : effRtt;
-  const maxRtt = Math.max(effRtt, rttHistory.max);
+  const rttSamples = rttHistoryRef.current;
+  const avgRtt =
+    rttSamples.length > 0
+      ? Math.round(rttSamples.reduce((acc, v) => acc + v, 0) / rttSamples.length)
+      : effRtt;
+  const maxRtt = rttSamples.reduce((m, v) => (v > m ? v : m), effRtt);
   const isNetworkLagging = Boolean(
     activeHost?.connected &&
       hasFirstFrame &&
@@ -657,13 +713,53 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       ? "720P"
       : t("stage.proQualityAutoShort");
 
+  const isWebRuntime = isWebControllerRuntime();
   const hostMonitors = activeHost?.targets ?? [];
+  const individualHostMonitors = hostMonitors.filter((m) => !isAllDisplaysTarget(m));
+  const canOpenMultiDisplayWindows =
+    !isWebRuntime && isDesktopTarget && Boolean(activeHost) && individualHostMonitors.length >= 2;
   const activeMonitorIndex = activeTarget
     ? Math.max(
         0,
         hostMonitors.findIndex((m) => m.id === activeTarget.id)
       )
     : 0;
+  const activeIndividualIndex = activeTarget
+    ? individualHostMonitors.findIndex((m) => m.id === activeTarget.id)
+    : -1;
+
+  const handleOpenDisplayInDedicatedWindow = (
+    host: ConnectedHostView,
+    target: RemoteTargetSummary
+  ) => {
+    const targetLabel = formatDisplayShortName(t, target);
+    void remoteApi
+      .openVmRemoteWindow(
+        host.host_id,
+        target.id,
+        `${host.host_name} · ${targetLabel}`,
+        undefined,
+        undefined,
+        true
+      )
+      .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
+  };
+
+  const handleOpenAllDisplaysInSeparateWindows = () => {
+    if (!activeHost || individualHostMonitors.length < 2) return;
+    setOpenMenu("none");
+    const primaryInCurrentWindow =
+      activeTarget && !isAllDisplaysTarget(activeTarget)
+        ? activeTarget
+        : individualHostMonitors[0];
+    if (primaryInCurrentWindow && activeTarget?.id !== primaryInCurrentWindow.id) {
+      onSelectTarget(activeHost, primaryInCurrentWindow);
+    }
+    for (const disp of individualHostMonitors) {
+      if (primaryInCurrentWindow && disp.id === primaryInCurrentWindow.id) continue;
+      handleOpenDisplayInDedicatedWindow(activeHost, disp);
+    }
+  };
 
   const handleCycleMonitor = () => {
     if (!activeHost || hostMonitors.length <= 1) return;
@@ -833,6 +929,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 const isRemovableVirtualTab = isVirtualDisplay && tabs.length > 1;
                 const isSingleSessionTab = tabs.length === 1;
                 const showTabClose = isSingleSessionTab || isRemovableVirtualTab;
+                const showTabPopout =
+                  canOpenMultiDisplayWindows &&
+                  !isSelected &&
+                  activeHost?.host_id === host.host_id &&
+                  !isAllDisplaysTarget(target);
                 const closeTitle = isRemovableVirtualTab
                   ? t("stage.removeVirtualDisplayBtn")
                   : t("stage.proCloseTabTitle");
@@ -842,7 +943,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     role="tab"
                     aria-selected={isSelected}
                     className={`kr-pro-tab${isSelected ? " active" : ""}`}
-                    style={!showTabClose ? { paddingRight: 9 } : undefined}
+                    style={!showTabClose && !showTabPopout ? { paddingRight: 9 } : undefined}
                   >
                     <button
                       type="button"
@@ -885,6 +986,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         {formatTabTitle(t, host, target)}
                       </span>
                     </button>
+                    {showTabPopout && (
+                      <button
+                        type="button"
+                        className="kr-pro-tab-close"
+                        title={t("stage.openDisplayInNewWindowTitle")}
+                        aria-label={t("stage.openDisplayInNewWindowTitle")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenDisplayInDedicatedWindow(host, target);
+                        }}
+                      >
+                        <span style={{ fontSize: 10.5, lineHeight: 1, fontWeight: 700 }}>↗</span>
+                      </button>
+                    )}
                     {showTabClose && (
                       <button
                         type="button"
@@ -930,10 +1045,18 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 style={{ flexShrink: 0, gap: 4 }}
               >
                 <span>
-                  {t("stage.quickMonitorPill", {
-                    cur: activeMonitorIndex + 1,
-                    total: hostMonitors.length,
-                  })}
+                  {activeTarget && isAllDisplaysTarget(activeTarget)
+                    ? t("stage.allDisplaysTab")
+                    : t("stage.quickMonitorPill", {
+                        cur:
+                          activeIndividualIndex >= 0
+                            ? activeIndividualIndex + 1
+                            : activeMonitorIndex + 1,
+                        total:
+                          individualHostMonitors.length > 0
+                            ? individualHostMonitors.length
+                            : hostMonitors.length,
+                      })}
                 </span>
                 <span>⟳</span>
               </button>
@@ -974,6 +1097,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       const active =
                         activeHost?.host_id === host.host_id && activeTarget?.id === target.id;
                       const isVirt = Boolean(target.capabilities.desktop?.is_virtual);
+                      const canPopoutRow =
+                        canOpenMultiDisplayWindows &&
+                        activeHost?.host_id === host.host_id &&
+                        !isAllDisplaysTarget(target) &&
+                        !active;
                       return (
                         <div
                           key={`${host.host_id}:${target.id}`}
@@ -1003,6 +1131,21 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 : `${target.resolution[0]}×${target.resolution[1]}`}
                             </span>
                           </button>
+                          {canPopoutRow && (
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              title={t("stage.openDisplayInNewWindowTitle")}
+                              aria-label={t("stage.openDisplayInNewWindowTitle")}
+                              style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11.5, flexShrink: 0 }}
+                              onClick={() => {
+                                handleOpenDisplayInDedicatedWindow(host, target);
+                                setOpenMenu("none");
+                              }}
+                            >
+                              ↗
+                            </button>
+                          )}
                           {isVirt && activeHost?.host_id === host.host_id && (
                             <button
                               type="button"
@@ -1018,6 +1161,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })}
+                    {canOpenMultiDisplayWindows && (
+                      <button
+                        type="button"
+                        className="kr-btn primary"
+                        style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
+                        onClick={handleOpenAllDisplaysInSeparateWindows}
+                      >
+                        <span>{t("stage.openAllDisplaysMultiWindowBtn")}</span>
+                      </button>
+                    )}
                     {isDesktopTarget &&
                       activeHost &&
                       activeTarget?.capabilities.desktop?.supports_virtual_display !== false && (
@@ -1393,7 +1546,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <button
                     type="button"
                     className={`kr-pro-badge-pill${
-                      openMenu === "scale" || stageScaleMode !== "adaptive" ? " accent" : ""
+                      openMenu === "scale" || stageScaleMode !== "adaptive" || fitWindowResolution
+                        ? " accent"
+                        : ""
                     }`}
                     title={t("stage.scaleMenuTitle")}
                     onClick={() =>
@@ -1401,7 +1556,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     }
                   >
                     <span>
-                      {stageScaleMode === "actual_1_1"
+                      {isOneToOneFullscreen
+                        ? t("stage.oneToOneFullscreenBtn")
+                        : stageScaleMode === "actual_1_1"
                         ? "1:1"
                         : stageScaleMode === "custom"
                         ? `${Math.round(customPhysicalScale * 100)}%`
@@ -1444,6 +1601,44 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           {t("stage.scaleCustomBtn")}
                         </button>
                       </div>
+
+                      {onToggleOneToOneFullscreen && (
+                        <button
+                          type="button"
+                          className={`kr-pro-tile-btn${isOneToOneFullscreen ? " active" : ""}`}
+                          title={
+                            isOneToOneFullscreen
+                              ? t("stage.exitOneToOneFullscreenTitle")
+                              : t("stage.oneToOneFullscreenTitle")
+                          }
+                          onClick={() => {
+                            onToggleOneToOneFullscreen();
+                            setOpenMenu("none");
+                          }}
+                          style={{
+                            width: "100%",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 6,
+                            fontWeight: 600,
+                          }}
+                        >
+                          <svg
+                            width="13"
+                            height="13"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+                          </svg>
+                          <span>{t("stage.oneToOneFullscreenMenuBtn")}</span>
+                        </button>
+                      )}
 
                       <div className="kr-pro-tile-grid-3">
                         {STAGE_CUSTOM_SCALE_PRESETS.map((preset) => {
@@ -1488,6 +1683,22 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }
                             style={{ flex: 1, accentColor: "#6366f1" }}
                           />
+                        </div>
+                      )}
+
+                      {isDesktopTarget && onChangeFitWindowResolution && (
+                        <div className="kr-pro-inline-row">
+                          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                            {t("stage.fitWindowResToggleLabel")}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={!isTargetRunning || switchingDisplayRes}
+                            className={`kr-pro-mini-toggle${fitWindowResolution ? " active" : ""}`}
+                            onClick={handleToggleFitWindowResolution}
+                          >
+                            {fitWindowResolution ? "ON" : "OFF"}
+                          </button>
                         </div>
                       )}
 
@@ -1594,6 +1805,39 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <circle cx="17.5" cy="13.5" r="1" fill="currentColor" />
                   </svg>
                 </span>
+              )}
+
+              {onToggleOneToOneFullscreen && (
+                <button
+                  type="button"
+                  className={`kr-pro-badge-pill${isOneToOneFullscreen ? " accent" : ""}`}
+                  title={
+                    isOneToOneFullscreen
+                      ? t("stage.exitOneToOneFullscreenTitle")
+                      : t("stage.oneToOneFullscreenTitle")
+                  }
+                  aria-label={
+                    isOneToOneFullscreen
+                      ? t("stage.exitOneToOneFullscreenTitle")
+                      : t("stage.oneToOneFullscreenTitle")
+                  }
+                  onClick={onToggleOneToOneFullscreen}
+                  style={{ gap: 4, flexShrink: 0 }}
+                >
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+                  </svg>
+                  <span>{t("stage.oneToOneFullscreenBtn")}</span>
+                </button>
               )}
 
               <button
@@ -1832,6 +2076,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </select>
                         </div>
 
+                        {onChangeFitWindowResolution && (
+                          <div className="kr-pro-inline-row">
+                            <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                              {t("stage.fitWindowResToggleLabel")}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="toggle-fit-window-resolution"
+                              disabled={!isTargetRunning || switchingDisplayRes}
+                              className={`kr-pro-mini-toggle${fitWindowResolution ? " active" : ""}`}
+                              onClick={handleToggleFitWindowResolution}
+                            >
+                              {fitWindowResolution ? "ON" : "OFF"}
+                            </button>
+                          </div>
+                        )}
+
                         {canToggleHostHiDpi && (
                           <div className="kr-pro-inline-row">
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -1973,6 +2234,24 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     )}
                     <div className="kr-pro-tile-grid-2">
+                      {onToggleOneToOneFullscreen && (
+                        <button
+                          type="button"
+                          className={`kr-pro-tile-btn${isOneToOneFullscreen ? " active" : ""}`}
+                          title={
+                            isOneToOneFullscreen
+                              ? t("stage.exitOneToOneFullscreenTitle")
+                              : t("stage.oneToOneFullscreenTitle")
+                          }
+                          onClick={() => {
+                            onToggleOneToOneFullscreen();
+                            setOpenMenu("none");
+                          }}
+                        >
+                          {t("stage.oneToOneFullscreenMenuBtn")}
+                        </button>
+                      )}
+
                       {isDesktopTarget && onToggleHandTool && (
                         <button
                           type="button"
@@ -2033,6 +2312,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           onClick={onToggleCaptureSystemShortcuts}
                         >
                           {t("stage.proSystemKeyGrab")}
+                        </button>
+                      )}
+
+                      {onToggleTrackpadGesturePassthrough && (
+                        <button
+                          type="button"
+                          className={`kr-pro-tile-btn${trackpadGesturePassthrough ? " active" : ""}`}
+                          title={t("stage.proTrackpadPassthroughDesc")}
+                          onClick={onToggleTrackpadGesturePassthrough}
+                        >
+                          {t("stage.proTrackpadPassthrough")}
                         </button>
                       )}
 
@@ -2101,7 +2391,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             type="button"
                             className="kr-pro-chip-btn"
                             onClick={() => {
-                              onSendKeyCombo?.("alt_tab");
+                              onSendKeyCombo?.(isMacTarget ? "cmd+tab" : "alt_tab");
                               setOpenMenu("none");
                             }}
                           >
@@ -2117,6 +2407,70 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           >
                             {t("stage.desktopShowDesktop")}
                           </button>
+                          {isMacTarget && (
+                            <>
+                              <button
+                                type="button"
+                                className="kr-pro-chip-btn"
+                                onClick={() => {
+                                  onSendKeyCombo?.("space_left");
+                                  setOpenMenu("none");
+                                }}
+                              >
+                                {t("stage.macSpaceLeft")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-pro-chip-btn"
+                                onClick={() => {
+                                  onSendKeyCombo?.("mission_control");
+                                  setOpenMenu("none");
+                                }}
+                              >
+                                {t("stage.macMissionControl")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-pro-chip-btn"
+                                onClick={() => {
+                                  onSendKeyCombo?.("space_right");
+                                  setOpenMenu("none");
+                                }}
+                              >
+                                {t("stage.macSpaceRight")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-pro-chip-btn"
+                                onClick={() => {
+                                  onSendKeyCombo?.("app_expose");
+                                  setOpenMenu("none");
+                                }}
+                              >
+                                {t("stage.macAppExpose")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-pro-chip-btn"
+                                onClick={() => {
+                                  onSendKeyCombo?.("launchpad");
+                                  setOpenMenu("none");
+                                }}
+                              >
+                                {t("stage.macLaunchpad")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-pro-chip-btn"
+                                onClick={() => {
+                                  onSendKeyCombo?.("input_source_switch");
+                                  setOpenMenu("none");
+                                }}
+                              >
+                                {t("stage.macInputSource")}
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
                             className="kr-pro-chip-btn"
@@ -2171,6 +2525,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               ))}
                             {onTapVirtualHidKey &&
                               [
+                                ...(isMacTarget ? [{ u: 0xee, l: "Fn" }] : []),
                                 { u: 0x29, l: "Esc" },
                                 { u: 0x2b, l: "Tab" },
                                 { u: 0x4c, l: "Del" },

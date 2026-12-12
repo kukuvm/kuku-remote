@@ -50,6 +50,7 @@ export interface TouchVirtualMouseOverlayProps {
   isLandscapeStage: boolean;
   cssRotated90: boolean;
   pointerSpeed: number;
+  bottomObstaclePx?: number;
   stageWrapRef: RefObject<HTMLDivElement | null>;
   stageBoxRef: RefObject<HTMLDivElement | null>;
   viewportLiveRef: RefObject<ViewportTransform>;
@@ -184,6 +185,7 @@ export function TouchVirtualMouseOverlay({
   isLandscapeStage,
   cssRotated90,
   pointerSpeed,
+  bottomObstaclePx = 0,
   stageWrapRef,
   stageBoxRef,
   viewportLiveRef,
@@ -396,6 +398,12 @@ export function TouchVirtualMouseOverlay({
         bottomBarHeight = isLandscapeStage ? 0 : 8;
       }
     }
+    if (bottomObstaclePx > 0) {
+      bottomBarHeight = Math.max(bottomBarHeight, Math.round(bottomObstaclePx));
+      if (isLandscapeStage) {
+        rightRailWidth = Math.min(rightRailWidth, 12);
+      }
+    }
 
     return {
       wrapWidth,
@@ -407,7 +415,7 @@ export function TouchVirtualMouseOverlay({
       rightRailWidth,
       bottomBarHeight,
     };
-  }, [stageWrapRef, cssRotated90, isLandscapeStage]);
+  }, [stageWrapRef, cssRotated90, isLandscapeStage, bottomObstaclePx]);
 
   const syncDomTransforms = useCallback(() => {
     if (silentDomRef.current) {
@@ -1300,6 +1308,8 @@ export function TouchVirtualMouseOverlay({
     // Capture pointer on the persistent cluster node so morphing into "wheel_cross" at 240ms
     // never unmounts the captured element or drops pointer events mid-hold.
     capturePointerSafe(activeClusterDomRef.current, e.pointerId);
+    const tipNorm = projectCurrentTipNorm();
+    onPointerEvent(heldButtonsMaskRef.current, tipNorm.nx, tipNorm.ny);
     if (wheelGestureRef.current.timerId !== null) {
       window.clearTimeout(wheelGestureRef.current.timerId);
     }
@@ -1346,6 +1356,8 @@ export function TouchVirtualMouseOverlay({
     e.preventDefault();
     if (mode !== "wheel_cross") return;
     capturePointerSafe(activeClusterDomRef.current, e.pointerId);
+    const tipNorm = projectCurrentTipNorm();
+    onPointerEvent(heldButtonsMaskRef.current, tipNorm.nx, tipNorm.ny);
 
     const padEl = crossDomRef.current;
     let localOffX = 0;

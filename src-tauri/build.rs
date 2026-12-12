@@ -106,6 +106,7 @@ fn emit_native_build_version() {
 
 fn compile_macos_capture() {
     println!("cargo:rerun-if-changed=src/macos_capture.m");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let obj = out_dir.join("macos_capture.o");
     let lib = out_dir.join("libkuku_macos_capture.a");

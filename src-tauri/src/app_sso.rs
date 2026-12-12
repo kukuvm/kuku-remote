@@ -1,9 +1,9 @@
 //! Control-Center Unified Browser SSO & OAuth Handoff (`docs/18-CONTROL-CENTER-UNIFIED-APP-SSO-ARCHITECTURE.md`).
 //!
-//! Launches `https://control-remote.kukuvm.com/sso?ticket=...` in the system browser so the user
-//! can reuse an existing Control Center web session in 1 click or sign in via OAuth (GitHub /
-//! Linux.do / Google / OIDC), simultaneously logging into `control-remote` and returning a
-//! PKCE-verified `CloudLoginResponse` to `KuKu Remote` with zero tokens ever exposed in URLs.
+//! Generates a PKCE-bound 6-character pairing challenge for `https://control-remote.kukuvm.com/sso?ticket=...`
+//! and displays the pairing card directly in-app (launching the system browser only when the user
+//! explicitly clicks "Open Auth Page"), allowing 1-click session reuse or OAuth sign-in (GitHub /
+//! Linux.do / Google / OIDC) with zero tokens ever exposed in URLs.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -224,8 +224,6 @@ pub async fn start_app_sso_flow(
     let start_res = CloudClient::new(&control_origin)
         .app_sso_start(&req)
         .await?;
-
-    crate::commands::open_platform_external_url(app, &start_res.authorize_url)?;
 
     let view = AppSsoChallengeView {
         ticket_id: start_res.ticket_id.clone(),

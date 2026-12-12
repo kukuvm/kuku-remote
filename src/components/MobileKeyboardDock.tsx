@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
+import type { MobileImeShortcutBarMode } from "../utils/stageViewportPreferences";
 
 interface MobileKeyboardDockProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   open: boolean;
   isMacTarget: boolean;
   cssRotated90?: boolean;
+  imeShortcutBarMode?: MobileImeShortcutBarMode;
+  isLandscape?: boolean;
   keyboardInsetPx: number;
   softKeyboardVisible?: boolean;
   stickyModifiers: number;
@@ -295,6 +298,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     open,
     isMacTarget,
     cssRotated90 = false,
+    imeShortcutBarMode = "landscape_auto",
+    isLandscape = false,
     keyboardInsetPx,
     softKeyboardVisible = false,
     stickyModifiers,
@@ -306,7 +311,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     onClose,
   } = props;
 
-  const [tab, setTab] = useState<"ime" | "pc">("ime");
+  const [tab, setTab] = useState<"ime" | "shortcuts" | "pc">("ime");
   const [pcPage, setPcPage] = useState<0 | 1>(0);
   const [comboMode, setComboMode] = useState(false);
   const [imeFnExpanded, setImeFnExpanded] = useState(false);
@@ -314,6 +319,11 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const [measuredVvInsetPx, setMeasuredVvInsetPx] = useState(0);
   const [isWideTabletDeck, setIsWideTabletDeck] = useState(false);
   const [isCompactLandscapeDeck, setIsCompactLandscapeDeck] = useState(false);
+
+  const effectiveLandscape = Boolean(isLandscape || isCompactLandscapeDeck);
+  const showInlineImeShortcuts =
+    imeShortcutBarMode === "always" ||
+    (imeShortcutBarMode !== "never" && !effectiveLandscape);
 
   const dockRootRef = useRef<HTMLDivElement | null>(null);
   const imeRef = useRef<HTMLTextAreaElement | null>(null);
@@ -425,6 +435,15 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       // ignore on older WebViews
     }
   }, []);
+
+  useEffect(() => {
+    if (showInlineImeShortcuts && tab === "shortcuts") {
+      setTab("ime");
+    }
+    if (!showInlineImeShortcuts && imeFnExpanded) {
+      setImeFnExpanded(false);
+    }
+  }, [showInlineImeShortcuts, tab, imeFnExpanded]);
 
   useEffect(() => {
     if (!open) {
@@ -539,7 +558,18 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       if (obstacleRaf) window.cancelAnimationFrame(obstacleRaf);
       ro?.disconnect();
     };
-  }, [open, tab, effectiveKeyboardInsetPx, pcPage, imeFnExpanded, isWideTabletDeck, cssRotated90, onObstaclePxChange]);
+  }, [
+    open,
+    tab,
+    showInlineImeShortcuts,
+    effectiveLandscape,
+    effectiveKeyboardInsetPx,
+    pcPage,
+    imeFnExpanded,
+    isWideTabletDeck,
+    cssRotated90,
+    onObstaclePxChange,
+  ]);
 
   if (!open) return null;
 
@@ -799,12 +829,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           tab === "ime" && effectiveKeyboardInsetPx > 0 && !cssRotated90
             ? `${effectiveKeyboardInsetPx}px`
             : 0,
-        maxHeight: isCompactLandscapeDeck
-          ? tab === "ime"
-            ? "42dvh"
-            : "62dvh"
-          : undefined,
-        overflowY: isCompactLandscapeDeck ? "auto" : undefined,
+        maxHeight: isCompactLandscapeDeck && tab !== "ime" ? "62vh" : undefined,
+        overflowY: isCompactLandscapeDeck && tab !== "ime" ? "auto" : undefined,
         zIndex: 32,
         paddingLeft: "max(var(--kr-stage-safe-left, var(--kuku-safe-left, 0px)), env(safe-area-inset-left, 0px))",
         paddingRight: "max(var(--kr-stage-safe-right, var(--kuku-safe-right, 0px)), env(safe-area-inset-right, 0px))",
@@ -818,9 +844,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       {/* Hidden Direct-Streaming OS IME Capture Surface (anchored near top so iOS WKWebView never scrolls) */}
       <textarea
         ref={imeRef}
+        rows={1}
         aria-label="Direct IME Input"
         inputMode="text"
-        enterKeyHint="send"
+        enterKeyHint="enter"
         autoCapitalize="none"
         autoCorrect="off"
         autoComplete="off"
@@ -941,177 +968,222 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         }}
       />
 
-      {/* Translucent Header Switcher: IME | PC Keyboard | Close */}
-      <div className="kr-kuku-kbd-header">
-        <div className="kr-kuku-kbd-tabs">
-          <button
-            type="button"
-            className={`kr-kuku-kbd-tab ${tab === "ime" ? "active" : ""}`}
-            onPointerDown={(e) => {
-              if (tab === "ime") e.preventDefault();
-            }}
-            onClick={() => {
-              setTab("ime");
-              focusHiddenIme();
-            }}
+      {/* Translucent Header Switcher: IME | (Shortcuts) | PC Keyboard | Close */}
+      {(() => {
+        const isUltraCompactImeHeader =
+          effectiveLandscape && tab === "ime" && !showInlineImeShortcuts;
+        const compactTabStyle: React.CSSProperties | undefined = isUltraCompactImeHeader
+          ? { height: 28, fontSize: 12.5 }
+          : undefined;
+        return (
+          <div
+            className="kr-kuku-kbd-header"
+            style={
+              isUltraCompactImeHeader
+                ? {
+                    height: 28,
+                    minHeight: 28,
+                    borderBottom: imeActive ? "none" : undefined,
+                  }
+                : undefined
+            }
           >
-            {t("kuku.imeTab")}
-          </button>
-          <button
-            type="button"
-            className={`kr-kuku-kbd-tab ${tab === "pc" ? "active" : ""}`}
-            onClick={() => {
-              setTab("pc");
-              imeRef.current?.blur();
-            }}
-          >
-            {t("kuku.pcKbdTab")}
-          </button>
-        </div>
-        <button
-          type="button"
-          aria-label="Close Keyboard"
-          className="kr-kuku-kbd-close"
-          onClick={() => {
-            stopKeyRepeat();
-            releaseAllHeldModifiers();
-            imeRef.current?.blur();
-            onClose();
-          }}
-        >
-          ✕
-        </button>
-      </div>
+            <div
+              className="kr-kuku-kbd-tabs"
+              style={!showInlineImeShortcuts ? { gap: 20 } : undefined}
+            >
+              <button
+                type="button"
+                className={`kr-kuku-kbd-tab ${tab === "ime" ? "active" : ""}`}
+                style={compactTabStyle}
+                onPointerDown={(e) => {
+                  if (tab === "ime") e.preventDefault();
+                }}
+                onClick={() => {
+                  setTab("ime");
+                  focusHiddenIme();
+                }}
+              >
+                {t("kuku.imeTab")}
+              </button>
+              {!showInlineImeShortcuts && (
+                <button
+                  type="button"
+                  className={`kr-kuku-kbd-tab ${tab === "shortcuts" ? "active" : ""}`}
+                  style={compactTabStyle}
+                  onClick={() => {
+                    stopKeyRepeat();
+                    setTab("shortcuts");
+                    imeRef.current?.blur();
+                  }}
+                >
+                  {t("kuku.shortcutsTab")}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`kr-kuku-kbd-tab ${tab === "pc" ? "active" : ""}`}
+                style={compactTabStyle}
+                onClick={() => {
+                  stopKeyRepeat();
+                  setTab("pc");
+                  imeRef.current?.blur();
+                }}
+              >
+                {t("kuku.pcKbdTab")}
+              </button>
+            </div>
+            <button
+              type="button"
+              aria-label="Close Keyboard"
+              className="kr-kuku-kbd-close"
+              style={isUltraCompactImeHeader ? { width: 22, height: 22, fontSize: 11 } : undefined}
+              onClick={() => {
+                stopKeyRepeat();
+                releaseAllHeldModifiers();
+                imeRef.current?.blur();
+                onClose();
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Mode 1: Zero-Overflow Non-Blurring Quick Desktop Rail + Fn Drawer above System Soft Keyboard */}
       {tab === "ime" && (
         <>
-          {imeFnExpanded && (
-            <div
-              role="group"
-              aria-label="Function Keys F1 to F12"
-              style={{
-                display: "grid",
-                gridTemplateColumns: isWideTabletDeck
-                  ? "repeat(15, minmax(0, 1fr))"
-                  : "repeat(5, minmax(0, 1fr))",
-                gap: 4,
-                padding: "5px 6px 2px",
-              }}
-              onPointerDown={(e) => e.stopPropagation()}
-            >
-              {FUNCTION_KEYS_F1_F12.map((fnKey) => (
+          {showInlineImeShortcuts && (
+            <>
+              {imeFnExpanded && (
+                <div
+                  role="group"
+                  aria-label="Function Keys F1 to F12"
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: isWideTabletDeck
+                      ? "repeat(15, minmax(0, 1fr))"
+                      : "repeat(5, minmax(0, 1fr))",
+                    gap: 4,
+                    padding: "5px 6px 2px",
+                  }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  {FUNCTION_KEYS_F1_F12.map((fnKey) => (
+                    <button
+                      key={fnKey.usage}
+                      type="button"
+                      style={quickBarBtnBaseStyle}
+                      {...bindRepeatablePointerHandlers(fnKey)}
+                    >
+                      {fnKey.main}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    style={quickBarBtnBaseStyle}
+                    {...bindRepeatablePointerHandlers({ main: "Del", usage: 0x4c, repeatable: true })}
+                  >
+                    Del
+                  </button>
+                  <button
+                    type="button"
+                    style={quickBarBtnBaseStyle}
+                    {...bindRepeatablePointerHandlers({ main: "Home", usage: 0x4a })}
+                  >
+                    Home
+                  </button>
+                  <button
+                    type="button"
+                    style={quickBarBtnBaseStyle}
+                    {...bindRepeatablePointerHandlers({ main: "End", usage: 0x4d })}
+                  >
+                    End
+                  </button>
+                </div>
+              )}
+
+              <div
+                role="toolbar"
+                aria-label="Desktop Quick Keys"
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(11, minmax(0, 1fr))",
+                  gap: 4,
+                  padding: "5px 6px",
+                }}
+                onPointerDown={(e) => {
+                  // Keep hidden `<textarea>` focused so tapping quick keys never collapses iOS soft keyboard!
+                  e.stopPropagation();
+                }}
+              >
                 <button
-                  key={fnKey.usage}
                   type="button"
                   style={quickBarBtnBaseStyle}
-                  {...bindRepeatablePointerHandlers(fnKey)}
+                  {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
                 >
-                  {fnKey.main}
+                  Esc
                 </button>
-              ))}
-              <button
-                type="button"
-                style={quickBarBtnBaseStyle}
-                {...bindRepeatablePointerHandlers({ main: "Del", usage: 0x4c, repeatable: true })}
-              >
-                Del
-              </button>
-              <button
-                type="button"
-                style={quickBarBtnBaseStyle}
-                {...bindRepeatablePointerHandlers({ main: "Home", usage: 0x4a })}
-              >
-                Home
-              </button>
-              <button
-                type="button"
-                style={quickBarBtnBaseStyle}
-                {...bindRepeatablePointerHandlers({ main: "End", usage: 0x4d })}
-              >
-                End
-              </button>
-            </div>
-          )}
-
-          <div
-            role="toolbar"
-            aria-label="Desktop Quick Keys"
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(11, minmax(0, 1fr))",
-              gap: 4,
-              padding: "5px 6px",
-            }}
-            onPointerDown={(e) => {
-              // Keep hidden `<textarea>` focused so tapping quick keys never collapses iOS soft keyboard!
-              e.stopPropagation();
-            }}
-          >
-            <button
-              type="button"
-              style={quickBarBtnBaseStyle}
-              {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
-            >
-              Esc
-            </button>
-            <button
-              type="button"
-              style={quickBarBtnBaseStyle}
-              {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
-            >
-              Tab
-            </button>
-
-            {[
-              { bit: MOD_BIT_CTRL, label: "Ctrl" },
-              { bit: MOD_BIT_ALT, label: isMacTarget ? "Opt" : "Alt" },
-              { bit: MOD_BIT_META, label: isMacTarget ? "⌘" : "Win" },
-              { bit: MOD_BIT_SHIFT, label: "Shift" },
-            ].map((mod) => {
-              const active = (activeVisualModMask & mod.bit) !== 0;
-              return (
                 <button
-                  key={mod.bit}
                   type="button"
-                  aria-pressed={active}
-                  style={active ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                  style={quickBarBtnBaseStyle}
+                  {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
+                >
+                  Tab
+                </button>
+
+                {[
+                  { bit: MOD_BIT_CTRL, label: "Ctrl" },
+                  { bit: MOD_BIT_ALT, label: isMacTarget ? "Opt" : "Alt" },
+                  { bit: MOD_BIT_META, label: isMacTarget ? "⌘" : "Win" },
+                  { bit: MOD_BIT_SHIFT, label: "Shift" },
+                ].map((mod) => {
+                  const active = (activeVisualModMask & mod.bit) !== 0;
+                  return (
+                    <button
+                      key={mod.bit}
+                      type="button"
+                      aria-pressed={active}
+                      style={active ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        toggleImeQuickModifier(mod.bit);
+                      }}
+                    >
+                      {mod.label}
+                    </button>
+                  );
+                })}
+
+                {ARROW_KEYS_CLUSTER.map((arrow) => (
+                  <button
+                    key={arrow.usage}
+                    type="button"
+                    style={quickBarBtnBaseStyle}
+                    {...bindRepeatablePointerHandlers(arrow)}
+                  >
+                    {arrow.main}
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  aria-expanded={imeFnExpanded}
+                  style={imeFnExpanded ? quickBarModActiveStyle : quickBarBtnBaseStyle}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     e.preventDefault();
-                    toggleImeQuickModifier(mod.bit);
+                    triggerHapticSafe("light");
+                    setImeFnExpanded((prev) => !prev);
                   }}
                 >
-                  {mod.label}
+                  Fn
                 </button>
-              );
-            })}
-
-            {ARROW_KEYS_CLUSTER.map((arrow) => (
-              <button
-                key={arrow.usage}
-                type="button"
-                style={quickBarBtnBaseStyle}
-                {...bindRepeatablePointerHandlers(arrow)}
-              >
-                {arrow.main}
-              </button>
-            ))}
-
-            <button
-              type="button"
-              aria-expanded={imeFnExpanded}
-              style={imeFnExpanded ? quickBarModActiveStyle : quickBarBtnBaseStyle}
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                triggerHapticSafe("light");
-                setImeFnExpanded((prev) => !prev);
-              }}
-            >
-              Fn
-            </button>
-          </div>
+              </div>
+            </>
+          )}
 
           {!imeActive && (
             <button
@@ -1124,6 +1196,178 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           )}
         </>
       )}
+
+      {/* Mode 1B: Dedicated Compact Shortcuts Panel when Inline IME Shortcut Bar is Hidden */}
+      {tab === "shortcuts" && !showInlineImeShortcuts && (() => {
+        const primaryModBit = isMacTarget ? MOD_BIT_META : MOD_BIT_CTRL;
+        const primaryPrefix = isMacTarget ? "⌘+" : "Ctrl+";
+        const scBtnStyle: React.CSSProperties = {
+          ...quickBarBtnBaseStyle,
+          height: effectiveLandscape ? 28 : 32,
+          fontSize: effectiveLandscape ? 11.5 : 11,
+        };
+        const scModActiveStyle: React.CSSProperties = {
+          ...quickBarModActiveStyle,
+          height: effectiveLandscape ? 28 : 32,
+          fontSize: effectiveLandscape ? 11.5 : 11,
+        };
+        const commonCombos: Array<{ label: string; usage: number; modBit: number }> = [
+          { label: `${primaryPrefix}C`, usage: 0x06, modBit: primaryModBit },
+          { label: `${primaryPrefix}V`, usage: 0x19, modBit: primaryModBit },
+          { label: `${primaryPrefix}X`, usage: 0x1b, modBit: primaryModBit },
+          { label: `${primaryPrefix}Z`, usage: 0x1d, modBit: primaryModBit },
+          { label: `${primaryPrefix}A`, usage: 0x04, modBit: primaryModBit },
+          { label: `${primaryPrefix}S`, usage: 0x16, modBit: primaryModBit },
+          { label: "Alt+Tab", usage: 0x2b, modBit: MOD_BIT_ALT },
+        ];
+        const navKeys: PcKeyDef[] = [
+          { main: "Home", usage: 0x4a },
+          { main: "End", usage: 0x4d },
+          { main: "PgUp", usage: 0x4b, repeatable: true },
+          { main: "PgDn", usage: 0x4e, repeatable: true },
+          ...ARROW_KEYS_CLUSTER,
+        ];
+        return (
+          <div
+            role="region"
+            aria-label={t("kuku.shortcutsTab")}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: effectiveLandscape ? 4 : 6,
+              padding: effectiveLandscape ? "5px 8px 6px" : "8px 8px 10px",
+            }}
+          >
+            {/* Row 1: Modifiers (Ctrl, Alt/Opt, Win/Cmd, Shift) + Esc, Tab, Del, Backspace */}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(8, minmax(0, 1fr))",
+                gap: 4,
+              }}
+            >
+              {[
+                { bit: MOD_BIT_CTRL, label: "Ctrl" },
+                { bit: MOD_BIT_ALT, label: isMacTarget ? "Opt" : "Alt" },
+                { bit: MOD_BIT_META, label: isMacTarget ? "⌘" : "Win" },
+                { bit: MOD_BIT_SHIFT, label: "Shift" },
+              ].map((mod) => {
+                const active = (activeVisualModMask & mod.bit) !== 0;
+                return (
+                  <button
+                    key={mod.bit}
+                    type="button"
+                    aria-pressed={active}
+                    style={active ? scModActiveStyle : scBtnStyle}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      toggleImeQuickModifier(mod.bit);
+                    }}
+                  >
+                    {mod.label}
+                  </button>
+                );
+              })}
+              {[
+                { main: "Esc", usage: 0x29 },
+                { main: "Tab", usage: 0x2b, repeatable: true },
+                { main: "Del", usage: 0x4c, repeatable: true },
+                { main: "⌫", usage: 0x2a, repeatable: true },
+              ].map((key) => (
+                <button
+                  key={key.usage}
+                  type="button"
+                  style={scBtnStyle}
+                  {...bindRepeatablePointerHandlers(key)}
+                >
+                  {key.main}
+                </button>
+              ))}
+            </div>
+
+            {/* Row 2: Common One-Tap Chords + Enter */}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(8, minmax(0, 1fr))",
+                gap: 4,
+              }}
+            >
+              {commonCombos.map((combo) => (
+                <button
+                  key={combo.label}
+                  type="button"
+                  style={scBtnStyle}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    stopKeyRepeat();
+                    triggerHapticSafe("light");
+                    onTapHidKey(combo.usage, combo.modBit);
+                  }}
+                >
+                  {combo.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                style={scBtnStyle}
+                {...bindRepeatablePointerHandlers({ main: "Enter", usage: 0x28 })}
+              >
+                Enter
+              </button>
+            </div>
+
+            {/* Row 3: Navigation Strip (Home, End, PgUp, PgDn, Arrows) */}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(8, minmax(0, 1fr))",
+                gap: 4,
+              }}
+            >
+              {navKeys.map((nav) => (
+                <button
+                  key={nav.usage}
+                  type="button"
+                  style={scBtnStyle}
+                  {...bindRepeatablePointerHandlers(nav)}
+                >
+                  {nav.main}
+                </button>
+              ))}
+            </div>
+
+            {/* Compact Function Row (F1..F12) */}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns:
+                  effectiveLandscape || isWideTabletDeck
+                    ? "repeat(12, minmax(0, 1fr))"
+                    : "repeat(6, minmax(0, 1fr))",
+                gap: 4,
+              }}
+            >
+              {FUNCTION_KEYS_F1_F12.map((fnKey) => (
+                <button
+                  key={fnKey.usage}
+                  type="button"
+                  style={{
+                    ...scBtnStyle,
+                    height: effectiveLandscape ? 26 : 28,
+                    fontSize: 11,
+                  }}
+                  {...bindRepeatablePointerHandlers(fnKey)}
+                >
+                  {fnKey.main}
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Mode 2: Translucent Desktop PC Keyboard (Full Single-View on iPad >= 700px, 2-Page Swipable on Phone) */}
       {tab === "pc" && (

@@ -2,6 +2,7 @@ package com.kukuvm.remote
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Build
@@ -363,7 +364,32 @@ object KukuWindowInsetsBridge {
         }
         activity.runOnUiThread {
             runCatching {
-                if (activity.requestedOrientation != targetRequested) {
+                val cfg = activity.resources.configuration
+                val isPhone = cfg.smallestScreenWidthDp < 600
+                val currentlyLandscape =
+                    cfg.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+                        activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                if (normalized == "auto" && isPhone && currentlyLandscape) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                    activity.window.decorView.postDelayed({
+                        runCatching {
+                            if (!activity.isFinishing &&
+                                !activity.isDestroyed &&
+                                activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                            ) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                attachedWebView?.let { wv ->
+                                    if (wv.isAttachedToWindow) {
+                                        if (immersiveActive) {
+                                            applyImmersiveStateOnUiThread(activity, true)
+                                        }
+                                        refreshInsets(wv)
+                                    }
+                                }
+                            }
+                        }
+                    }, 220L)
+                } else if (activity.requestedOrientation != targetRequested) {
                     activity.requestedOrientation = targetRequested
                 }
                 if (immersiveActive) {

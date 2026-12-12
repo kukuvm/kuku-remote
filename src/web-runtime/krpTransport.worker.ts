@@ -169,6 +169,7 @@ interface WorkerHostSession {
   qosFecActive: boolean;
   qosQualityTier: number;
   qosSessionState: string;
+  hasExplicitQuality: boolean;
   terminals: Map<number, TerminalRingState>;
   closed: boolean;
 }
@@ -518,6 +519,23 @@ function flushPendingVideoReorder(
     sess.videoReorderTimer = null;
   }
   while (sess.pendingVideoReorder.size > 0) {
+    // Keyframe fast-forward: if a newer IDR keyframe is already queued across striped lanes,
+    // skip stale missing/queued P-frames prior to that IDR immediately for zero burst lag!
+    let newestKeySeq: number | null = null;
+    for (const [k, item] of sess.pendingVideoReorder.entries()) {
+      if (item.keyframe && k > sess.expectedVideoSeq && (newestKeySeq === null || k > newestKeySeq)) {
+        newestKeySeq = k;
+      }
+    }
+    if (newestKeySeq !== null) {
+      for (const k of Array.from(sess.pendingVideoReorder.keys())) {
+        if (k < newestKeySeq) {
+          sess.pendingVideoReorder.delete(k);
+        }
+      }
+      sess.expectedVideoSeq = newestKeySeq;
+    }
+
     const exact = sess.pendingVideoReorder.get(sess.expectedVideoSeq);
     if (exact) {
       sess.pendingVideoReorder.delete(sess.expectedVideoSeq);
@@ -1303,6 +1321,7 @@ async function connectKrpSessionOverWire(
             qosFecActive: false,
             qosQualityTier: 0,
             qosSessionState: "connected",
+            hasExplicitQuality: false,
             terminals: new Map(),
             closed: false,
           };
@@ -1557,8 +1576,13 @@ async function dispatchWorkerRpc(
       if (preferH264) acceptedCodecs.push("H264AnnexB");
       acceptedCodecs.push("ZlibRgb565Delta", "ZlibRgb565", "ZlibRgba", "RawRgba");
       sess.streamSubscribed = true;
-      // Pre-tune cross-network high-RTT encoder budget BEFORE `subscribe_stream` emits a huge 500 KB IDR
-      if (sess.viaRelay && (sess.rttMs >= 150 || sess.wireTransportMode !== "wss")) {
+      // Pre-tune fallback HTTP long-poll or severely degraded relay links BEFORE `subscribe_stream`
+      // emits a huge IDR, without clobbering viewer-screen-aware 2K/4K `set_stream_quality` on healthy WSS/H2 relays.
+      const subSeverelyDegraded =
+        sess.wireTransportMode === "http_poll" ||
+        (sess.qosSessionState === "degraded" &&
+          (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120));
+      if (sess.viaRelay && !sess.hasExplicitQuality && subSeverelyDegraded) {
         const isPoll = sess.wireTransportMode === "http_poll";
         sendSealedJson(wasm, sess, {
           method: "set_stream_quality",
@@ -1624,8 +1648,15 @@ async function dispatchWorkerRpc(
 
     case "set_stream_quality": {
       const sess = requireSession(String(params.hostId ?? ""));
+      sess.hasExplicitQuality = true;
       const preset = String(params.preset ?? "auto");
-      const userLockedHigh = preset === "original" || preset === "ultra";
+      const userLockedHigh =
+        preset === "original" ||
+        preset === "ultra" ||
+        preset === "4k" ||
+        preset === "2k" ||
+        preset === "qhd" ||
+        preset === "uhd";
       let effMaxFps =
         params.maxFps != null ? Number(params.maxFps) : null;
       let effMaxHeight =
@@ -1634,18 +1665,41 @@ async function dispatchWorkerRpc(
         params.bitrateKbps != null ? Number(params.bitrateKbps) : null;
       let effDynamicFps =
         typeof params.dynamicFps === "boolean" ? params.dynamicFps : undefined;
+      const requestedHiRes =
+        userLockedHigh ||
+        (effMaxHeight != null && (effMaxHeight >= 1440 || effMaxHeight === 0));
+      const severelyDegraded =
+        sess.qosSessionState === "degraded" &&
+        (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120);
 
       if (sess.viaRelay && !userLockedHigh && effBitrate == null) {
         if (sess.wireTransportMode === "http_poll") {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 24) : 24;
-          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, 900) : 900;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 900) : 900;
           effBitrate = 1600;
           effDynamicFps = true;
+        } else if (severelyDegraded) {
+          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
+          const capH = requestedHiRes || preset === "balanced" ? 1080 : 900;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, capH) : capH;
+          effBitrate = requestedHiRes ? 3200 : preset === "balanced" ? 2600 : 2000;
+          effDynamicFps = true;
+        } else if (requestedHiRes) {
+          // Preserve requested >=1440p (`2K` / `4K` / `Original`) resolution & host BWE bitrate curve
+          // on steady relays even when baseline geographic `rttMs >= 80`.
+          if (sess.rttMs >= 180 || sess.wireTransportMode !== "wss") {
+            effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
+          } else if (sess.rttMs >= 110) {
+            effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 45) : 45;
+          }
+          effDynamicFps = effDynamicFps ?? true;
         } else if (sess.rttMs >= 180 || sess.wireTransportMode !== "wss") {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
-          const capH = preset === "balanced" ? 1080 : 900;
+          const capH = preset === "balanced" || effMaxHeight === 1080 ? 1080 : 900;
           effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, capH) : capH;
-          effBitrate = preset === "balanced" ? 2600 : 2000;
+          effBitrate = capH >= 1080 ? 2800 : 2000;
           effDynamicFps = true;
         } else if (sess.rttMs >= 80) {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 45) : 45;

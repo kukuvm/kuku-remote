@@ -221,6 +221,7 @@ pub fn get_build_flavor_info(state: State<'_, RemoteAppState>) -> BuildFlavorInf
         os_platform: current_os_label().to_owned(),
         policy,
         is_community_build: crate::ota_updater::is_community_build(),
+        supports_trackpad_gestures: true,
     }
 }
 
@@ -1794,6 +1795,9 @@ fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
         }
     #[cfg(feature = "role-agent")]
     {
+        if state.agent_backend.is_lan_only_mode() {
+            return;
+        }
         let standby_active = state
             .standby_sh_config
             .read()
@@ -2473,36 +2477,12 @@ async fn scan_lan_hosts_inner(
     timeout_ms: Option<u64>,
     state: State<'_, RemoteAppState>,
 ) -> Result<Vec<kuku_remote::DiscoveredPeer>, String> {
-    let my_hint = state
-        .account
-        .read()
-        .ok()
-        .and_then(|a| a.lease.as_ref().map(|l| kuku_proto::account_hint_for_user(&l.user_id)))
-        .or_else(|| {
-            state
-                .standby_sh_config
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-                .or_else(|| load_standby_self_hosted(&state.data_dir))
-                .and_then(|cfg| {
-                    let k = cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                    if k.is_empty() {
-                        None
-                    } else {
-                        Some(kuku_proto::account_hint_for_user(&kuku_proto::private_node_scope_id(Some(k))))
-                    }
-                })
-        });
     let peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, timeout_ms.unwrap_or(600)).await;
-    // Never return this device itself, and enforce same-account / same-private-key filter on LAN discovery.
+    // Return all discovered LAN KRP hosts (excluding self) so devices on the same LAN using
+    // Manual Approval or a different account are always visible and connectable.
     Ok(peers
         .into_iter()
         .filter(|p| p.beacon.host_id != state.device_id)
-        .filter(|p| match (&my_hint, &p.beacon.account_id_hint) {
-            (Some(mine), Some(peer_hint)) => mine == peer_hint,
-            _ => p.beacon.requires_pin,
-        })
         .collect())
 }
 
@@ -2526,6 +2506,86 @@ fn format_host_port(raw_addr: &str, default_port: u16) -> String {
     } else {
         format!("{trimmed}:{default_port}")
     }
+}
+
+fn extract_non_ip_hostname_and_port(clean_addr: &str) -> Option<(String, u16)> {
+    let trimmed = clean_addr.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('[')
+        || trimmed.parse::<std::net::SocketAddr>().is_ok()
+    {
+        return None;
+    }
+    let (raw_host, port) = match trimmed.rsplit_once(':') {
+        Some((h, p)) => (
+            h.trim(),
+            p.trim()
+                .parse::<u16>()
+                .unwrap_or(kuku_proto::DEFAULT_KRP_PORT),
+        ),
+        None => (trimmed, kuku_proto::DEFAULT_KRP_PORT),
+    };
+    let host_no_dot = raw_host.trim_end_matches('.');
+    if host_no_dot.is_empty()
+        || host_no_dot.eq_ignore_ascii_case("localhost")
+        || host_no_dot.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some((host_no_dot.to_owned(), port))
+}
+
+fn strip_local_mdns_suffix(host: &str) -> &str {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.len() > 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".local") {
+        &trimmed[..trimmed.len() - 6]
+    } else {
+        trimmed
+    }
+}
+
+fn lan_peer_matches_hostname(peer: &kuku_remote::DiscoveredPeer, bare_hostname: &str) -> bool {
+    let needle = strip_local_mdns_suffix(bare_hostname);
+    if needle.is_empty() {
+        return false;
+    }
+    if peer.beacon.host_id.trim().eq_ignore_ascii_case(needle) {
+        return true;
+    }
+    let raw_name = peer.beacon.host_name.trim();
+    if raw_name.eq_ignore_ascii_case(needle) {
+        return true;
+    }
+    let base_name = raw_name
+        .split(" (")
+        .next()
+        .unwrap_or(raw_name)
+        .trim();
+    if strip_local_mdns_suffix(base_name).eq_ignore_ascii_case(needle) {
+        return true;
+    }
+    let slug_of = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_whitespace() { '-' } else { c })
+            .collect()
+    };
+    let peer_slug = slug_of(strip_local_mdns_suffix(base_name));
+    let needle_slug = slug_of(needle);
+    !peer_slug.is_empty() && peer_slug.eq_ignore_ascii_case(&needle_slug)
+}
+
+fn should_skip_hostname_fallback_on_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains("HOST_KEY_CHANGED")
+        || lower.contains("kicked_by_host_user")
+        || lower.contains("self_connection_forbidden")
+        || lower.contains("agent_shield_paused")
+        || lower.contains("lan_only_mode")
+        || err.contains("安全码")
+        || err.contains("密码")
+        || err.contains("拒绝了")
+        || err.contains("已取消")
+        || err.contains("锁定")
 }
 
 #[tauri::command]
@@ -2618,18 +2678,83 @@ async fn connect_remote_host_inner(
     });
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
-    let connect_res = kuku_remote::with_auto_reconnect_connect(
+    let mut effective_addr = clean_addr.clone();
+    let mut connect_res = kuku_remote::with_auto_reconnect_connect(
         is_auto,
         KrpRemoteClient::connect_with_account(
             &clean_addr,
             &local_client_name,
             current_os_label(),
             clean_pin.clone(),
-            token_opt,
-            uid_opt,
+            token_opt.clone(),
+            uid_opt.clone(),
         ),
     )
     .await;
+    if let Err(ref initial_err) = connect_res
+        && !should_skip_hostname_fallback_on_error(initial_err)
+        && let Some((host_part, port)) = extract_non_ip_hostname_and_port(&clean_addr)
+    {
+        let bare_hostname = strip_local_mdns_suffix(&host_part).to_owned();
+        let mut need_beacon_scan = true;
+        if !host_part.contains('.') && !bare_hostname.is_empty() {
+            let mdns_addr = format!("{bare_hostname}.local:{port}");
+            match kuku_remote::with_auto_reconnect_connect(
+                is_auto,
+                KrpRemoteClient::connect_with_account(
+                    &mdns_addr,
+                    &local_client_name,
+                    current_os_label(),
+                    clean_pin.clone(),
+                    token_opt.clone(),
+                    uid_opt.clone(),
+                ),
+            )
+            .await
+            {
+                Ok(c) => {
+                    effective_addr = mdns_addr;
+                    connect_res = Ok(c);
+                    need_beacon_scan = false;
+                }
+                Err(mdns_err) => {
+                    if should_skip_hostname_fallback_on_error(&mdns_err) {
+                        connect_res = Err(mdns_err);
+                        need_beacon_scan = false;
+                    }
+                }
+            }
+        }
+        if need_beacon_scan && !bare_hostname.is_empty() {
+            let peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 550).await;
+            if let Some(peer) = peers.into_iter().find(|p| {
+                p.beacon.host_id != state.device_id && lan_peer_matches_hostname(p, &bare_hostname)
+            }) {
+                let beacon_addr = format_host_port(&peer.addr, peer.beacon.krp_port);
+                match kuku_remote::with_auto_reconnect_connect(
+                    is_auto,
+                    KrpRemoteClient::connect_with_account(
+                        &beacon_addr,
+                        &local_client_name,
+                        current_os_label(),
+                        clean_pin.clone(),
+                        token_opt,
+                        uid_opt,
+                    ),
+                )
+                .await
+                {
+                    Ok(c) => {
+                        effective_addr = beacon_addr;
+                        connect_res = Ok(c);
+                    }
+                    Err(beacon_err) => {
+                        connect_res = Err(beacon_err);
+                    }
+                }
+            }
+        }
+    }
     if let Some(ref mut raw_pin) = transient_pin {
         kuku_remote::zeroize_string(raw_pin);
     }
@@ -2680,7 +2805,7 @@ async fn connect_remote_host_inner(
 
     let view = build_connected_host_view(
         &client,
-        clean_addr.clone(),
+        effective_addr.clone(),
         client.is_connected(),
         client.transport_kind,
         client.cached_policy(),
@@ -2688,7 +2813,7 @@ async fn connect_remote_host_inner(
 
     state.record_authorized_session_lease(
         &client,
-        Some(clean_addr.clone()),
+        Some(effective_addr.clone()),
         None,
         None,
         clean_pin.as_deref(),
@@ -2708,7 +2833,9 @@ async fn connect_remote_host_inner(
     };
     if remember {
         if let Ok(mut bms) = state.bookmarks.write() {
-            bms.retain(|b| b.host_id != view.host_id && b.addr != clean_addr);
+            bms.retain(|b| {
+                b.host_id != view.host_id && b.addr != clean_addr && b.addr != effective_addr
+            });
             bms.push(SavedHostBookmark {
                 host_id: view.host_id.clone(),
                 host_name: view.host_name.clone(),
@@ -2952,65 +3079,113 @@ pub async fn control_remote_target(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn subscribe_remote_stream(
     host_id: String,
     target_id: String,
     max_fps: Option<u32>,
     prefer_h264: Option<bool>,
     prefer_hevc: Option<bool>,
-    window: tauri::WebviewWindow,
+    dedicated_slot: Option<bool>,
+    window: tauri::Window,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
-    let client = get_client(&state, &host_id)?;
-    state.record_window_stream(window.label(), &host_id);
-    kuku_proto::record_crash_breadcrumb(&format!(
-        "subscribe_stream(platform={}, fps={}, h264={}, hevc={})",
-        client.host_platform,
-        max_fps.unwrap_or(90),
-        prefer_h264.unwrap_or(false),
-        prefer_hevc.unwrap_or(false),
-    ));
-    let codecs = if prefer_hevc.unwrap_or(false) {
-        vec![
-            kuku_proto::VideoFrameCodec::HevcAnnexB,
-            kuku_proto::VideoFrameCodec::H264AnnexB,
-            kuku_proto::VideoFrameCodec::ZlibRgb565,
-            kuku_proto::VideoFrameCodec::ZlibRgba,
-            kuku_proto::VideoFrameCodec::RawRgba,
-        ]
-    } else if prefer_h264.unwrap_or(false) {
-        vec![
-            kuku_proto::VideoFrameCodec::H264AnnexB,
-            kuku_proto::VideoFrameCodec::ZlibRgb565,
-            kuku_proto::VideoFrameCodec::ZlibRgba,
-            kuku_proto::VideoFrameCodec::RawRgba,
-        ]
-    } else {
-        Vec::new()
-    };
-    client
-        .subscribe_stream_with_codecs(&target_id, max_fps.unwrap_or(90), codecs)
-        .await
+    Box::pin(async move {
+        let app = tauri::Manager::app_handle(&window).clone();
+        let client = get_client(&state, &host_id)?;
+        state.record_window_stream(window.label(), &host_id);
+        let binding = state.resolve_or_assign_window_display_slot(
+            &app,
+            window.label(),
+            &host_id,
+            Some(&target_id),
+            dedicated_slot.unwrap_or(false),
+            Some(&client),
+        );
+        if let Ok(mut bt) = binding.bound_target.lock() {
+            *bt = Some(target_id.clone());
+        }
+        kuku_proto::record_crash_breadcrumb(&format!(
+            "subscribe_stream(platform={}, slot={}, fps={}, h264={}, hevc={})",
+            client.host_platform,
+            binding.slot,
+            max_fps.unwrap_or(90),
+            prefer_h264.unwrap_or(false),
+            prefer_hevc.unwrap_or(false),
+        ));
+        let codecs = if prefer_hevc.unwrap_or(false) {
+            vec![
+                kuku_proto::VideoFrameCodec::HevcAnnexB,
+                kuku_proto::VideoFrameCodec::H264AnnexB,
+                kuku_proto::VideoFrameCodec::ZlibRgb565,
+                kuku_proto::VideoFrameCodec::ZlibRgba,
+                kuku_proto::VideoFrameCodec::RawRgba,
+            ]
+        } else if prefer_h264.unwrap_or(false) {
+            vec![
+                kuku_proto::VideoFrameCodec::H264AnnexB,
+                kuku_proto::VideoFrameCodec::ZlibRgb565,
+                kuku_proto::VideoFrameCodec::ZlibRgba,
+                kuku_proto::VideoFrameCodec::RawRgba,
+            ]
+        } else {
+            Vec::new()
+        };
+        let slot_opt = if binding.slot == 0 {
+            None
+        } else {
+            Some(binding.slot)
+        };
+        client
+            .subscribe_stream_for_slot(&target_id, max_fps.unwrap_or(90), codecs, slot_opt)
+            .await
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn unsubscribe_remote_stream(
     host_id: String,
-    window: tauri::WebviewWindow,
+    target_id: Option<String>,
+    dedicated_slot: Option<bool>,
+    window: tauri::Window,
     state: State<'_, RemoteAppState>,
-    app: AppHandle,
 ) -> Result<(), String> {
-    state.clear_window_stream(window.label(), Some(&host_id));
-    if state.has_any_other_window_viewing_host(&app, &host_id, Some(window.label())) {
-        // Another live standalone or main stage window is actively displaying `host_id` —
-        // never pause the remote host's video stream out from under an open viewer!
-        return Ok(());
-    }
-    let Ok(client) = get_client(&state, &host_id) else {
-        return Ok(());
-    };
-    let _ = client.unsubscribe_stream().await;
-    Ok(())
+    Box::pin(async move {
+        let app = tauri::Manager::app_handle(&window).clone();
+        let _ = dedicated_slot;
+        state.clear_window_stream(window.label(), Some(&host_id));
+        let taken_slot = state.take_window_display_slot(&app, window.label(), &host_id);
+        let Ok(client) = get_client(&state, &host_id) else {
+            return Ok(());
+        };
+        if let Some((binding, other_holds_slot0)) = taken_slot {
+            if binding.slot >= 1 {
+                let bound_tid = target_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| binding.bound_target.lock().ok().and_then(|g| g.clone()));
+                if let Some(ref tid) = bound_tid {
+                    let _ = client.release_target_slot(tid);
+                }
+                let _ = client.unsubscribe_stream_slot(binding.slot).await;
+                return Ok(());
+            }
+            if other_holds_slot0 {
+                return Ok(());
+            }
+            let _ = client.unsubscribe_stream().await;
+            return Ok(());
+        }
+        if state.has_any_other_window_viewing_host(&app, &host_id, Some(window.label())) {
+            // Another live standalone or main stage window is actively displaying `host_id` —
+            // never pause the remote host's video stream out from under an open viewer!
+            return Ok(());
+        }
+        let _ = client.unsubscribe_stream().await;
+        Ok(())
+    })
+    .await
 }
 
 /// Session-scoped toggle ("使用安全中转连接"): switches an active session onto Official Cloud Relay
@@ -3149,7 +3324,7 @@ pub(crate) fn compute_local_nic_hash_uncached() -> u64 {
 
 fn compute_local_nic_hash_cached() -> u64 {
     if let Ok(g) = nic_hash_cache().lock()
-        && g.0.elapsed() < std::time::Duration::from_millis(1500)
+        && g.0.elapsed() < std::time::Duration::from_millis(10_000)
         && g.1 != 0
     {
         return g.1;
@@ -4223,10 +4398,35 @@ pub fn send_remote_wheel(
     line_units: bool,
     dx: f32,
     dy: f32,
+    phase_flags: Option<u8>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
-    client.send_wheel_scroll(line_units, dx, dy)
+    client.send_wheel_scroll_with_phase(line_units, dx, dy, phase_flags.unwrap_or(0))
+}
+
+#[tauri::command]
+pub fn send_remote_trackpad_gesture(
+    host_id: String,
+    kind: String,
+    phase: Option<String>,
+    value: Option<f32>,
+    aux_value: Option<f32>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let parsed_kind = kuku_proto::TrackpadGestureKind::from_str_name(&kind)
+        .ok_or_else(|| format!("unsupported trackpad gesture kind '{kind}'"))?;
+    let parsed_phase = phase
+        .as_deref()
+        .and_then(kuku_proto::TrackpadGesturePhase::from_str_name)
+        .unwrap_or(kuku_proto::TrackpadGesturePhase::None);
+    let client = get_client(&state, &host_id)?;
+    client.send_trackpad_gesture(
+        parsed_kind,
+        parsed_phase,
+        value.unwrap_or(0.0),
+        aux_value.unwrap_or(0.0),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4489,6 +4689,14 @@ pub fn set_native_system_key_capture(
     enabled: bool,
 ) -> Result<bool, String> {
     crate::system_key_hook::set_system_key_capture(&window, enabled)
+}
+
+#[tauri::command]
+pub fn set_native_trackpad_capture(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<bool, String> {
+    crate::system_key_hook::set_trackpad_capture(&window, enabled)
 }
 
 fn resolve_client_and_target(
@@ -6461,32 +6669,38 @@ pub async fn open_settings_window(title: Option<String>, app: AppHandle) -> Resu
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn open_vm_remote_window(
     host_id: String,
     target_id: String,
     title: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    dedicated_slot: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let created_new = spawn_vm_remote_window(
-        &app,
-        &host_id,
-        &target_id,
-        title.as_deref().unwrap_or(&target_id),
-        width.unwrap_or(1280),
-        height.unwrap_or(720),
-    )?;
-    if !created_new
-        && let Ok(client) = get_client(&state, &host_id)
-        && client.is_connected()
-    {
-        // Reusing an already-open window: request an immediate IDR keyframe without clobbering
-        // its negotiated H.264/HEVC codec list with a codec-less `subscribe_stream` call.
-        let _ = client.request_keyframe();
-    }
-    Ok(())
+    Box::pin(async move {
+        let created_new = spawn_vm_remote_window(
+            &app,
+            &host_id,
+            &target_id,
+            title.as_deref().unwrap_or(&target_id),
+            width.unwrap_or(1280),
+            height.unwrap_or(720),
+            dedicated_slot.unwrap_or(false),
+        )?;
+        if !created_new
+            && let Ok(client) = get_client(&state, &host_id)
+            && client.is_connected()
+        {
+            // Reusing an already-open window: request an immediate IDR keyframe without clobbering
+            // its negotiated H.264/HEVC codec list with a codec-less `subscribe_stream` call.
+            let _ = client.request_keyframe();
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -6632,6 +6846,9 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             active_pty_sessions: 0,
             host_identity_pubkey_hex: None,
             trusted_controller_count: 0,
+            lan_only_mode: false,
+            guard_banner_mode: "lan_silent".to_owned(),
+            local_lan_ips: Vec::new(),
         }
     }
 }
@@ -6676,32 +6893,64 @@ pub async fn set_agent_security_pin(
     }
 }
 
+#[cfg(feature = "role-agent")]
+fn apply_lan_only_transition(state: &RemoteAppState, prev_lan_only: bool, next_lan_only: bool) {
+    if next_lan_only {
+        reconfigure_private_cloud_standby(state);
+        sync_cloud_mesh_registration_inner(state);
+        let _ = state
+            .agent_backend
+            .disconnect_non_lan_controllers("lan_only_mode_enabled");
+        state.agent_backend.notify_guard_ui_changed();
+    } else if prev_lan_only {
+        reconfigure_private_cloud_standby(state);
+        sync_cloud_mesh_registration_inner(state);
+        state.agent_backend.notify_guard_ui_changed();
+    }
+}
+
 #[tauri::command]
 pub async fn set_agent_security_options(
     dynamic_token_enabled: Option<bool>,
     manual_approval_enabled: Option<bool>,
     require_verify_for_same_account: Option<bool>,
+    lan_only_mode: Option<bool>,
+    guard_banner_mode: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
-    #[cfg(not(feature = "role-agent"))]
-    {
-        let _ = (
-            dynamic_token_enabled,
-            manual_approval_enabled,
-            require_verify_for_same_account,
-            state,
-        );
-        Err("agent host role is not enabled in this edition".into())
-    }
-    #[cfg(feature = "role-agent")]
-    {
-        state.agent_backend.set_security_options(
-            dynamic_token_enabled,
-            manual_approval_enabled,
-            require_verify_for_same_account,
-        );
-        Ok(state.agent_backend.status_view())
-    }
+    Box::pin(async move {
+        #[cfg(not(feature = "role-agent"))]
+        {
+            let _ = (
+                dynamic_token_enabled,
+                manual_approval_enabled,
+                require_verify_for_same_account,
+                lan_only_mode,
+                guard_banner_mode,
+                state,
+            );
+            Err("agent host role is not enabled in this edition".into())
+        }
+        #[cfg(feature = "role-agent")]
+        {
+            state.agent_backend.set_security_options(
+                dynamic_token_enabled,
+                manual_approval_enabled,
+                require_verify_for_same_account,
+            );
+            if lan_only_mode.is_some() || guard_banner_mode.is_some() {
+                let (prev_lan, next_lan) = state
+                    .agent_backend
+                    .set_lan_only_and_guard_banner_options(
+                        lan_only_mode,
+                        guard_banner_mode.as_deref(),
+                    );
+                apply_lan_only_transition(&state, prev_lan, next_lan);
+            }
+            Ok(state.agent_backend.status_view())
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -6813,6 +7062,15 @@ pub(crate) fn apply_effective_cloud_base_url(state: &RemoteAppState) {
 
 pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     apply_effective_cloud_base_url(state);
+    #[cfg(feature = "role-agent")]
+    if state.agent_backend.is_lan_only_mode() {
+        if let Ok(mut ch) = state.cloud_handle.lock()
+            && let Some(prev) = ch.take()
+        {
+            prev.shutdown();
+        }
+        return;
+    }
     let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
     let (Some(url), Some(tok), Some(lease)) = (acc.cloud_url, acc.access_token, acc.lease) else {
         return;
@@ -7039,6 +7297,9 @@ pub(crate) fn stop_all_agent_sessions_inner(
             active_pty_sessions: 0,
             host_identity_pubkey_hex: None,
             trusted_controller_count: 0,
+            lan_only_mode: false,
+            guard_banner_mode: "lan_silent".to_owned(),
+            local_lan_ips: Vec::new(),
         }
     }
 }
@@ -7230,32 +7491,54 @@ pub async fn set_local_device_name(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_agent_host_preferences(
     remember_hosting_state: Option<bool>,
     launch_at_login: Option<bool>,
     close_to_tray: Option<bool>,
     silent_autostart: Option<bool>,
+    lan_only_mode: Option<bool>,
+    guard_banner_mode: Option<String>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
-    if let Some(autostart) = launch_at_login {
-        let _ = crate::autostart::set_autostart_enabled(autostart)?;
-    }
-    #[cfg(feature = "role-agent")]
-    {
-        state.agent_backend.set_host_preferences(
-            remember_hosting_state,
-            close_to_tray,
-            silent_autostart,
-        );
-        crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
-        Ok(state.agent_backend.status_view())
-    }
-    #[cfg(not(feature = "role-agent"))]
-    {
-        let _ = (remember_hosting_state, close_to_tray, silent_autostart, app);
-        Ok(get_agent_host_status_inner(&state))
-    }
+    Box::pin(async move {
+        if let Some(autostart) = launch_at_login {
+            let _ = crate::autostart::set_autostart_enabled(autostart)?;
+        }
+        #[cfg(feature = "role-agent")]
+        {
+            state.agent_backend.set_host_preferences(
+                remember_hosting_state,
+                close_to_tray,
+                silent_autostart,
+            );
+            if lan_only_mode.is_some() || guard_banner_mode.is_some() {
+                let (prev_lan, next_lan) = state
+                    .agent_backend
+                    .set_lan_only_and_guard_banner_options(
+                        lan_only_mode,
+                        guard_banner_mode.as_deref(),
+                    );
+                apply_lan_only_transition(&state, prev_lan, next_lan);
+            }
+            crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
+            Ok(state.agent_backend.status_view())
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            let _ = (
+                remember_hosting_state,
+                close_to_tray,
+                silent_autostart,
+                lan_only_mode,
+                guard_banner_mode,
+                app,
+            );
+            Ok(get_agent_host_status_inner(&state))
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -7267,6 +7550,11 @@ pub fn show_main_app_window(section: Option<String>, app: AppHandle) {
 pub async fn set_host_guard_collapsed(collapsed: bool, app: AppHandle) -> Result<(), String> {
     crate::desktop_tray::set_guard_window_collapsed(&app, collapsed);
     Ok(())
+}
+
+#[tauri::command]
+pub fn move_host_guard_window(dx: f64, dy: f64, app: AppHandle) -> Result<(), String> {
+    crate::desktop_tray::move_guard_window_by_delta(&app, dx, dy)
 }
 
 #[tauri::command]
@@ -8895,7 +9183,11 @@ pub async fn fetch_official_announcements(
 #[tauri::command]
 pub fn issue_remote_frame_ws_ticket(
     host_id: String,
+    target_id: Option<String>,
+    dedicated_slot: Option<bool>,
+    window: tauri::WebviewWindow,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> crate::FrameWsTicketView {
     let mut port = state
         .frame_ws_port
@@ -8911,8 +9203,20 @@ pub fn issue_remote_frame_ws_ticket(
                 .store(port, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    let ticket = if port > 0 && !host_id.trim().is_empty() {
-        state.frame_ws_tickets.issue(host_id.trim())
+    let clean_hid = host_id.trim();
+    let ticket = if port > 0 && !clean_hid.is_empty() {
+        let cli_opt = get_client(&state, clean_hid).ok();
+        let binding = state.resolve_or_assign_window_display_slot(
+            &app,
+            window.label(),
+            clean_hid,
+            target_id.as_deref(),
+            dedicated_slot.unwrap_or(false),
+            cli_opt.as_deref(),
+        );
+        state
+            .frame_ws_tickets
+            .issue_for_slot(clean_hid, binding.slot, binding.bound_target)
     } else {
         String::new()
     };
@@ -9857,6 +10161,30 @@ mod ipc_stack_budget_tests {
                 "host_power_control",
                 ret_sz_4::<_, _, _, St, _>(host_power_control),
             ),
+            (
+                "subscribe_remote_stream",
+                ret_sz_8::<_, _, _, _, _, _, tauri::Window, St, _>(
+                    subscribe_remote_stream,
+                ),
+            ),
+            (
+                "unsubscribe_remote_stream",
+                ret_sz_5::<_, _, _, tauri::Window, St, _>(
+                    unsubscribe_remote_stream,
+                ),
+            ),
+            (
+                "open_vm_remote_window",
+                ret_sz_8::<_, _, _, _, _, _, St, AppHandle, _>(open_vm_remote_window),
+            ),
+            (
+                "set_agent_security_options",
+                ret_sz_6::<_, _, _, _, _, St, _>(set_agent_security_options),
+            ),
+            (
+                "set_agent_host_preferences",
+                ret_sz_8::<_, _, _, _, _, _, AppHandle, St, _>(set_agent_host_preferences),
+            ),
         ];
 
         for &(name, sz) in checks {
@@ -10078,6 +10406,7 @@ mod tests {
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
+            window_display_slots: Mutex::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(0),
             frame_ws_port: std::sync::atomic::AtomicU16::new(0),
             frame_ws_tickets: crate::frame_ws::FrameWsTicketStore::new(),
@@ -10256,5 +10585,51 @@ mod tests {
     fn macos_update_platform_slot_distinguishes_intel_x64_and_apple_silicon_arm64() {
         assert_eq!(macos_update_platform_slot_for_arch("x86_64"), "darwin-x64");
         assert_eq!(macos_update_platform_slot_for_arch("aarch64"), "darwin-arm64");
+    }
+
+    #[test]
+    fn hostname_extraction_and_lan_beacon_matching_cover_os_suffixes_and_mdns_slugs() {
+        assert_eq!(
+            extract_non_ip_hostname_and_port("192.168.1.42:17582"),
+            None
+        );
+        assert_eq!(
+            extract_non_ip_hostname_and_port("[fe80::1]:17582"),
+            None
+        );
+        assert_eq!(
+            extract_non_ip_hostname_and_port("localhost:17582"),
+            None
+        );
+        assert_eq!(
+            extract_non_ip_hostname_and_port("DESKTOP-ABCD:17582"),
+            Some(("DESKTOP-ABCD".to_owned(), 17582))
+        );
+        assert_eq!(
+            extract_non_ip_hostname_and_port("Office-Mac.local.:17583"),
+            Some(("Office-Mac.local".to_owned(), 17583))
+        );
+        assert_eq!(strip_local_mdns_suffix("Office-Mac.local."), "Office-Mac");
+        assert_eq!(strip_local_mdns_suffix("DESKTOP-ABCD"), "DESKTOP-ABCD");
+
+        let peer = kuku_remote::DiscoveredPeer {
+            addr: "192.168.1.88:17582".to_owned(),
+            beacon: kuku_proto::LanDiscoveryBeacon {
+                protocol_version: 1,
+                host_id: "kcremote-aabbccddeeff".to_owned(),
+                host_name: "Office Mac (macOS)".to_owned(),
+                platform: "macos".to_owned(),
+                krp_port: 17582,
+                requires_pin: false,
+                target_count: 2,
+                running_count: 2,
+                account_id_hint: None,
+            },
+        };
+        assert!(lan_peer_matches_hostname(&peer, "Office-Mac"));
+        assert!(lan_peer_matches_hostname(&peer, "office mac"));
+        assert!(lan_peer_matches_hostname(&peer, "Office-Mac.local"));
+        assert!(lan_peer_matches_hostname(&peer, "kcremote-aabbccddeeff"));
+        assert!(!lan_peer_matches_hostname(&peer, "Other-PC"));
     }
 }

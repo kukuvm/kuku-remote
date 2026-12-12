@@ -1354,6 +1354,9 @@ const UNSUPPORTED_AGENT_STATUS: AgentHostStatusView = {
   listening: false,
   shield_paused: false,
   krp_port: 0,
+  lan_only_mode: false,
+  guard_banner_mode: "lan_silent",
+  local_lan_ips: [],
   bound_account_user_id: null,
   blackout_enabled: false,
   emergency_revoked_count: 0,
@@ -1389,7 +1392,14 @@ export async function webInvoke<T>(
     case "set_mobile_keep_screen_awake":
     case "trigger_mobile_haptic":
     case "set_host_guard_collapsed":
+    case "move_host_guard_window":
       return undefined as unknown as T;
+
+    case "get_remote_frame_ws_port":
+      return 0 as unknown as T;
+
+    case "issue_remote_frame_ws_ticket":
+      return { port: 0, ticket: "" } as unknown as T;
 
     case "get_build_flavor_info": {
       const sess = loadWebAuthSession();
@@ -1399,6 +1409,7 @@ export async function webInvoke<T>(
         application_id: "com.kukuvm.remote.web",
         supports_controller_ui: true,
         supports_agent_target: false,
+        supports_trackpad_gestures: true,
         os_platform: "web",
         policy: sess?.policy ?? PIONEER_FREE_POLICY,
       };
@@ -1678,9 +1689,6 @@ export async function webInvoke<T>(
         window.sessionStorage.setItem(SSO_STORAGE_KEY, JSON.stringify(pending));
       } catch {
         // ignore
-      }
-      if (typeof window !== "undefined") {
-        window.open(res.authorize_url, "_blank", "noopener,noreferrer");
       }
 
       return {
@@ -2597,12 +2605,28 @@ export async function webInvoke<T>(
     }
 
     case "send_remote_wheel": {
-      const buf = new ArrayBuffer(10);
+      const cleanPhase = Number(args.phaseFlags ?? 0) & 0xff;
+      const buf = new ArrayBuffer(cleanPhase !== 0 ? 11 : 10);
       const dv = new DataView(buf);
       dv.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL
       dv.setUint8(1, args.lineUnits ? 1 : 0);
       dv.setFloat32(2, Number(args.dx ?? 0), true);
       dv.setFloat32(6, Number(args.dy ?? 0), true);
+      if (cleanPhase !== 0) {
+        dv.setUint8(10, cleanPhase);
+      }
+      await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_trackpad_gesture": {
+      const buf = new ArrayBuffer(11);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x0b); // OP_INPUT_TRACKPAD_GESTURE
+      dv.setUint8(1, Number(args.kind ?? 0) & 0xff);
+      dv.setUint8(2, Number(args.phase ?? 0) & 0xff);
+      dv.setFloat32(3, Number(args.value ?? 0), true);
+      dv.setFloat32(7, Number(args.auxValue ?? 0), true);
       await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
       return undefined as unknown as T;
     }
@@ -2803,7 +2827,12 @@ export async function webInvoke<T>(
     case "dismiss_pending_crash_report":
       return undefined as unknown as T;
 
-    case "get_agent_host_status": {
+    case "get_agent_host_status":
+    case "set_agent_host_preferences":
+    case "set_agent_security_options":
+    case "set_agent_terminal_and_mcp_options":
+    case "stop_all_agent_sessions":
+    case "disconnect_active_agent_sessions": {
       const dev = getOrCreateWebDeviceIdentity();
       return {
         ...UNSUPPORTED_AGENT_STATUS,
@@ -3015,7 +3044,19 @@ export async function webInvoke<T>(
       return "" as unknown as T;
 
     case "sync_remote_clipboard_files_to_local":
+    case "pull_remote_drag_files_to_local":
       return { stagedPaths: [], totalBytes: 0, seq: 0 } as unknown as T;
+
+    case "resolve_remote_drop_target":
+      return {
+        targetKind: "fallback",
+        targetDir: null,
+        displayLabel: "",
+        preferClipboardPaste: false,
+      } as unknown as T;
+
+    case "inspect_remote_active_drag":
+      return { active: false, files: [], seq: 0 } as unknown as T;
 
     // Reject multi-window Tauri calls so `App.tsx` cleanly transitions in-tab (`setActiveSection("stage" | "settings")`)
     case "open_vm_remote_window":

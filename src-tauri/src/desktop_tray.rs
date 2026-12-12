@@ -27,6 +27,42 @@ static GUARD_SPAWNING: AtomicBool = AtomicBool::new(false);
 static LAST_GUARD_WORK_HASH: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(mobile))]
 static LAST_TRAY_MENU_HASH: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(mobile))]
+static CUSTOM_GUARD_LOGICAL_POS: std::sync::Mutex<Option<(f64, f64)>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_custom_guard_position(pos: Option<(f64, f64)>) {
+    #[cfg(mobile)]
+    {
+        let _ = pos;
+    }
+    #[cfg(not(mobile))]
+    {
+        if let Ok(mut guard) = CUSTOM_GUARD_LOGICAL_POS.lock() {
+            *guard = pos.filter(|(x, y)| x.is_finite() && y.is_finite());
+        }
+    }
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn should_show_host_guard_banner(
+    has_pending_approval: bool,
+    active_count: usize,
+    all_lan: bool,
+    guard_banner_mode: &str,
+) -> bool {
+    if has_pending_approval {
+        true
+    } else if active_count == 0 {
+        false
+    } else {
+        match guard_banner_mode.trim() {
+            "always_silent" => false,
+            "always_show" => true,
+            _ => !all_lan,
+        }
+    }
+}
 
 #[cfg(not(mobile))]
 fn invalidate_tray_menu_cache() {
@@ -228,7 +264,7 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     refresh_desktop_tray_and_guard(app_handle);
                 }
                 "tray_toggle_host" => {
-                    let need_open_settings = app_handle
+                    let prompt_enable = app_handle
                         .try_state::<crate::RemoteAppState>()
                         .map(|st| {
                             #[cfg(feature = "role-agent")]
@@ -240,7 +276,7 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                                     );
                                     false
                                 } else {
-                                    crate::commands::resume_agent_hosting_inner(&st).is_err()
+                                    true
                                 }
                             }
                             #[cfg(not(feature = "role-agent"))]
@@ -252,11 +288,8 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                         .unwrap_or(false);
                     invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
-                    if need_open_settings {
-                        let h = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = crate::spawn_settings_window(&h, "设置与安全");
-                        });
+                    if prompt_enable {
+                        show_main_window(app_handle, Some("prompt-enable-hosting"));
                     }
                 }
                 "tray_autostart" => {
@@ -311,40 +344,69 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
     {
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
-            let (listening, active_count, has_pending_approval, pending_peer, first_peer, close_to_tray) =
-                app_clone
-                    .try_state::<crate::RemoteAppState>()
-                    .map(|st| {
-                        #[cfg(feature = "role-agent")]
-                        {
-                            let view = st.agent_backend.status_view();
-                            let first = view
-                                .active_controllers
-                                .first()
-                                .map(|c| format!("{} ({})", c.client_name, c.client_platform))
-                                .unwrap_or_default();
-                            let pending = view
-                                .pending_approval
-                                .as_ref()
-                                .map(|p| format!("{} ({})", p.client_name, p.client_platform))
-                                .unwrap_or_default();
-                            (
-                                !st.agent_backend.is_shield_paused()
-                                    && st.agent_backend.krp_port() > 0,
-                                view.active_controllers.len(),
-                                view.pending_approval.is_some(),
-                                pending,
-                                first,
-                                view.close_to_tray,
-                            )
-                        }
-                        #[cfg(not(feature = "role-agent"))]
-                        {
-                            let _ = st;
-                            (false, 0usize, false, String::new(), String::new(), true)
-                        }
-                    })
-                    .unwrap_or((false, 0, false, String::new(), String::new(), true));
+            let (
+                listening,
+                active_count,
+                has_pending_approval,
+                pending_peer,
+                first_peer,
+                close_to_tray,
+                all_lan,
+                guard_banner_mode,
+            ) = app_clone
+                .try_state::<crate::RemoteAppState>()
+                .map(|st| {
+                    #[cfg(feature = "role-agent")]
+                    {
+                        let view = st.agent_backend.status_view();
+                        let first = view
+                            .active_controllers
+                            .first()
+                            .map(|c| format!("{} ({})", c.client_name, c.client_platform))
+                            .unwrap_or_default();
+                        let pending = view
+                            .pending_approval
+                            .as_ref()
+                            .map(|p| format!("{} ({})", p.client_name, p.client_platform))
+                            .unwrap_or_default();
+                        let every_lan = view.active_controllers.iter().all(|c| c.is_lan);
+                        (
+                            !st.agent_backend.is_shield_paused()
+                                && st.agent_backend.krp_port() > 0,
+                            view.active_controllers.len(),
+                            view.pending_approval.is_some(),
+                            pending,
+                            first,
+                            view.close_to_tray,
+                            every_lan,
+                            view.guard_banner_mode,
+                        )
+                    }
+                    #[cfg(not(feature = "role-agent"))]
+                    {
+                        let _ = st;
+                        (
+                            false,
+                            0usize,
+                            false,
+                            String::new(),
+                            String::new(),
+                            true,
+                            true,
+                            "lan_silent".to_owned(),
+                        )
+                    }
+                })
+                .unwrap_or((
+                    false,
+                    0,
+                    false,
+                    String::new(),
+                    String::new(),
+                    true,
+                    true,
+                    "lan_silent".to_owned(),
+                ));
 
             let autostart_on = crate::autostart::is_autostart_enabled();
 
@@ -383,7 +445,12 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
             crate::desktop_host::sync_host_power_keepawake(listening, active_count);
             let _ = app_clone.emit("agent-host-guard-updated", ());
 
-            let should_show_guard = active_count > 0 || has_pending_approval;
+            let should_show_guard = should_show_host_guard_banner(
+                has_pending_approval,
+                active_count,
+                all_lan,
+                &guard_banner_mode,
+            );
             if should_show_guard {
                 if has_pending_approval {
                     GUARD_COLLAPSED.store(false, Ordering::SeqCst);
@@ -411,7 +478,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
                             target_w, target_h,
                         )));
-                        anchor_guard_window_top_right(&app_clone, &win, target_w);
+                        position_guard_window(&app_clone, &win, target_w, target_h);
+                        #[cfg(target_os = "windows")]
+                        if let Ok(hwnd) = win.hwnd() {
+                            let _ = crate::desktop_host::exclude_hwnd_from_capture(hwnd.0 as isize);
+                        }
                         let _ = win.set_always_on_top(true);
                         let _ = win.show();
                     }
@@ -427,7 +498,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             let _ = existing.set_size(tauri::Size::Logical(
                                 tauri::LogicalSize::new(target_w, target_h),
                             ));
-                            anchor_guard_window_top_right(&spawn_app, &existing, target_w);
+                            position_guard_window(&spawn_app, &existing, target_w, target_h);
+                            #[cfg(target_os = "windows")]
+                            if let Ok(hwnd) = existing.hwnd() {
+                                let _ = crate::desktop_host::exclude_hwnd_from_capture(hwnd.0 as isize);
+                            }
                             let _ = existing.set_always_on_top(true);
                             let _ = existing.show();
                             return;
@@ -452,13 +527,22 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         .build();
                         GUARD_SPAWNING.store(false, Ordering::SeqCst);
                         if let Ok(win) = built {
-                            let still_needed = spawn_app
+                            let (live_show, live_pending) = spawn_app
                                 .try_state::<crate::RemoteAppState>()
                                 .map(|st| {
                                     #[cfg(feature = "role-agent")]
                                     {
                                         let v = st.agent_backend.status_view();
-                                        (!v.active_controllers.is_empty(), v.pending_approval.is_some())
+                                        let pend = v.pending_approval.is_some();
+                                        let every_lan =
+                                            v.active_controllers.iter().all(|c| c.is_lan);
+                                        let show = should_show_host_guard_banner(
+                                            pend,
+                                            v.active_controllers.len(),
+                                            every_lan,
+                                            &v.guard_banner_mode,
+                                        );
+                                        (show, pend)
                                     }
                                     #[cfg(not(feature = "role-agent"))]
                                     {
@@ -467,13 +551,13 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                     }
                                 })
                                 .unwrap_or((false, false));
-                            if !still_needed.0 && !still_needed.1 {
+                            if !live_show {
                                 WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
                                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
                                 let _ = win.hide();
                                 return;
                             }
-                            let (live_w, live_h) = if still_needed.1 {
+                            let (live_w, live_h) = if live_pending {
                                 (476.0, 96.0)
                             } else if GUARD_COLLAPSED.load(Ordering::SeqCst) {
                                 (172.0, 36.0)
@@ -483,7 +567,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
                                 live_w, live_h,
                             )));
-                            anchor_guard_window_top_right(&spawn_app, &win, live_w);
+                            position_guard_window(&spawn_app, &win, live_w, live_h);
+                            #[cfg(target_os = "windows")]
+                            if let Ok(hwnd) = win.hwnd() {
+                                let _ = crate::desktop_host::exclude_hwnd_from_capture(hwnd.0 as isize);
+                            }
                             let _ = win.set_always_on_top(true);
                             let _ = win.show();
                         }
@@ -525,10 +613,11 @@ fn current_primary_work_hash(app: &AppHandle) -> u64 {
 }
 
 #[cfg(not(mobile))]
-pub fn anchor_guard_window_top_right(
+fn position_guard_window(
     app: &AppHandle,
     win: &tauri::WebviewWindow,
     target_logical_w: f64,
+    target_logical_h: f64,
 ) {
     let Some(m) = win
         .current_monitor()
@@ -539,7 +628,7 @@ pub fn anchor_guard_window_top_right(
         return;
     };
     let work = m.work_area();
-    let scale = m.scale_factor();
+    let scale = m.scale_factor().max(0.5);
     let win_w = if target_logical_w >= 80.0 {
         (target_logical_w * scale).round() as i32
     } else {
@@ -549,14 +638,148 @@ pub fn anchor_guard_window_top_right(
             .map(|s| s.width as i32)
             .unwrap_or_else(|| (476.0 * scale).round() as i32)
     };
-    let margin_right = (16.0 * scale).round() as i32;
-    let margin_top = (8.0 * scale).round() as i32;
-    let target_x = (work.position.x + (work.size.width as i32) - win_w - margin_right)
-        .max(work.position.x + 8);
-    let target_y = work.position.y + margin_top;
+    let win_h = if target_logical_h >= 24.0 {
+        (target_logical_h * scale).round() as i32
+    } else {
+        win.outer_size()
+            .ok()
+            .filter(|s| s.height >= 24)
+            .map(|s| s.height as i32)
+            .unwrap_or_else(|| (58.0 * scale).round() as i32)
+    };
+    let work_left = work.position.x;
+    let work_top = work.position.y;
+    let work_right = work.position.x + (work.size.width as i32);
+    let work_bottom = work.position.y + (work.size.height as i32);
+    let custom_pos = CUSTOM_GUARD_LOGICAL_POS.lock().ok().and_then(|g| *g);
+
+    let (target_x, target_y) = if let Some((lx, ly)) = custom_pos {
+        let raw_x = (lx * scale).round() as i32;
+        let raw_y = (ly * scale).round() as i32;
+        let min_x = work_left + (8.0 * scale).round() as i32;
+        let max_x = (work_right - win_w - (12.0 * scale).round() as i32).max(min_x);
+        let min_y = work_top + (8.0 * scale).round() as i32;
+        let max_y = (work_bottom - win_h - (8.0 * scale).round() as i32).max(min_y);
+        (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+    } else {
+        // Anchor by default to bottom-right above the taskbar/dock so maximized windows'
+        // top-right `— □ ×` close/maximize buttons are NEVER obstructed.
+        let margin = (16.0 * scale).round() as i32;
+        let min_x = work_left + (8.0 * scale).round() as i32;
+        let min_y = work_top + (8.0 * scale).round() as i32;
+        let bx = (work_right - win_w - margin).max(min_x);
+        let by = (work_bottom - win_h - margin).max(min_y);
+        (bx, by)
+    };
     let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
         target_x, target_y,
     )));
+}
+
+#[cfg(not(mobile))]
+pub fn anchor_guard_window_top_right(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    target_logical_w: f64,
+) {
+    position_guard_window(app, win, target_logical_w, 0.0);
+}
+
+pub fn move_guard_window_by_delta(app: &AppHandle, dx: f64, dy: f64) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, dx, dy);
+        Ok(())
+    }
+    #[cfg(not(mobile))]
+    {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return Ok(());
+        }
+        let Some(win) = app.get_webview_window(HOST_GUARD_WINDOW_LABEL) else {
+            return Ok(());
+        };
+        let cur_mon = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| resolve_target_monitor(app));
+        let cur_scale = cur_mon.as_ref().map_or(1.0, |m| m.scale_factor()).max(0.5);
+        let outer_pos = win.outer_position().map_err(|e| e.to_string())?;
+        let outer_sz = win.outer_size().map_err(|e| e.to_string())?;
+        let win_w = (outer_sz.width as i32).max((80.0 * cur_scale).round() as i32);
+        let win_h = (outer_sz.height as i32).max((24.0 * cur_scale).round() as i32);
+
+        let (base_lx, base_ly) = CUSTOM_GUARD_LOGICAL_POS
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|(lx, ly)| {
+                (lx * cur_scale - f64::from(outer_pos.x)).abs() <= 24.0
+                    && (ly * cur_scale - f64::from(outer_pos.y)).abs() <= 24.0
+            })
+            .unwrap_or((
+                f64::from(outer_pos.x) / cur_scale,
+                f64::from(outer_pos.y) / cur_scale,
+            ));
+        let next_lx = base_lx + dx;
+        let next_ly = base_ly + dy;
+        let cand_phys_x = (next_lx * cur_scale).round() as i32;
+        let cand_phys_y = (next_ly * cur_scale).round() as i32;
+        let center_x = cand_phys_x + win_w / 2;
+        let center_y = cand_phys_y + win_h / 2;
+
+        let target_mon = app
+            .available_monitors()
+            .ok()
+            .and_then(|mons| {
+                mons.into_iter().find(|m| {
+                    let w = m.work_area();
+                    let wl = w.position.x;
+                    let wt = w.position.y;
+                    let wr = wl + (w.size.width as i32);
+                    let wb = wt + (w.size.height as i32);
+                    center_x >= wl && center_x <= wr && center_y >= wt && center_y <= wb
+                })
+            })
+            .or(cur_mon);
+
+        let (clamped_x, clamped_y, final_lx, final_ly) = if let Some(m) = target_mon {
+            let scale = m.scale_factor().max(0.5);
+            let work = m.work_area();
+            let work_left = work.position.x;
+            let work_top = work.position.y;
+            let work_right = work_left + (work.size.width as i32);
+            let work_bottom = work_top + (work.size.height as i32);
+            let min_x = work_left + (4.0 * scale).round() as i32;
+            let max_x = (work_right - win_w - (12.0 * scale).round() as i32).max(min_x);
+            let min_y = work_top + (4.0 * scale).round() as i32;
+            let max_y = (work_bottom - win_h - (8.0 * scale).round() as i32).max(min_y);
+            let raw_px = (next_lx * scale).round() as i32;
+            let raw_py = (next_ly * scale).round() as i32;
+            let cx = raw_px.clamp(min_x, max_x);
+            let cy = raw_py.clamp(min_y, max_y);
+            let flx = if cx == raw_px {
+                next_lx
+            } else {
+                f64::from(cx) / scale
+            };
+            let fly = if cy == raw_py {
+                next_ly
+            } else {
+                f64::from(cy) / scale
+            };
+            (cx, cy, flx, fly)
+        } else {
+            (cand_phys_x, cand_phys_y, next_lx, next_ly)
+        };
+
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            clamped_x, clamped_y,
+        )));
+        set_custom_guard_position(Some((final_lx, final_ly)));
+        Ok(())
+    }
 }
 
 pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
@@ -611,21 +834,63 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
             )));
 
             let next_phys_w = (next_w * scale).round() as i32;
+            let next_phys_h = (next_h * scale).round() as i32;
             if let Some((right_x, cur_y)) = prev_right_edge {
                 let mut next_x = right_x - next_phys_w;
+                let mut next_y = cur_y;
                 if let Some(m) = monitor {
                     let work = m.work_area();
-                    let min_x = work.position.x + 8;
-                    let max_x =
-                        (work.position.x + (work.size.width as i32) - next_phys_w - 8).max(min_x);
+                    let min_x = work.position.x + (8.0 * scale).round() as i32;
+                    let max_x = (work.position.x + (work.size.width as i32)
+                        - next_phys_w
+                        - (12.0 * scale).round() as i32)
+                        .max(min_x);
+                    let min_y = work.position.y + (8.0 * scale).round() as i32;
+                    let max_y = (work.position.y + (work.size.height as i32)
+                        - next_phys_h
+                        - (8.0 * scale).round() as i32)
+                        .max(min_y);
                     next_x = next_x.clamp(min_x, max_x);
+                    next_y = next_y.clamp(min_y, max_y);
                 }
                 let _ = win.set_position(tauri::Position::Physical(
-                    tauri::PhysicalPosition::new(next_x, cur_y),
+                    tauri::PhysicalPosition::new(next_x, next_y),
                 ));
+                if let Ok(mut custom) = CUSTOM_GUARD_LOGICAL_POS.lock()
+                    && custom.is_some()
+                {
+                    let s = scale.max(0.5);
+                    *custom = Some((f64::from(next_x) / s, f64::from(next_y) / s));
+                }
             } else {
-                anchor_guard_window_top_right(&app_clone, &win, next_w);
+                position_guard_window(&app_clone, &win, next_w, next_h);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_show_host_guard_banner;
+
+    #[test]
+    fn guard_banner_visibility_respects_lan_silent_and_pending_approval() {
+        // Pending manual approval MUST always show regardless of mode so `[同意 / 拒绝]` is clickable!
+        assert!(should_show_host_guard_banner(true, 0, true, "lan_silent"));
+        assert!(should_show_host_guard_banner(true, 0, true, "always_silent"));
+        assert!(should_show_host_guard_banner(true, 1, true, "always_silent"));
+
+        // Zero active controllers and no pending approval -> hidden.
+        assert!(!should_show_host_guard_banner(false, 0, true, "lan_silent"));
+        assert!(!should_show_host_guard_banner(false, 0, false, "always_show"));
+
+        // Default `"lan_silent"`: 100% silent when all controllers are LAN; visible when any WAN/Relay connects.
+        assert!(!should_show_host_guard_banner(false, 1, true, "lan_silent"));
+        assert!(!should_show_host_guard_banner(false, 2, true, ""));
+        assert!(should_show_host_guard_banner(false, 1, false, "lan_silent"));
+
+        // Explicit `"always_show"` & `"always_silent"` overrides.
+        assert!(should_show_host_guard_banner(false, 1, true, "always_show"));
+        assert!(!should_show_host_guard_banner(false, 1, false, "always_silent"));
     }
 }

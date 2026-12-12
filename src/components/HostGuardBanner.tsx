@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { listenHostEvent as listen, remoteApi } from "../api/remote";
+import { useEffect, useRef, useState } from "react";
+import { capturePointerSafe, listenHostEvent as listen, remoteApi } from "../api/remote";
 import type {
   ActiveControllerSessionView,
   AgentHostStatusView,
@@ -149,11 +149,14 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
       void remoteApi.getAgentHostStatus().then(setStatus).catch(() => {});
     };
     pull();
-    const poll = window.setInterval(() => {
+    const clockTick = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       setNowMs(Date.now());
+    }, 1000);
+    const fallbackPoll = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       pull();
-    }, 500);
+    }, 8000);
 
     const onVis = () => {
       if (!document.hidden) {
@@ -185,7 +188,8 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     return () => {
       window.removeEventListener("storage", onStorage);
       document.removeEventListener("visibilitychange", onVis);
-      window.clearInterval(poll);
+      window.clearInterval(clockTick);
+      window.clearInterval(fallbackPoll);
       unlistenGuard?.();
       unlistenApproval?.();
     };
@@ -196,10 +200,46 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     void remoteApi.setHostGuardCollapsed(next).catch(() => {});
   };
 
-  const startDrag = (e: React.PointerEvent) => {
+  const dragRef = useRef<{
+    pointerId: number;
+    lastScreenX: number;
+    lastScreenY: number;
+  } | null>(null);
+
+  const handleDragPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     const el = e.target as HTMLElement | null;
     if (el?.closest("button")) return;
-    void remoteApi.startWindowDragging().catch(() => {});
+    dragRef.current = {
+      pointerId: e.pointerId,
+      lastScreenX: e.screenX,
+      lastScreenY: e.screenY,
+    };
+    capturePointerSafe(e.currentTarget, e.pointerId);
+  };
+
+  const handleDragPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = Math.round(e.screenX - drag.lastScreenX);
+    const dy = Math.round(e.screenY - drag.lastScreenY);
+    if (dx === 0 && dy === 0) return;
+    drag.lastScreenX += dx;
+    drag.lastScreenY += dy;
+    void remoteApi.moveHostGuardWindow(dx, dy).catch(() => {});
+  };
+
+  const handleDragPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current && dragRef.current.pointerId === e.pointerId) {
+      dragRef.current = null;
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    }
   };
 
   const handleResolveApproval = (reqId: string, approved: boolean) => {
@@ -247,7 +287,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     if (collapsed) {
       return (
         <div
-          onPointerDown={startDrag}
+          onPointerDown={handleDragPointerDown}
+          onPointerMove={handleDragPointerMove}
+          onPointerUp={handleDragPointerUp}
+          onPointerCancel={handleDragPointerUp}
           style={{
             width: "100vw",
             height: "100vh",
@@ -396,7 +439,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
     return (
       <div
-        onPointerDown={startDrag}
+        onPointerDown={handleDragPointerDown}
+        onPointerMove={handleDragPointerMove}
+        onPointerUp={handleDragPointerUp}
+        onPointerCancel={handleDragPointerUp}
         style={{
           width: "100vw",
           height: "100vh",
@@ -549,7 +595,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   if (collapsed) {
     return (
       <div
-        onPointerDown={startDrag}
+        onPointerDown={handleDragPointerDown}
+        onPointerMove={handleDragPointerMove}
+        onPointerUp={handleDragPointerUp}
+        onPointerCancel={handleDragPointerUp}
         style={{
           width: "100vw",
           height: "100vh",
@@ -619,7 +668,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
   return (
     <div
-      onPointerDown={startDrag}
+      onPointerDown={handleDragPointerDown}
+      onPointerMove={handleDragPointerMove}
+      onPointerUp={handleDragPointerUp}
+      onPointerCancel={handleDragPointerUp}
       style={{
         width: "100vw",
         height: "100vh",
@@ -830,7 +882,10 @@ export function InAppHostGuardStrip({
     const hasAnyPending = Boolean(pendingApproval || (pendingApprovals && pendingApprovals.length > 0));
     if (controllers.length === 0 && !hasAnyPending) return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setNowMs(Date.now());
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [
     controllers.length,

@@ -31,6 +31,7 @@ import {
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
+  type MobileStageOrientationMode,
   type StageShortcutPreferences,
 } from "../utils/stageViewportPreferences";
 
@@ -70,6 +71,11 @@ interface MobileControlCenterProps {
   qualityPreset: StreamQualityPreset;
   customBitrateMbps: number | null;
   onApplyStreamQuality: (preset: StreamQualityPreset, customMbps: number | null) => void;
+  mobileNative1To1Zoom?: number;
+  isMobileNative1To1?: boolean;
+  onToggleMobileNative1To1?: () => void;
+  mobileMatchedScreenLabel?: string;
+  onMatchMobileScreenResolution?: () => Promise<void> | void;
   desktopTouchMode: DesktopTouchMode;
   onChangeDesktopTouchMode: (mode: DesktopTouchMode) => void;
   touchVirtualMouseEnabled?: boolean;
@@ -346,6 +352,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     qualityPreset,
     customBitrateMbps,
     onApplyStreamQuality,
+    mobileNative1To1Zoom = 1,
+    isMobileNative1To1 = false,
+    onToggleMobileNative1To1,
+    mobileMatchedScreenLabel,
+    onMatchMobileScreenResolution,
     desktopTouchMode,
     onChangeDesktopTouchMode,
     touchVirtualMouseEnabled = true,
@@ -482,6 +493,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     : activeHost.transport_kind === "self_hosted_relay"
     ? 8
     : 4;
+  const resolveMobileCustomBitratePreset = (
+    val: number,
+    curPreset: StreamQualityPreset
+  ): StreamQualityPreset => {
+    if (curPreset === "original" || val >= 32) return "original";
+    if (curPreset === "p4k" || curPreset === "ultra" || val >= 24) return "p4k";
+    if (curPreset === "p2k" || val > 12) return "p2k";
+    if (val > 5) return "p1080";
+    return "p720";
+  };
   const autoTierMbpsMap = isDirectTransport
     ? [24.0, 14.0, 8.0, 5.0, 3.5, 2.5]
     : [10.0, 6.0, 4.5, 3.5, 2.5, 2.0];
@@ -727,6 +748,22 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <span>{t("kuku.fullscreenWin")}</span>
               </button>
 
+              {onToggleMobileNative1To1 && (
+                <button
+                  type="button"
+                  className={`kr-kuku-quick-tile ${isMobileNative1To1 ? "active" : ""}`}
+                  onClick={() => {
+                    onToggleMobileNative1To1();
+                    onClose();
+                  }}
+                >
+                  <span style={{ fontSize: 13.5, fontWeight: 800, letterSpacing: "-0.02em" }}>
+                    1:1
+                  </span>
+                  <span>{t("kuku.mobileNative1To1Quick")}</span>
+                </button>
+              )}
+
               {showMicInQuickBar && (
                 <button
                   type="button"
@@ -913,6 +950,125 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         {page === "display" && (
           <>
             {renderBackHeader(t("kuku.menuDisplay"))}
+
+            {(() => {
+              const currentOrientMode: MobileStageOrientationMode =
+                stagePrefs.mobileDefaultOrientation ?? "auto_landscape";
+              const orientOptions: Array<{
+                mode: MobileStageOrientationMode;
+                label: string;
+              }> = [
+                { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
+                { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
+                { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
+              ];
+              return (
+                <>
+                  <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+                    {t("kuku.mobileDefaultOrientTitle")}
+                  </div>
+                  <div className="kr-kuku-card-group" style={{ padding: 10, gap: 8 }}>
+                    <div className="kr-kuku-segmented">
+                      {orientOptions.map((opt) => {
+                        const active = currentOrientMode === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                            style={{ height: 34, fontSize: 12 }}
+                            onClick={() => {
+                              const next = saveStageShortcutPreferences({
+                                mobileDefaultOrientation: opt.mode,
+                              });
+                              setStagePrefs(next);
+                            }}
+                          >
+                            <span>{opt.label}</span>
+                            {active && (
+                              <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "rgba(161,161,170,0.88)",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {t("kuku.mobileDefaultOrientDesc")}
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
+
+            {(onToggleMobileNative1To1 || (isDesktopTarget && onMatchMobileScreenResolution)) && (
+              <>
+                <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+                  {t("kuku.mobilePixelViewTitle")}
+                </div>
+                <div className="kr-kuku-card-group" style={{ padding: 10 }}>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns:
+                        onToggleMobileNative1To1 && isDesktopTarget && onMatchMobileScreenResolution
+                          ? "1fr 1fr"
+                          : "1fr",
+                      gap: 8,
+                    }}
+                  >
+                    {onToggleMobileNative1To1 && (
+                      <button
+                        type="button"
+                        className={`kr-kuku-seg-btn ${isMobileNative1To1 ? "active" : ""}`}
+                        style={{ height: 36, fontSize: 12, padding: "0 8px" }}
+                        onClick={() => {
+                          onToggleMobileNative1To1();
+                          onClose();
+                        }}
+                      >
+                        {mobileNative1To1Zoom > 1.02
+                          ? t("kuku.mobileNative1To1ActiveBtn", {
+                              pct: Math.round(mobileNative1To1Zoom * 100),
+                            })
+                          : t("kuku.mobileNative1To1Btn")}
+                      </button>
+                    )}
+                    {isDesktopTarget && onMatchMobileScreenResolution && (
+                      <button
+                        type="button"
+                        disabled={switchingDisplayRes}
+                        className="kr-kuku-seg-btn"
+                        style={{ height: 36, fontSize: 12, padding: "0 8px" }}
+                        onClick={() => {
+                          if (switchingDisplayRes) return;
+                          setSwitchingDisplayRes(true);
+                          void Promise.resolve(onMatchMobileScreenResolution())
+                            .then(() =>
+                              remoteApi
+                                .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+                                .catch(() => null)
+                            )
+                            .then((fresh) => {
+                              if (fresh) setDisplayModesInfo(fresh);
+                            })
+                            .finally(() => setSwitchingDisplayRes(false));
+                        }}
+                      >
+                        {mobileMatchedScreenLabel
+                          ? t("kuku.matchMobileScreenBtn", { res: mobileMatchedScreenLabel })
+                          : t("kuku.matchMobileScreenShortBtn")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
 
             {isDesktopTarget && activeTarget && (() => {
               const effectiveHiDpiOn =
@@ -1129,7 +1285,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     setQualityTab("custom");
                     if (customBitrateMbps == null) {
                       onApplyStreamQuality(
-                        defaultCustomMbps >= 16 ? "p2k" : "p1080",
+                        resolveMobileCustomBitratePreset(defaultCustomMbps, qualityPreset),
                         defaultCustomMbps
                       );
                     }
@@ -1213,17 +1369,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     step={0.5}
                     value={customBitrateMbps ?? defaultCustomMbps}
                     onCommit={(val) => {
-                      const basePreset: StreamQualityPreset =
-                        val <= 5
-                          ? "p720"
-                          : val <= 12
-                          ? "p1080"
-                          : val <= 22
-                          ? "p2k"
-                          : val <= 32
-                          ? "p4k"
-                          : "original";
-                      onApplyStreamQuality(basePreset, val);
+                      onApplyStreamQuality(
+                        resolveMobileCustomBitratePreset(val, qualityPreset),
+                        val
+                      );
                     }}
                   />
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -1234,17 +1383,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         className={`kr-btn ${customBitrateMbps === mb ? "primary" : ""}`}
                         style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5 }}
                         onClick={() => {
-                          const basePreset: StreamQualityPreset =
-                            mb <= 5
-                              ? "p720"
-                              : mb <= 12
-                              ? "p1080"
-                              : mb <= 22
-                              ? "p2k"
-                              : mb <= 32
-                              ? "p4k"
-                              : "original";
-                          onApplyStreamQuality(basePreset, mb);
+                          onApplyStreamQuality(
+                            resolveMobileCustomBitratePreset(mb, qualityPreset),
+                            mb
+                          );
                         }}
                       >
                         {`${mb}M`}
@@ -1577,6 +1719,123 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <span>{isMacTarget ? t("kuku.periphKbdMac") : t("kuku.periphKbdStd")}</span>
                 <ToggleSwitch checked={smartMacWinMap} onChange={onToggleSmartMacWinMap} />
               </div>
+
+              <div className="kr-kuku-row-item">
+                <div style={{ minWidth: 0, paddingRight: 8 }}>
+                  <div style={{ fontSize: 14, fontWeight: 500 }}>
+                    {t("stage.proMagicKeyboardGrab")}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "rgba(161,161,170,0.85)",
+                      marginTop: 2,
+                      lineHeight: 1.35,
+                    }}
+                  >
+                    {t("stage.proMagicKeyboardGrabDesc")}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={stagePrefs.captureSystemShortcuts}
+                  onChange={() => {
+                    const next = saveStageShortcutPreferences({
+                      captureSystemShortcuts: !stagePrefs.captureSystemShortcuts,
+                    });
+                    setStagePrefs(next);
+                  }}
+                />
+              </div>
+
+              <div className="kr-kuku-row-item">
+                <div style={{ minWidth: 0, paddingRight: 8 }}>
+                  <div style={{ fontSize: 14, fontWeight: 500 }}>
+                    {t("stage.proTrackpadPassthrough")}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "rgba(161,161,170,0.85)",
+                      marginTop: 2,
+                      lineHeight: 1.35,
+                    }}
+                  >
+                    {t("stage.proTrackpadPassthroughDesc")}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={stagePrefs.trackpadGesturePassthrough}
+                  onChange={() => {
+                    const next = saveStageShortcutPreferences({
+                      trackpadGesturePassthrough: !stagePrefs.trackpadGesturePassthrough,
+                    });
+                    setStagePrefs(next);
+                  }}
+                />
+              </div>
+
+              {(() => {
+                const currentImeBarMode =
+                  (
+                    stagePrefs as {
+                      mobileImeShortcutBarMode?: "always" | "landscape_auto" | "never";
+                    }
+                  ).mobileImeShortcutBarMode ?? "landscape_auto";
+                const imeBarOptions: Array<{
+                  mode: "always" | "landscape_auto" | "never";
+                  label: string;
+                }> = [
+                  { mode: "always", label: t("kuku.imeShortcutBarAlways") },
+                  { mode: "landscape_auto", label: t("kuku.imeShortcutBarLandscapeAuto") },
+                  { mode: "never", label: t("kuku.imeShortcutBarNever") },
+                ];
+                return (
+                  <div
+                    className="kr-kuku-row-item"
+                    style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>
+                        {t("kuku.imeShortcutBarTitle")}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "rgba(161,161,170,0.85)",
+                          marginTop: 2,
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {t("kuku.imeShortcutBarDesc")}
+                      </div>
+                    </div>
+                    <div className="kr-kuku-segmented">
+                      {imeBarOptions.map((opt) => {
+                        const active = currentImeBarMode === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                            style={{ height: 34, fontSize: 12 }}
+                            onClick={() => {
+                              const next = saveStageShortcutPreferences({
+                                mobileImeShortcutBarMode: opt.mode,
+                              } as Partial<StageShortcutPreferences>);
+                              setStagePrefs(next);
+                            }}
+                          >
+                            <span>{opt.label}</span>
+                            {active && (
+                              <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {isDesktopTarget && (
                 <>
@@ -2154,8 +2413,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 {[
                   { label: isMacTarget ? t("kuku.scMissionMac") : t("kuku.scTaskViewWin"), combo: "mission_control" },
+                  ...(isMacTarget
+                    ? [
+                        { label: t("stage.macSpaceLeft"), combo: "space_left" },
+                        { label: t("stage.macSpaceRight"), combo: "space_right" },
+                        { label: t("stage.macAppExpose"), combo: "app_expose" },
+                        { label: t("stage.macLaunchpad"), combo: "launchpad" },
+                      ]
+                    : []),
                   { label: t("kuku.scShowDesktop"), combo: "show_desktop" },
-                  { label: isMacTarget ? t("kuku.scSwitchMac") : t("kuku.scSwitchWin"), combo: "alt_tab" },
+                  { label: isMacTarget ? t("kuku.scSwitchMac") : t("kuku.scSwitchWin"), combo: isMacTarget ? "cmd+tab" : "alt_tab" },
                   { label: isMacTarget ? t("kuku.scSpotlight") : t("kuku.scTaskMgr"), combo: isMacTarget ? "cmd_space" : "task_manager" },
                   { label: isMacTarget ? t("kuku.scForceQuitMac") : t("kuku.scTaskMgr"), combo: "force_quit" },
                   { label: t("kuku.scScreenshot"), combo: "screenshot" },

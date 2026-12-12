@@ -102,6 +102,25 @@ const CODE_TO_HID: Record<string, number> = {
   NumpadDecimal: 0x63,
   IntlBackslash: 0x64,
   ContextMenu: 0x65,
+  NumpadEqual: 0x67,
+  F13: 0x68,
+  F14: 0x69,
+  F15: 0x6a,
+  F16: 0x6b,
+  F17: 0x6c,
+  F18: 0x6d,
+  F19: 0x6e,
+  F20: 0x6f,
+  F21: 0x70,
+  F22: 0x71,
+  F23: 0x72,
+  F24: 0x73,
+  AudioVolumeMute: 0x7f,
+  VolumeMute: 0x7f,
+  AudioVolumeUp: 0x80,
+  VolumeUp: 0x80,
+  AudioVolumeDown: 0x81,
+  VolumeDown: 0x81,
   ControlLeft: 0xe0,
   ShiftLeft: 0xe1,
   AltLeft: 0xe2,
@@ -112,6 +131,14 @@ const CODE_TO_HID: Record<string, number> = {
   AltRight: 0xe6,
   MetaRight: 0xe7,
   OSRight: 0xe7,
+  MediaPlayPause: 0xe8,
+  MediaTrackNext: 0xe9,
+  MediaTrackPrevious: 0xea,
+  BrightnessDown: 0xeb,
+  BrightnessUp: 0xec,
+  Eject: 0xed,
+  Fn: 0xee,
+  Globe: 0xee,
 };
 
 const KEY_OR_KEYCODE_FALLBACK: Record<string, [string, number]> = {
@@ -132,8 +159,19 @@ const KEY_OR_KEYCODE_FALLBACK: Record<string, [string, number]> = {
   ArrowUp: ["ArrowUp", 0x52],
   CapsLock: ["CapsLock", 0x39],
   NumLock: ["NumLock", 0x53],
+  Clear: ["NumLock", 0x53],
   ScrollLock: ["ScrollLock", 0x47],
   ContextMenu: ["ContextMenu", 0x65],
+  AudioVolumeMute: ["AudioVolumeMute", 0x7f],
+  AudioVolumeUp: ["AudioVolumeUp", 0x80],
+  AudioVolumeDown: ["AudioVolumeDown", 0x81],
+  MediaPlayPause: ["MediaPlayPause", 0xe8],
+  MediaTrackNext: ["MediaTrackNext", 0xe9],
+  MediaTrackPrevious: ["MediaTrackPrevious", 0xea],
+  BrightnessDown: ["BrightnessDown", 0xeb],
+  BrightnessUp: ["BrightnessUp", 0xec],
+  Eject: ["Eject", 0xed],
+  Fn: ["Fn", 0xee],
   " ": ["Space", 0x2c],
   "-": ["Minus", 0x2d],
   "_": ["Minus", 0x2d],
@@ -208,7 +246,7 @@ export function resolveKeyboardEventHid(e: {
   }
   if (key.startsWith("F") && key.length <= 3) {
     const fn = Number(key.slice(1));
-    if (Number.isInteger(fn) && fn >= 1 && fn <= 12) {
+    if (Number.isInteger(fn) && fn >= 1 && fn <= 24) {
       const c = `F${fn}`;
       return { code: c, usage: CODE_TO_HID[c] };
     }

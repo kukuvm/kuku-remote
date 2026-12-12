@@ -282,6 +282,55 @@ mod win_reg {
     }
 }
 
+#[cfg(target_os = "windows")]
+static WIN_AUTOSTART_CACHE_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0); // 0 = uncached, 1 = false, 2 = true
+#[cfg(target_os = "windows")]
+static WIN_AUTOSTART_CACHE_EPOCH_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+fn win_autostart_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+        .max(1)
+}
+
+#[cfg(target_os = "windows")]
+fn store_win_autostart_cache(enabled: bool) {
+    use std::sync::atomic::Ordering;
+    WIN_AUTOSTART_CACHE_STATE.store(if enabled { 2 } else { 1 }, Ordering::Release);
+    WIN_AUTOSTART_CACHE_EPOCH_MS.store(win_autostart_now_ms(), Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_autostart_uncached() -> bool {
+    if win_reg::query_run_entry_exists() {
+        return true;
+    }
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let task_path = sys_root.join(r"System32\Tasks\KuKuRemoteAutostart");
+    if task_path.is_file() {
+        return true;
+    }
+    // When running elevated (`requireAdministrator`), `System32\Tasks` is directly readable,
+    // so absence of `KuKuRemoteAutostart` on disk is authoritative with zero child processes.
+    if crate::desktop_host::is_process_elevated() {
+        return false;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("schtasks")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/Query", "/TN", "KuKuRemoteAutostart"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -297,14 +346,17 @@ pub fn is_autostart_enabled() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let task_exists = std::process::Command::new("schtasks")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/Query", "/TN", "KuKuRemoteAutostart"])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        task_exists || win_reg::query_run_entry_exists()
+        use std::sync::atomic::Ordering;
+        const CACHE_TTL_MS: u64 = 120_000;
+        let now = win_autostart_now_ms();
+        let cached = WIN_AUTOSTART_CACHE_STATE.load(Ordering::Acquire);
+        let cached_at = WIN_AUTOSTART_CACHE_EPOCH_MS.load(Ordering::Acquire);
+        if cached != 0 && now.saturating_sub(cached_at) < CACHE_TTL_MS {
+            return cached == 2;
+        }
+        let enabled = query_windows_autostart_uncached();
+        store_win_autostart_cache(enabled);
+        enabled
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -359,7 +411,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if enabled {
+        let res = if enabled {
             let exe = current_executable_string()?;
             let cmd_val = format!("\"{exe}\" --autostart");
             // Register highest-privilege Scheduled Task so `requireAdministrator` binary launches
@@ -392,7 +444,13 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
                 .args(["/Delete", "/TN", "KuKuRemoteAutostart", "/F"])
                 .output();
             win_reg::set_run_entry(None)
+        };
+        if let Ok(applied) = res {
+            store_win_autostart_cache(applied);
+        } else {
+            WIN_AUTOSTART_CACHE_STATE.store(0, std::sync::atomic::Ordering::Release);
         }
+        res
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {

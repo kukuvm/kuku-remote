@@ -1,19 +1,74 @@
 /**
  * KuKu-Remote Desktop Ergonomics Engine:
- * - Trackpad mode (mobile default): full-screen relative virtual cursor with natural acceleration curve,
+ * - Direct Touch mode (mobile default): tap/drag directly at finger position (zoom/pan aware),
+ *   1:1 finger-locked viewport pan when zoomed or soft-keyboard occluded, long-press right-click,
+ *   and 2-finger pinch-to-zoom & pan.
+ * - Trackpad mode: full-screen relative virtual cursor with natural acceleration curve,
  *   1-finger tap (left click), double-tap (double click), double-tap-and-drag or Left-Button hold+drag,
  *   1-finger long-press or 2-finger tap (right click), 2-finger slide (smooth wheel scroll),
- *   focal-point 2-finger pinch (1.0x–5.0x full-bleed viewport zoom), and container-aware edge auto-pan.
- * - Direct Touch mode: tap/drag directly at finger position (zoom/pan aware), long-press right-click,
- *   2-finger pinch-to-zoom & pan.
+ *   focal-point 2-finger pinch (1.0x–8.0x full-bleed viewport zoom), and container-aware edge auto-pan.
  * - Desktop Native Mouse mode: zero-lag rAF-coalesced hover, instant click/drag, side buttons,
  *   and Pointer Lock relative mouse for 3D/FPS games.
  */
 
 export type DesktopTouchMode = "trackpad" | "touch";
 
+export const DESKTOP_TOUCH_MODE_KEY = "kuku.remote.desktopTouchMode.v1";
+
+function getStorageSafe(): Storage | null {
+  if (typeof window !== "undefined") {
+    try {
+      return window.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof globalThis !== "undefined") {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    if (desc && "value" in desc && desc.value) {
+      return desc.value as Storage;
+    }
+  }
+  return null;
+}
+
+function normalizeZero(v: number): number {
+  return Object.is(v, -0) ? 0 : v;
+}
+
+export function loadDesktopTouchMode(
+  fallback: DesktopTouchMode = "touch"
+): DesktopTouchMode {
+  try {
+    const storage = getStorageSafe();
+    if (!storage) return fallback;
+    const raw = storage.getItem(DESKTOP_TOUCH_MODE_KEY);
+    if (raw === null) return fallback;
+    const trimmed = raw.trim();
+    if (trimmed === "trackpad" || trimmed === "touch") {
+      return trimmed;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveDesktopTouchMode(mode: DesktopTouchMode): void {
+  if (mode !== "trackpad" && mode !== "touch") return;
+  try {
+    const storage = getStorageSafe();
+    if (!storage) return;
+    storage.setItem(DESKTOP_TOUCH_MODE_KEY, mode);
+  } catch {
+    // Ignore storage quota or private-mode security errors.
+  }
+}
+
+export const MAX_MOBILE_VIEWPORT_ZOOM = 8;
+
 export interface ViewportTransform {
-  zoom: number; // 1.0 .. 5.0
+  zoom: number; // 1.0 .. 8.0
   panX: number; // -maxPan .. +maxPan in normalized stageBox width units
   panY: number; // -maxPan .. +maxPan in normalized stageBox height units
 }
@@ -40,7 +95,7 @@ export interface LayoutBoxZoomStyle {
  */
 export function computeLayoutBoxZoomStyle(vp: ViewportTransform): LayoutBoxZoomStyle {
   const hasZoom = vp.zoom > 1.005;
-  const hasPan = Math.abs(vp.panX) > 0.005 || Math.abs(vp.panY) > 0.005;
+  const hasPan = Math.abs(vp.panX) > 0.0005 || Math.abs(vp.panY) > 0.0005;
   if (!hasZoom && !hasPan) {
     return {
       position: "relative",
@@ -84,31 +139,49 @@ export function applyLayoutBoxZoomToElement(
  * Determines whether mobile desktop-stage rendering should switch to nearest-neighbor (`pixelated`)
  * sampling based on effective physical device pixels per remote pixel and pinch zoom level.
  */
-export function isMobileCrispPixelated(mobilePhysScale: number, zoom: number): boolean {
+export function isMobileCrispPixelated(mobilePhysScale: number, zoom = 1): boolean {
+  void zoom;
   if (!Number.isFinite(mobilePhysScale) || mobilePhysScale <= 0) return false;
-  if (mobilePhysScale >= 1.95) return true;
-  if (zoom >= 1.25) {
-    const nearestInt = Math.round(mobilePhysScale);
-    return nearestInt >= 1 && Math.abs(mobilePhysScale - nearestInt) <= 0.04;
-  }
-  return false;
+  const nearest = Math.round(mobilePhysScale);
+  return nearest >= 1 && Math.abs(mobilePhysScale - nearest) <= 0.04;
 }
 
-export function clampViewport(
-  v: ViewportTransform,
+interface ViewportPanBounds {
+  zoom: number;
+  normZoom: number;
+  minPanX: number;
+  maxPanX: number;
+  minPanY: number;
+  maxPanY: number;
+  hasObstacle: boolean;
+}
+
+function computeViewportPanBounds(
+  rawZoomInput: number,
   boxWidth = 0,
   boxHeight = 0,
   wrapWidth = 0,
-  wrapHeight = 0
-): ViewportTransform {
-  const zoom = Math.min(5, Math.max(1, v.zoom));
-  // Reserve extra edge clearance (~44px X, ~68px Y) whenever zoomed > 1.01x so the top menu bar (ny=0)
-  // and bottom taskbar/dock (ny=1) can always pan clear of floating HUD pills and bottom controls.
+  wrapHeight = 0,
+  bottomObstaclePx = 0,
+  rightObstaclePx = 0
+): ViewportPanBounds {
+  const zoom = Math.min(
+    MAX_MOBILE_VIEWPORT_ZOOM,
+    Math.max(1, Number.isFinite(rawZoomInput) ? rawZoomInput : 1)
+  );
+  const safeBottomObs =
+    Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
+  const safeRightObs =
+    Number.isFinite(rightObstaclePx) && rightObstaclePx > 0 ? rightObstaclePx : 0;
+
+  // Reserve extra edge clearance (~72px X, ~68px Y) whenever zoomed > 1.01x so landscape
+  // right toolbar rail (68px), left edge pills, top menu bar (ny=0), and bottom taskbar/dock (ny=1)
+  // can always pan clear of floating HUD pills and bottom controls.
   const hudAllowanceX =
     zoom > 1.01
       ? boxWidth > 0
-        ? Math.min(0.16, 44 / (boxWidth * zoom))
-        : 0.06
+        ? Math.min(0.18, 72 / (boxWidth * zoom))
+        : 0.08
       : 0;
   const hudAllowanceY =
     zoom > 1.01
@@ -126,16 +199,255 @@ export function clampViewport(
     boxHeight > 0 && wrapHeight > boxHeight
       ? Math.max(0, (wrapHeight - boxHeight * 0.35) / (2 * boxHeight * zoom))
       : 0;
-  const maxPanX = Math.min(0.88, Math.max(zoomBoundX, containerBoundX));
-  const maxPanY = Math.min(0.88, Math.max(zoomBoundY, containerBoundY));
-  if (zoom <= 1.005 && Math.abs(v.panX) < 0.008 && Math.abs(v.panY) < 0.008) {
+  const maxPanXBase = Math.min(0.88, Math.max(zoomBoundX, containerBoundX));
+  const maxPanYBase = Math.min(0.88, Math.max(zoomBoundY, containerBoundY));
+
+  let minPanX = -maxPanXBase;
+  let maxPanX = maxPanXBase;
+  if (safeRightObs > 0 && boxWidth > 0) {
+    const leftObstacleAllowanceX = Math.min(0.12, 28 / (boxWidth * zoom));
+    minPanX = Math.max(-0.95, -maxPanXBase - (safeRightObs + 18) / (boxWidth * zoom));
+    maxPanX = Math.min(0.88, maxPanXBase + leftObstacleAllowanceX);
+  }
+
+  let minPanY = -maxPanYBase;
+  let maxPanY = maxPanYBase;
+  if (safeBottomObs > 0 && boxHeight > 0) {
+    const topObstacleAllowanceY = Math.min(0.12, 28 / (boxHeight * zoom));
+    minPanY = Math.max(-0.95, -maxPanYBase - (safeBottomObs + 18) / (boxHeight * zoom));
+    maxPanY = Math.min(0.88, maxPanYBase + topObstacleAllowanceY);
+  }
+
+  return {
+    zoom,
+    normZoom: zoom <= 1.005 ? 1 : zoom,
+    minPanX,
+    maxPanX,
+    minPanY,
+    maxPanY,
+    hasObstacle: safeBottomObs > 0 || safeRightObs > 0,
+  };
+}
+
+export function clampViewport(
+  v: ViewportTransform,
+  boxWidth = 0,
+  boxHeight = 0,
+  wrapWidth = 0,
+  wrapHeight = 0,
+  bottomObstaclePx = 0,
+  rightObstaclePx = 0
+): ViewportTransform {
+  const bounds = computeViewportPanBounds(
+    v.zoom,
+    boxWidth,
+    boxHeight,
+    wrapWidth,
+    wrapHeight,
+    bottomObstaclePx,
+    rightObstaclePx
+  );
+  const rawPanX = Number.isFinite(v.panX) ? v.panX : 0;
+  const rawPanY = Number.isFinite(v.panY) ? v.panY : 0;
+  const snapEps = bounds.hasObstacle ? 0.004 : 0.008;
+  if (
+    bounds.zoom <= 1.005 &&
+    Math.abs(rawPanX) < snapEps &&
+    Math.abs(rawPanY) < snapEps
+  ) {
     return { zoom: 1, panX: 0, panY: 0 };
   }
   return {
-    zoom: zoom <= 1.005 ? 1 : zoom,
-    panX: Math.min(maxPanX, Math.max(-maxPanX, v.panX)),
-    panY: Math.min(maxPanY, Math.max(-maxPanY, v.panY)),
+    zoom: bounds.normZoom,
+    panX: normalizeZero(Math.min(bounds.maxPanX, Math.max(bounds.minPanX, rawPanX))),
+    panY: normalizeZero(Math.min(bounds.maxPanY, Math.max(bounds.minPanY, rawPanY))),
   };
+}
+
+/**
+ * Returns `true` whenever the remote desktop stage is zoomed, actively panned, or partially
+ * occluded by a bottom/right obstacle (such as a landscape soft keyboard + IME dock) so
+ * 1-finger drag can pan the canvas smoothly.
+ */
+export function isViewportPannable(
+  vp: ViewportTransform,
+  boxWidth = 0,
+  boxHeight = 0,
+  wrapWidth = 0,
+  wrapHeight = 0,
+  bottomObstaclePx = 0,
+  rightObstaclePx = 0
+): boolean {
+  if (vp.zoom > 1.01) return true;
+  if (Math.abs(vp.panX) > 0.005 || Math.abs(vp.panY) > 0.005) return true;
+  const safeBottomObs =
+    Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
+  if (
+    safeBottomObs > 4 &&
+    boxHeight > 0 &&
+    boxHeight * vp.zoom > Math.max(40, (wrapHeight || boxHeight) - safeBottomObs) + 2
+  ) {
+    return true;
+  }
+  const safeRightObs =
+    Number.isFinite(rightObstaclePx) && rightObstaclePx > 0 ? rightObstaclePx : 0;
+  if (
+    safeRightObs > 4 &&
+    boxWidth > 0 &&
+    boxWidth * vp.zoom > Math.max(40, (wrapWidth || boxWidth) - safeRightObs) + 2
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pans the viewport 1:1 with physical finger movement `(dxPx, dyPx)` across portrait,
+ * native landscape, and `cssRotated90` orientations, using smooth ratchet clamping so
+ * over-panned states from `computeVirtualMouseEdgePan` never jump on the first drag frame.
+ */
+export function panViewportByPixels(
+  prev: ViewportTransform,
+  dxPx: number,
+  dyPx: number,
+  boxWidth: number,
+  boxHeight: number,
+  wrapWidth = 0,
+  wrapHeight = 0,
+  rotated90 = false,
+  bottomObstaclePx = 0,
+  rightObstaclePx = 0
+): ViewportTransform {
+  const bounds = computeViewportPanBounds(
+    prev.zoom,
+    boxWidth,
+    boxHeight,
+    wrapWidth,
+    wrapHeight,
+    bottomObstaclePx,
+    rightObstaclePx
+  );
+  const zoom = bounds.normZoom;
+  const safeDx = Number.isFinite(dxPx) ? dxPx : 0;
+  const safeDy = Number.isFinite(dyPx) ? dyPx : 0;
+  const localDx = rotated90 ? safeDy : safeDx;
+  const localDy = rotated90 ? -safeDx : safeDy;
+
+  const prevPanX = Number.isFinite(prev.panX) ? prev.panX : 0;
+  const prevPanY = Number.isFinite(prev.panY) ? prev.panY : 0;
+  const rawPanX = prevPanX + localDx / Math.max(1, boxWidth * zoom);
+  const rawPanY = prevPanY + localDy / Math.max(1, boxHeight * zoom);
+
+  // Compute standard clamped reference and apply ratchet clamping so if `prev` was over-panned
+  // beyond standard bounds (e.g. via `computeVirtualMouseEdgePan`), the first 1-finger drag frame
+  // never jumps abruptly: outward drift is blocked while inward drag ratchets smoothly.
+  const stdClamped = clampViewport(
+    { zoom, panX: rawPanX, panY: rawPanY },
+    boxWidth,
+    boxHeight,
+    wrapWidth,
+    wrapHeight,
+    bottomObstaclePx,
+    rightObstaclePx
+  );
+  const targetMinX = Math.min(bounds.minPanX, stdClamped.panX, prevPanX);
+  const targetMaxX = Math.max(bounds.maxPanX, stdClamped.panX, prevPanX);
+  const targetMinY = Math.min(bounds.minPanY, stdClamped.panY, prevPanY);
+  const targetMaxY = Math.max(bounds.maxPanY, stdClamped.panY, prevPanY);
+
+  return {
+    zoom,
+    panX: normalizeZero(Math.min(targetMaxX, Math.max(targetMinX, rawPanX))),
+    panY: normalizeZero(Math.min(targetMaxY, Math.max(targetMinY, rawPanY))),
+  };
+}
+
+/**
+ * Pans the viewport so a tapped/focused remote normalized point `(targetNx, targetNy)` is placed
+ * comfortably inside the clear visible band above any bottom/right soft-keyboard obstacle.
+ */
+export function panViewportToRevealPoint(
+  targetNx: number,
+  targetNy: number,
+  vp: ViewportTransform,
+  boxWidth: number,
+  boxHeight: number,
+  wrapWidth = 0,
+  wrapHeight = 0,
+  bottomObstaclePx = 0,
+  rightObstaclePx = 0,
+  stageOffsetTop = 0,
+  stageOffsetLeft = 0
+): ViewportTransform {
+  if (boxWidth <= 0 || boxHeight <= 0) return vp;
+  const zoom = Math.min(
+    MAX_MOBILE_VIEWPORT_ZOOM,
+    Math.max(1, Number.isFinite(vp.zoom) ? vp.zoom : 1)
+  );
+  const clampedNx = Math.min(1, Math.max(0, Number.isFinite(targetNx) ? targetNx : 0.5));
+  const clampedNy = Math.min(1, Math.max(0, Number.isFinite(targetNy) ? targetNy : 0.5));
+  const safeBottomObs =
+    Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
+  const safeRightObs =
+    Number.isFinite(rightObstaclePx) && rightObstaclePx > 0 ? rightObstaclePx : 0;
+  const effOffsetTop = Number.isFinite(stageOffsetTop) ? stageOffsetTop : 0;
+  const effOffsetLeft = Number.isFinite(stageOffsetLeft) ? stageOffsetLeft : 0;
+
+  const effWrapH = wrapHeight > 0 ? wrapHeight : boxHeight;
+  const visibleWrapH = Math.max(48, effWrapH - safeBottomObs);
+  const topMargin = Math.min(34, visibleWrapH * 0.22);
+  const bottomMargin = Math.min(24, visibleWrapH * 0.18);
+  const clearWrapTop = topMargin;
+  const clearWrapBottom = Math.max(clearWrapTop + 16, visibleWrapH - bottomMargin);
+
+  let nextPanX = Number.isFinite(vp.panX) ? vp.panX : 0;
+  let nextPanY = Number.isFinite(vp.panY) ? vp.panY : 0;
+
+  const wrapY = effOffsetTop + boxHeight * (0.5 + zoom * (clampedNy - 0.5 + nextPanY));
+  if (wrapY < clearWrapTop || wrapY > clearWrapBottom) {
+    const idealWrapY = clearWrapTop + (clearWrapBottom - clearWrapTop) * 0.58;
+    const idealBoxFracY = (idealWrapY - effOffsetTop) / Math.max(1, boxHeight);
+    nextPanY = (idealBoxFracY - 0.5) / zoom - (clampedNy - 0.5);
+  }
+
+  const effWrapW = wrapWidth > 0 ? wrapWidth : boxWidth;
+  const visibleWrapW = Math.max(48, effWrapW - safeRightObs);
+  if (
+    safeRightObs > 0 ||
+    boxWidth * zoom > visibleWrapW + 0.5 ||
+    Math.abs(nextPanX) > 0.005
+  ) {
+    const marginX = Math.min(34, visibleWrapW * 0.18);
+    const clearWrapLeft = marginX;
+    const clearWrapRight = Math.max(clearWrapLeft + 16, visibleWrapW - marginX);
+    const wrapX = effOffsetLeft + boxWidth * (0.5 + zoom * (clampedNx - 0.5 + nextPanX));
+    if (wrapX < clearWrapLeft || wrapX > clearWrapRight) {
+      const idealWrapX =
+        safeRightObs > 0
+          ? clearWrapLeft + (clearWrapRight - clearWrapLeft) * 0.58
+          : clearWrapLeft + (clearWrapRight - clearWrapLeft) * 0.5;
+      const idealBoxFracX = (idealWrapX - effOffsetLeft) / Math.max(1, boxWidth);
+      nextPanX = (idealBoxFracX - 0.5) / zoom - (clampedNx - 0.5);
+    }
+  }
+
+  const clamped = clampViewport(
+    { zoom, panX: nextPanX, panY: nextPanY },
+    boxWidth,
+    boxHeight,
+    wrapWidth,
+    wrapHeight,
+    safeBottomObs,
+    safeRightObs
+  );
+  if (
+    Math.abs(clamped.zoom - vp.zoom) < 0.002 &&
+    Math.abs(clamped.panX - vp.panX) < 0.002 &&
+    Math.abs(clamped.panY - vp.panY) < 0.002
+  ) {
+    return vp;
+  }
+  return clamped;
 }
 
 /**
@@ -152,17 +464,27 @@ export function pinchZoomAround(
   boxWidth: number,
   boxHeight: number,
   wrapWidth = 0,
-  wrapHeight = 0
+  wrapHeight = 0,
+  bottomObstaclePx = 0,
+  rightObstaclePx = 0
 ): ViewportTransform {
   const z0 = Math.max(1, prev.zoom);
-  const z1 = Math.min(5, Math.max(1, nextRawZoom));
+  const z1 = Math.min(MAX_MOBILE_VIEWPORT_ZOOM, Math.max(1, nextRawZoom));
   const ax = Math.min(1, Math.max(0, anchorNx)) - 0.5;
   const ay = Math.min(1, Math.max(0, anchorNy)) - 0.5;
   const dSx = midDxPx / Math.max(1, boxWidth);
   const dSy = midDyPx / Math.max(1, boxHeight);
   const panX1 = (z0 / z1) * (ax + prev.panX) + dSx / z1 - ax;
   const panY1 = (z0 / z1) * (ay + prev.panY) + dSy / z1 - ay;
-  return clampViewport({ zoom: z1, panX: panX1, panY: panY1 }, boxWidth, boxHeight, wrapWidth, wrapHeight);
+  return clampViewport(
+    { zoom: z1, panX: panX1, panY: panY1 },
+    boxWidth,
+    boxHeight,
+    wrapWidth,
+    wrapHeight,
+    bottomObstaclePx,
+    rightObstaclePx
+  );
 }
 
 /**
@@ -227,9 +549,9 @@ export function computeTrackpadDelta(
 }
 
 /**
- * Auto-pans a zoomed viewport smoothly whenever the virtual trackpad cursor nears the visible
- * edges of the full-screen viewport container — accounting for full-bleed portrait expansion
- * where `wrapHeight` may already reveal more of `boxHeight * zoom`.
+ * Auto-pans a zoomed or keyboard-occluded viewport smoothly whenever the virtual trackpad cursor
+ * nears the visible edges of the viewport container — accounting for full-bleed portrait expansion
+ * and bottom/right soft-keyboard occlusion even at `zoom === 1`.
  */
 export function autoPanForCursor(
   cursorNx: number,
@@ -238,40 +560,66 @@ export function autoPanForCursor(
   boxWidth = 0,
   boxHeight = 0,
   wrapWidth = 0,
-  wrapHeight = 0
+  wrapHeight = 0,
+  bottomObstaclePx = 0,
+  rightObstaclePx = 0
 ): ViewportTransform {
-  if (vp.zoom <= 1.005 && Math.abs(vp.panX) < 0.008 && Math.abs(vp.panY) < 0.008) {
+  const safeBottomObs =
+    Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
+  const safeRightObs =
+    Number.isFinite(rightObstaclePx) && rightObstaclePx > 0 ? rightObstaclePx : 0;
+  if (
+    vp.zoom <= 1.005 &&
+    Math.abs(vp.panX) < 0.008 &&
+    Math.abs(vp.panY) < 0.008 &&
+    safeBottomObs <= 0 &&
+    safeRightObs <= 0
+  ) {
     return vp;
   }
-  // Unclamped visible half-span of `wrap` in normalized [0..1] remote desktop coordinates.
+  const effWrapW = wrapWidth > 0 ? wrapWidth : boxWidth;
+  const effWrapH = wrapHeight > 0 ? wrapHeight : boxHeight;
+  const visibleWrapW = effWrapW > 0 ? Math.max(48, effWrapW - safeRightObs) : 0;
+  const visibleWrapH = effWrapH > 0 ? Math.max(48, effWrapH - safeBottomObs) : 0;
+
+  // Unclamped visible half-span of the unobstructed `wrap` window in normalized [0..1] remote desktop coordinates.
   // Never clamp to 0.5 before checking bounds: in portrait mode (`wrapHeight > boxHeight * zoom`),
   // clamping to 0.5 previously disabled ALL vertical follow even when `panY` or keyboard/HUD offsets
   // placed top/bottom edges of the canvas outside the visible viewport!
   const rawHalfVisX =
-    boxWidth > 0 && wrapWidth > 0
-      ? wrapWidth / (2 * boxWidth * vp.zoom)
+    boxWidth > 0 && visibleWrapW > 0
+      ? visibleWrapW / (2 * boxWidth * vp.zoom)
       : 0.5 / vp.zoom;
   const rawHalfVisY =
-    boxHeight > 0 && wrapHeight > 0
-      ? wrapHeight / (2 * boxHeight * vp.zoom)
+    boxHeight > 0 && visibleWrapH > 0
+      ? visibleWrapH / (2 * boxHeight * vp.zoom)
       : 0.5 / vp.zoom;
 
   const safeHalfX = Math.max(0.035, rawHalfVisX * 0.84);
   const safeHalfY = Math.max(0.035, rawHalfVisY * 0.80);
 
-  const viewCenterX = 0.5 - vp.panX;
-  const viewCenterY = 0.5 - vp.panY;
+  const obstacleShiftX =
+    boxWidth > 0 && effWrapW > 0 && safeRightObs > 0
+      ? (effWrapW - visibleWrapW) / (2 * boxWidth * vp.zoom)
+      : 0;
+  const obstacleShiftY =
+    boxHeight > 0 && effWrapH > 0 && safeBottomObs > 0
+      ? (effWrapH - visibleWrapH) / (2 * boxHeight * vp.zoom)
+      : 0;
+
+  const viewCenterX = 0.5 - vp.panX - obstacleShiftX;
+  const viewCenterY = 0.5 - vp.panY - obstacleShiftY;
   let nextCenterX = viewCenterX;
   let nextCenterY = viewCenterY;
 
-  if (safeHalfX < 0.5 || Math.abs(vp.panX) > 0.005) {
+  if (safeHalfX < 0.5 || Math.abs(vp.panX) > 0.005 || safeRightObs > 0) {
     const minX = viewCenterX - safeHalfX;
     const maxX = viewCenterX + safeHalfX;
     if (cursorNx < minX) nextCenterX -= minX - cursorNx;
     else if (cursorNx > maxX) nextCenterX += cursorNx - maxX;
   }
 
-  if (safeHalfY < 0.5 || Math.abs(vp.panY) > 0.005) {
+  if (safeHalfY < 0.5 || Math.abs(vp.panY) > 0.005 || safeBottomObs > 0) {
     const minY = viewCenterY - safeHalfY;
     const maxY = viewCenterY + safeHalfY;
     if (cursorNy < minY) nextCenterY -= minY - cursorNy;
@@ -282,13 +630,15 @@ export function autoPanForCursor(
   return clampViewport(
     {
       zoom: vp.zoom,
-      panX: 0.5 - nextCenterX,
-      panY: 0.5 - nextCenterY,
+      panX: vp.panX - (nextCenterX - viewCenterX),
+      panY: vp.panY - (nextCenterY - viewCenterY),
     },
     boxWidth,
     boxHeight,
     wrapWidth,
-    wrapHeight
+    wrapHeight,
+    safeBottomObs,
+    safeRightObs
   );
 }
 

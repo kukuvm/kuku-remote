@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
+import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import type {
   AccountSessionView,
   ConnectedHostView,
   DeviceEnrollTokenView,
+  DiscoveredPeer,
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
@@ -68,6 +70,8 @@ interface AddDeviceModalProps {
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onScanLan: () => void;
+  discoveredPeers?: DiscoveredPeer[];
+  onConnectAddr?: (addr: string, pin?: string | null, label?: string) => void;
   onConnectManual: () => void;
   onConnectPeerId: () => void;
   onAddSelfHosted: () => void;
@@ -103,7 +107,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     pinInput,
     setPinInput,
     connecting,
-    scanning: _scanning,
+    scanning,
     officialNodes,
     selectedOfficialNodeId,
     setSelectedOfficialNodeId,
@@ -124,7 +128,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     setShLinkModeInput,
     onOpenQrScanner,
     onOpenAuthModal,
-    onScanLan: _onScanLan,
+    onScanLan,
+    discoveredPeers,
+    onConnectAddr,
     onConnectManual,
     onConnectPeerId,
     onAddSelfHosted,
@@ -132,6 +138,8 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   } = props;
 
   const [tab, setTab] = useState<AddDeviceTab>(initialTab);
+  const [localDiscovered, setLocalDiscovered] = useState<DiscoveredPeer[]>([]);
+  const [localScanning, setLocalScanning] = useState(false);
   const [editingPrivateNode, setEditingPrivateNode] = useState(false);
   const [linuxPresetName, setLinuxPresetName] = useState("");
   const [linuxInstallMode, setLinuxInstallMode] = useState<"server" | "desktop" | "user">("server");
@@ -297,6 +305,41 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   const remainingFmt = `${String(Math.floor(remainingSecs / 60)).padStart(2, "0")}:${String(
     remainingSecs % 60
   ).padStart(2, "0")}`;
+
+  const effectiveDiscovered =
+    discoveredPeers && discoveredPeers.length > 0 ? discoveredPeers : localDiscovered;
+  const effectiveScanning = scanning || localScanning;
+
+  const handleTriggerLanScan = useCallback(() => {
+    if (isWebControllerRuntime() || localScanning) return;
+    onScanLan();
+    setLocalScanning(true);
+    void remoteApi
+      .scanLanHosts(650)
+      .then((peers) => setLocalDiscovered(peers))
+      .catch(() => {})
+      .finally(() => setLocalScanning(false));
+  }, [localScanning, onScanLan]);
+
+  useEffect(() => {
+    if (!open || tab !== "lan" || isWebControllerRuntime()) return;
+    handleTriggerLanScan();
+  }, [open, tab]);
+
+  const handleSubmitPeerIdOrAddr = () => {
+    const trimmed = peerIdInput.trim();
+    if (!trimmed || connecting || privateBusy) return;
+    if (/[.:a-zA-Z]/.test(trimmed)) {
+      if (onConnectAddr) {
+        onConnectAddr(trimmed, pinInput);
+      } else {
+        setManualAddr(trimmed);
+        onConnectManual();
+      }
+      return;
+    }
+    onConnectPeerId();
+  };
 
   if (!open) return null;
 
@@ -720,7 +763,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
               </div>
             )}
 
-            {/* Target 9-Digit Peer ID + Security Code / Custom Password */}
+            {/* Target 9-Digit Peer ID / LAN IP / Hostname + Security Code / Custom Password */}
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
                 {t("hosts.connectByPeerIdTitle")}
@@ -733,7 +776,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", fontSize: 13.5 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
-                    onConnectPeerId();
+                    handleSubmitPeerIdOrAddr();
                   }
                 }}
               />
@@ -745,7 +788,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 placeholder={t("hosts.privatePinPlaceholder")}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
-                    onConnectPeerId();
+                    handleSubmitPeerIdOrAddr();
                   }
                 }}
               />
@@ -753,7 +796,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 type="button"
                 className="kr-btn primary"
                 disabled={connecting || privateBusy || !peerIdInput.trim()}
-                onClick={onConnectPeerId}
+                onClick={handleSubmitPeerIdOrAddr}
               >
                 {connecting ? t("hosts.connectingBtn") : t("hosts.connectByPeerIdAction")}
               </button>
@@ -855,25 +898,129 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
                     </button>
                   </div>
+                  <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 6 }}>
+                    <summary className="kr-details-toggle">
+                      <span style={{ fontSize: 11.5 }}>{t("relayDeploy.inlineToggleTitle")}</span>
+                      <span>▾</span>
+                    </summary>
+                    <div style={{ marginTop: 8 }}>
+                      <SelfHostedRelayQuickDeployCard
+                        t={t}
+                        language={language}
+                        syncedAccessKey={privateKeyInput}
+                        onSyncAccessKey={setPrivateKeyInput}
+                        onShowToast={onShowToast}
+                        compact
+                      />
+                    </div>
+                  </details>
                 </div>
               </details>
             )}
           </div>
         )}
 
-        {/* ================= TAB 2: LAN SCAN & MANUAL IP:PORT ================= */}
+        {/* ================= TAB 3: LAN SCAN & MANUAL IP:PORT / HOSTNAME ================= */}
         {tab === "lan" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
-                IP:Port
+                {t("hosts.lanDirectFormTitle")}
               </span>
+              {!isWebControllerRuntime() && (
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 27, minHeight: 27, padding: "0 10px", fontSize: 11.5 }}
+                  disabled={effectiveScanning}
+                  onClick={handleTriggerLanScan}
+                >
+                  {effectiveScanning ? t("hosts.scanningBtn") : t("hosts.scanLanBtn")}
+                </button>
+              )}
             </div>
+
+            {!isWebControllerRuntime() && effectiveDiscovered.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  maxHeight: 168,
+                  overflowY: "auto",
+                }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
+                  {t("hosts.lanDiscoveredListTitle", { count: effectiveDiscovered.length })}
+                </div>
+                {effectiveDiscovered.map((peer) => (
+                  <button
+                    key={`${peer.beacon.host_id}:${peer.addr}`}
+                    type="button"
+                    className="kr-btn"
+                    disabled={connecting}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      height: "auto",
+                      minHeight: 34,
+                      padding: "6px 10px",
+                      textAlign: "left",
+                    }}
+                    onClick={() => {
+                      setManualAddr(peer.addr);
+                      if (onConnectAddr) {
+                        onConnectAddr(peer.addr, pinInput, peer.beacon.host_name);
+                      }
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          color: "var(--text-strong)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {peer.beacon.host_name}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-secondary)",
+                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                        }}
+                      >
+                        {peer.addr} · {peer.beacon.platform}
+                      </div>
+                    </div>
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--accent-text)", flexShrink: 0 }}>
+                      {t("hosts.connectBtn")}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
             <input
               className="kr-input"
               value={manualAddr}
               onChange={(e) => setManualAddr(e.target.value)}
               placeholder={t("hosts.manualAddrPlaceholder")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && manualAddr.trim() && !connecting) {
+                  onConnectManual();
+                }
+              }}
             />
             <input
               className="kr-input"
@@ -881,6 +1028,11 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
               value={pinInput}
               onChange={(e) => setPinInput(e.target.value)}
               placeholder={t("hosts.pinPlaceholder")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && manualAddr.trim() && !connecting) {
+                  onConnectManual();
+                }
+              }}
             />
             <button
               type="button"
@@ -924,6 +1076,29 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     </option>
                   ))}
                 </select>
+                <details
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--bg-surface)",
+                  }}
+                >
+                  <summary className="kr-details-toggle">
+                    <span style={{ fontSize: 11.5 }}>{t("relayDeploy.inlineToggleTitle")}</span>
+                    <span>▾</span>
+                  </summary>
+                  <div style={{ marginTop: 8 }}>
+                    <SelfHostedRelayQuickDeployCard
+                      t={t}
+                      language={language}
+                      syncedAccessKey={shKeyInput}
+                      onSyncAccessKey={setShKeyInput}
+                      onShowToast={onShowToast}
+                      compact
+                    />
+                  </div>
+                </details>
                 <input
                   className="kr-input"
                   value={shNameInput}

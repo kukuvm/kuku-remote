@@ -321,6 +321,8 @@ pub struct ActiveControllerSessionView {
     pub client_platform: String,
     pub peer_addr: String,
     pub is_relay: bool,
+    #[serde(default)]
+    pub is_lan: bool,
     pub connected_at_ms: u64,
     pub last_activity_kind: String,
     #[serde(default)]
@@ -436,6 +438,34 @@ pub struct AgentHostStatusView {
     pub active_pty_sessions: u32,
     pub host_identity_pubkey_hex: Option<String>,
     pub trusted_controller_count: usize,
+    #[serde(default)]
+    pub lan_only_mode: bool,
+    #[serde(default)]
+    pub guard_banner_mode: String,
+    #[serde(default)]
+    pub local_lan_ips: Vec<String>,
+}
+
+fn collect_clean_local_lan_ips() -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in detect_local_lan_ips(0) {
+        let ip_opt = raw
+            .parse::<std::net::SocketAddr>()
+            .map(|sa| sa.ip())
+            .ok()
+            .or_else(|| raw.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok());
+        if let Some(ip) = ip_opt
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && kuku_remote::is_lan_or_private_ip(ip)
+        {
+            let s = ip.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 impl OhosAgentHostBackend {
@@ -1045,6 +1075,9 @@ impl OhosAgentHostBackend {
             active_pty_sessions: 0,
             host_identity_pubkey_hex: pubkey_hex,
             trusted_controller_count: trusted_count,
+            lan_only_mode: false,
+            guard_banner_mode: "lan_silent".to_owned(),
+            local_lan_ips: collect_clean_local_lan_ips(),
         };
         serde_json::to_value(view).unwrap_or_else(|_| json!({}))
     }
@@ -1512,6 +1545,7 @@ impl RemoteHostBackend for OhosAgentHostBackend {
         is_relay: bool,
     ) {
         let now = now_epoch_ms();
+        let is_lan = !is_relay && kuku_remote::is_lan_or_private_peer_desc(peer_desc);
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|c| c.session_id != session_id);
             list.push(ActiveControllerSessionView {
@@ -1520,6 +1554,7 @@ impl RemoteHostBackend for OhosAgentHostBackend {
                 client_platform: client_platform.to_owned(),
                 peer_addr: peer_desc.to_owned(),
                 is_relay,
+                is_lan,
                 connected_at_ms: now,
                 last_activity_kind: "connected".to_owned(),
                 last_activity_detail: None,
@@ -1843,6 +1878,7 @@ impl RemoteHostBackend for OhosAgentHostBackend {
                 line_units,
                 dx,
                 dy,
+                ..
             } => {
                 let ev = OhosInjectedInputEvent {
                     kind: OHOS_INPUT_KIND_WHEEL,
@@ -1928,7 +1964,10 @@ impl RemoteHostBackend for OhosAgentHostBackend {
                     json!({ "action": "clipboard_write", "text": txt }),
                 );
             }
-            KrpInputPacket::NavAction(_) | KrpInputPacket::Gamepad { .. } => {}
+            KrpInputPacket::NavAction(_)
+            | KrpInputPacket::Gamepad { .. }
+            | KrpInputPacket::TrackpadGesture { .. }
+            | KrpInputPacket::TargetBind { .. } => {}
         }
         Ok(())
     }

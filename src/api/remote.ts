@@ -62,6 +62,12 @@ const reusablePtrU8_11 = new Uint8Array(reusablePtrBuf11);
 const reusableWheelBuf10 = new ArrayBuffer(10);
 const reusableWheelView10 = new DataView(reusableWheelBuf10);
 const reusableWheelU8_10 = new Uint8Array(reusableWheelBuf10);
+const reusableWheelBuf11 = new ArrayBuffer(11);
+const reusableWheelView11 = new DataView(reusableWheelBuf11);
+const reusableWheelU8_11 = new Uint8Array(reusableWheelBuf11);
+const reusableGestureBuf11 = new ArrayBuffer(11);
+const reusableGestureView11 = new DataView(reusableGestureBuf11);
+const reusableGestureU8_11 = new Uint8Array(reusableGestureBuf11);
 const textEncoder = new TextEncoder();
 
 function getOpenFrameSocket(hostId: string): WebSocket | null {
@@ -596,6 +602,17 @@ export const remoteApi = {
       .catch(() => false);
   },
 
+  setNativeTrackpadCapture(enabled: boolean): Promise<boolean> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("set_native_trackpad_capture", {
+      enabled,
+    })
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
+  },
+
   setRemoteCursorCapture(
     hostId: string,
     targetId: string,
@@ -716,7 +733,8 @@ export const remoteApi = {
     targetId: string,
     maxFps = 144,
     preferH264 = false,
-    preferHevc = false
+    preferHevc = false,
+    dedicatedSlot?: boolean
   ): Promise<void> {
     return invoke<void>("subscribe_remote_stream", {
       hostId,
@@ -724,11 +742,20 @@ export const remoteApi = {
       maxFps,
       preferH264,
       preferHevc,
+      dedicatedSlot: dedicatedSlot ?? null,
     });
   },
 
-  unsubscribeRemoteStream(hostId: string): Promise<void> {
-    return invoke<void>("unsubscribe_remote_stream", { hostId });
+  unsubscribeRemoteStream(
+    hostId: string,
+    targetId?: string | null,
+    dedicatedSlot?: boolean
+  ): Promise<void> {
+    return invoke<void>("unsubscribe_remote_stream", {
+      hostId,
+      targetId: targetId ?? null,
+      dedicatedSlot: dedicatedSlot ?? null,
+    });
   },
 
   reconnectHostViaRelay(
@@ -846,11 +873,17 @@ export const remoteApi = {
   },
 
   issueRemoteFrameWsTicket(
-    hostId: string
+    hostId: string,
+    targetId?: string | null,
+    dedicatedSlot?: boolean
   ): Promise<import("../types/remote").FrameWsTicketView> {
     return invoke<import("../types/remote").FrameWsTicketView>(
       "issue_remote_frame_ws_ticket",
-      { hostId }
+      {
+        hostId,
+        targetId: targetId ?? null,
+        dedicatedSlot: dedicatedSlot ?? null,
+      }
     );
   },
 
@@ -1291,15 +1324,26 @@ export const remoteApi = {
     hostId: string,
     lineUnits: boolean,
     dx: number,
-    dy: number
+    dy: number,
+    phaseFlags = 0
   ): Promise<void> {
+    const cleanPhase = (phaseFlags | 0) & 0xff;
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      reusableWheelView10.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL
-      reusableWheelView10.setUint8(1, lineUnits ? 1 : 0);
-      reusableWheelView10.setFloat32(2, dx, true);
-      reusableWheelView10.setFloat32(6, dy, true);
-      ws.send(reusableWheelU8_10);
+      if (cleanPhase !== 0) {
+        reusableWheelView11.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL (11-byte phased)
+        reusableWheelView11.setUint8(1, lineUnits ? 1 : 0);
+        reusableWheelView11.setFloat32(2, dx, true);
+        reusableWheelView11.setFloat32(6, dy, true);
+        reusableWheelView11.setUint8(10, cleanPhase);
+        ws.send(reusableWheelU8_11);
+      } else {
+        reusableWheelView10.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL (10-byte baseline)
+        reusableWheelView10.setUint8(1, lineUnits ? 1 : 0);
+        reusableWheelView10.setFloat32(2, dx, true);
+        reusableWheelView10.setFloat32(6, dy, true);
+        ws.send(reusableWheelU8_10);
+      }
       return Promise.resolve();
     }
     return invoke<void>("send_remote_wheel", {
@@ -1307,7 +1351,36 @@ export const remoteApi = {
       lineUnits,
       dx,
       dy,
+      phaseFlags: cleanPhase || undefined,
     });
+  },
+
+  sendRemoteTrackpadGesture(
+    hostId: string,
+    kind: number,
+    phase: number,
+    value: number,
+    auxValue = 0
+  ): Promise<void> {
+    const cleanKind = (kind | 0) & 0xff;
+    const cleanPhase = (phase | 0) & 0xff;
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      reusableGestureView11.setUint8(0, 0x0b); // OP_INPUT_TRACKPAD_GESTURE
+      reusableGestureView11.setUint8(1, cleanKind);
+      reusableGestureView11.setUint8(2, cleanPhase);
+      reusableGestureView11.setFloat32(3, value, true);
+      reusableGestureView11.setFloat32(7, auxValue, true);
+      ws.send(reusableGestureU8_11);
+      return Promise.resolve();
+    }
+    return invoke<void>("send_remote_trackpad_gesture", {
+      hostId,
+      kind: cleanKind,
+      phase: cleanPhase,
+      value,
+      auxValue,
+    }).catch(() => {});
   },
 
   sendRemoteGamepad(
@@ -1590,12 +1663,17 @@ export const remoteApi = {
     return invoke<void>("set_host_guard_collapsed", { collapsed });
   },
 
+  moveHostGuardWindow(dx: number, dy: number): Promise<void> {
+    return invoke<void>("move_host_guard_window", { dx: Math.round(dx), dy: Math.round(dy) });
+  },
+
   openVmRemoteWindow(
     hostId: string,
     targetId: string,
     title?: string,
     width?: number,
-    height?: number
+    height?: number,
+    dedicatedSlot?: boolean
   ): Promise<void> {
     return invoke<void>("open_vm_remote_window", {
       hostId,
@@ -1603,6 +1681,7 @@ export const remoteApi = {
       title: title ?? null,
       width: width ?? null,
       height: height ?? null,
+      dedicatedSlot: dedicatedSlot ?? null,
     });
   },
 
@@ -1668,12 +1747,16 @@ export const remoteApi = {
     launchAtLogin?: boolean;
     closeToTray?: boolean;
     silentAutostart?: boolean;
+    lanOnlyMode?: boolean;
+    guardBannerMode?: string;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("set_agent_host_preferences", {
       rememberHostingState: opts.rememberHostingState ?? null,
       launchAtLogin: opts.launchAtLogin ?? null,
       closeToTray: opts.closeToTray ?? null,
       silentAutostart: opts.silentAutostart ?? null,
+      lanOnlyMode: opts.lanOnlyMode ?? null,
+      guardBannerMode: opts.guardBannerMode ?? null,
     });
   },
 
@@ -1695,10 +1778,13 @@ export const remoteApi = {
           dynamicTokenEnabled?: boolean;
           manualApprovalEnabled?: boolean;
           requireVerifyForSameAccount?: boolean;
+          lanOnlyMode?: boolean;
+          guardBannerMode?: string;
         }
       | boolean,
     manualApprovalEnabled?: boolean,
-    requireVerifyForSameAccount?: boolean
+    requireVerifyForSameAccount?: boolean,
+    extra?: { lanOnlyMode?: boolean; guardBannerMode?: string }
   ): Promise<AgentHostStatusView> {
     const opts =
       typeof optsOrDynamic === "boolean"
@@ -1706,12 +1792,20 @@ export const remoteApi = {
             dynamicTokenEnabled: optsOrDynamic,
             manualApprovalEnabled: manualApprovalEnabled ?? true,
             requireVerifyForSameAccount: requireVerifyForSameAccount ?? false,
+            lanOnlyMode: extra?.lanOnlyMode,
+            guardBannerMode: extra?.guardBannerMode,
           }
-        : optsOrDynamic;
+        : {
+            ...optsOrDynamic,
+            lanOnlyMode: extra?.lanOnlyMode ?? optsOrDynamic.lanOnlyMode,
+            guardBannerMode: extra?.guardBannerMode ?? optsOrDynamic.guardBannerMode,
+          };
     return invoke<AgentHostStatusView>("set_agent_security_options", {
       dynamicTokenEnabled: opts.dynamicTokenEnabled ?? null,
       manualApprovalEnabled: opts.manualApprovalEnabled ?? null,
       requireVerifyForSameAccount: opts.requireVerifyForSameAccount ?? null,
+      lanOnlyMode: opts.lanOnlyMode ?? null,
+      guardBannerMode: opts.guardBannerMode ?? null,
     });
   },
 
@@ -2059,12 +2153,14 @@ export const remoteApi = {
 
   async setRemoteHostCursorHidden(
     targetId: string | undefined,
-    hidden: boolean
+    hidden: boolean,
+    hostId?: string | null
   ): Promise<string> {
     if (!hasNativeRuntime()) {
       return hidden ? "unsupported_web" : "ok";
     }
     return invoke<string>("set_remote_host_cursor_hidden", {
+      hostId: hostId ?? null,
       targetId: targetId ?? null,
       hidden,
     });
@@ -2210,7 +2306,10 @@ export const remoteApi = {
     };
   },
 
-  async getRemoteClipboardBundle(targetId?: string): Promise<RemoteClipboardBundle> {
+  async getRemoteClipboardBundle(
+    targetId?: string,
+    hostId?: string | null
+  ): Promise<RemoteClipboardBundle> {
     if (!hasNativeRuntime()) {
       return { kind: "empty", text: "", files: [], seq: 0 };
     }
@@ -2227,7 +2326,10 @@ export const remoteApi = {
         isDir?: boolean;
       }>;
       seq?: number;
-    }>("get_remote_clipboard_bundle", { targetId: targetId ?? null });
+    }>("get_remote_clipboard_bundle", {
+      hostId: hostId ?? null,
+      targetId: targetId ?? null,
+    });
     const files = Array.isArray(raw?.files)
       ? raw.files
           .map((f) => ({
@@ -2248,12 +2350,14 @@ export const remoteApi = {
 
   async stageRemoteClipboardFiles(
     targetId: string | undefined,
-    remotePaths: string[]
+    remotePaths: string[],
+    hostId?: string | null
   ): Promise<string> {
     if (!hasNativeRuntime()) {
       return "";
     }
     return invoke<string>("stage_remote_clipboard_files", {
+      hostId: hostId ?? null,
       targetId: targetId ?? null,
       remotePaths,
     });
@@ -2261,7 +2365,8 @@ export const remoteApi = {
 
   async syncRemoteClipboardFilesToLocal(
     targetId: string | undefined,
-    remotePaths: string[]
+    remotePaths: string[],
+    hostId?: string | null
   ): Promise<RemoteClipboardSyncedFiles> {
     if (!hasNativeRuntime() || remotePaths.length === 0) {
       return { stagedPaths: [], totalBytes: 0, seq: 0 };
@@ -2273,6 +2378,7 @@ export const remoteApi = {
       totalBytes?: number;
       seq?: number;
     }>("sync_remote_clipboard_files_to_local", {
+      hostId: hostId ?? null,
       targetId: targetId ?? null,
       remotePaths,
     });
@@ -2291,7 +2397,8 @@ export const remoteApi = {
   async resolveRemoteDropTarget(
     targetId: string | undefined,
     normX: number,
-    normY: number
+    normY: number,
+    hostId?: string | null
   ): Promise<ResolvedRemoteDropTarget> {
     if (!hasNativeRuntime()) {
       return {
@@ -2312,6 +2419,7 @@ export const remoteApi = {
         prefer_clipboard_paste?: boolean;
         preferClipboardPaste?: boolean;
       }>("resolve_remote_drop_target", {
+        hostId: hostId ?? null,
         targetId: targetId ?? null,
         normX: Math.max(0, Math.min(65535, Math.round(normX))),
         normY: Math.max(0, Math.min(65535, Math.round(normY))),
@@ -2333,7 +2441,10 @@ export const remoteApi = {
     }
   },
 
-  async inspectRemoteActiveDrag(targetId?: string): Promise<RemoteActiveDragBundle> {
+  async inspectRemoteActiveDrag(
+    targetId?: string,
+    hostId?: string | null
+  ): Promise<RemoteActiveDragBundle> {
     if (!hasNativeRuntime()) {
       return { active: false, files: [], seq: 0 };
     }
@@ -2350,7 +2461,10 @@ export const remoteApi = {
           is_dir?: boolean;
           isDir?: boolean;
         }>;
-      }>("inspect_remote_active_drag", { targetId: targetId ?? null });
+      }>("inspect_remote_active_drag", {
+        hostId: hostId ?? null,
+        targetId: targetId ?? null,
+      });
       const files = Array.isArray(raw?.files)
         ? raw.files
             .map((f) => ({
@@ -2374,7 +2488,8 @@ export const remoteApi = {
   async pullRemoteDragFilesToLocal(
     targetId: string | undefined,
     remotePaths: string[],
-    localDir?: string
+    localDir?: string,
+    hostId?: string | null
   ): Promise<RemoteClipboardSyncedFiles> {
     if (!hasNativeRuntime() || remotePaths.length === 0) {
       return { stagedPaths: [], totalBytes: 0, seq: 0 };
@@ -2387,6 +2502,7 @@ export const remoteApi = {
         totalBytes?: number;
         seq?: number;
       }>("pull_remote_drag_files_to_local", {
+        hostId: hostId ?? null,
         targetId: targetId ?? null,
         remotePaths,
         localDir: localDir ?? null,
@@ -2404,7 +2520,7 @@ export const remoteApi = {
     } catch (err) {
       const msg = String(err ?? "");
       if (msg.includes("not found") || msg.includes("unknown")) {
-        return remoteApi.syncRemoteClipboardFilesToLocal(targetId, remotePaths);
+        return remoteApi.syncRemoteClipboardFilesToLocal(targetId, remotePaths, hostId);
       }
       throw err;
     }

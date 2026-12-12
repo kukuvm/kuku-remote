@@ -48,7 +48,28 @@ import {
   type VirtualMouseContainerBounds,
   type VirtualMouseRect,
 } from "./touchVirtualMouseEngine.ts";
-import type { ViewportTransform } from "./kukuDesktopInput.ts";
+import {
+  DESKTOP_TOUCH_MODE_KEY,
+  autoPanForCursor,
+  clampViewport,
+  clientToRemoteNorm,
+  isViewportPannable,
+  loadDesktopTouchMode,
+  panViewportByPixels,
+  panViewportToRevealPoint,
+  saveDesktopTouchMode,
+  type ViewportTransform,
+} from "./kukuDesktopInput.ts";
+import {
+  DEFAULT_STAGE_SHORTCUT_PREFS,
+  STAGE_PREFS_STORAGE_KEY,
+  loadStageShortcutPreferences,
+  normalizeImeShortcutBarMode,
+  normalizeMobileStageOrientationMode,
+  resolveDesiredMobileStageOrientation,
+  saveStageShortcutPreferences,
+  shouldShowMobileImeShortcutBar,
+} from "./stageViewportPreferences.ts";
 
 function makeRect(left: number, top: number, width: number, height: number): VirtualMouseRect {
   return {
@@ -520,5 +541,500 @@ describe("touchVirtualMouseEngine - persistence & normalized ratio round-trip", 
         Reflect.deleteProperty(globalThis, "localStorage");
       }
     }
+  });
+});
+
+describe("kukuDesktopInput - panViewportByPixels 1:1 finger lock & ratchet clamping", () => {
+  it("locks remote point 1:1 under the moving finger at 3.03x across portrait, landscape, and cssRotated90", () => {
+    const zoom = 3.03;
+
+    // 1. Portrait (wrap 390x844, letterboxed 16:9 stageBox 390x220 at top=312)
+    {
+      const stageRect = makeRect(0, 312, 390, 220);
+      let vp: ViewportTransform = { zoom, panX: 0.04, panY: -0.05 };
+      let fingerX = 195;
+      let fingerY = 422;
+      const anchor = clientToRemoteNorm(fingerX, fingerY, stageRect as DOMRect, vp, false);
+      const steps: Array<[number, number]> = [
+        [24, -18],
+        [-41, 27],
+        [16, 19],
+        [-13, -22],
+      ];
+      for (const [dx, dy] of steps) {
+        vp = panViewportByPixels(vp, dx, dy, 390, 220, 390, 844, false);
+        fingerX += dx;
+        fingerY += dy;
+        const current = clientToRemoteNorm(fingerX, fingerY, stageRect as DOMRect, vp, false);
+        assertApprox(current.nx, anchor.nx, 1e-6, "portrait 3.03x 1:1 finger lock nx");
+        assertApprox(current.ny, anchor.ny, 1e-6, "portrait 3.03x 1:1 finger lock ny");
+      }
+    }
+
+    // 2. Native landscape (wrap 844x390, pillarboxed 16:9 stageBox 693x390 at left=75.5)
+    {
+      const stageRect = makeRect(75.5, 0, 693, 390);
+      let vp: ViewportTransform = { zoom, panX: -0.06, panY: 0.07 };
+      let fingerX = 420;
+      let fingerY = 195;
+      const anchor = clientToRemoteNorm(fingerX, fingerY, stageRect as DOMRect, vp, false);
+      const steps: Array<[number, number]> = [
+        [-36, 22],
+        [52, -31],
+        [-19, -15],
+        [25, 28],
+      ];
+      for (const [dx, dy] of steps) {
+        vp = panViewportByPixels(vp, dx, dy, 693, 390, 844, 390, false);
+        fingerX += dx;
+        fingerY += dy;
+        const current = clientToRemoteNorm(fingerX, fingerY, stageRect as DOMRect, vp, false);
+        assertApprox(current.nx, anchor.nx, 1e-6, "landscape 3.03x 1:1 finger lock nx");
+        assertApprox(current.ny, anchor.ny, 1e-6, "landscape 3.03x 1:1 finger lock ny");
+      }
+    }
+
+    // 3. Software landscape cssRotated90 = true (physical 390x844 rotated 90deg -> local wrap 844x390, local box 692x390)
+    {
+      const stageRect = makeRect(0, 76, 390, 692);
+      let vp: ViewportTransform = { zoom, panX: 0.05, panY: -0.04 };
+      let fingerX = 195;
+      let fingerY = 422;
+      const anchor = clientToRemoteNorm(fingerX, fingerY, stageRect as DOMRect, vp, true);
+      const steps: Array<[number, number]> = [
+        [18, 34],
+        [-29, -44],
+        [21, -17],
+        [-12, 26],
+      ];
+      for (const [dx, dy] of steps) {
+        vp = panViewportByPixels(vp, dx, dy, 692, 390, 844, 390, true);
+        fingerX += dx;
+        fingerY += dy;
+        const current = clientToRemoteNorm(fingerX, fingerY, stageRect as DOMRect, vp, true);
+        assertApprox(current.nx, anchor.nx, 1e-6, "cssRotated90 3.03x 1:1 finger lock nx");
+        assertApprox(current.ny, anchor.ny, 1e-6, "cssRotated90 3.03x 1:1 finger lock ny");
+      }
+    }
+  });
+
+  it("ratchets smoothly without jump when starting 1-finger pan from a computeVirtualMouseEdgePan over-pan state", () => {
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: 844,
+      wrapHeight: 390,
+      safeLeft: 47,
+      safeTop: 0,
+      safeRight: 47,
+      safeBottom: 21,
+      rightRailWidth: 68,
+      bottomBarHeight: 0,
+    };
+    const wrapRect = makeRect(0, 0, 844, 390);
+    const stageRect = makeRect(0, 0, 844, 390);
+
+    const clampedPos = clampExpandedMousePos(4000, 4000, bounds);
+    const overPanned = computeVirtualMouseEdgePan({
+      bodyLeftPx: clampedPos.leftPx,
+      bodyTopPx: clampedPos.topPx,
+      overflowDxPx: 2400,
+      overflowDyPx: 2400,
+      viewport: { zoom: 3.03, panX: 0, panY: 0 },
+      bounds,
+      wrapRect,
+      stageRect,
+      cssRotated90: false,
+    });
+    const stdClamped = clampViewport(overPanned, 844, 390, 844, 390);
+    // Confirm `computeVirtualMouseEdgePan` genuinely exceeded standard `clampViewport` bounds:
+    assert.ok(
+      overPanned.panX < stdClamped.panX - 0.02,
+      `expected overPanned.panX ${overPanned.panX} < stdClamped.panX ${stdClamped.panX}`
+    );
+    assert.ok(
+      overPanned.panY < stdClamped.panY - 0.02,
+      `expected overPanned.panY ${overPanned.panY} < stdClamped.panY ${stdClamped.panY}`
+    );
+
+    // 1px further outward (-1, -1) must block outward drift with zero jump:
+    const blockedOutward = panViewportByPixels(overPanned, -1, -1, 844, 390, 844, 390, false);
+    assertApprox(blockedOutward.panX, overPanned.panX, 1e-7, "outward X drift blocked");
+    assertApprox(blockedOutward.panY, overPanned.panY, 1e-7, "outward Y drift blocked");
+
+    // 1px inward on X (+1, 0) must move by exact 1 / (844 * 3.03) with zero jump on X or Y:
+    const stepInwardX = panViewportByPixels(overPanned, 1, 0, 844, 390, 844, 390, false);
+    assertApprox(
+      stepInwardX.panX - overPanned.panX,
+      1 / (844 * 3.03),
+      1e-7,
+      "1px inward X smooth step"
+    );
+    assertApprox(stepInwardX.panY, overPanned.panY, 1e-7, "orthogonal Y preserved without jump");
+
+    // Once ratcheted inward by 1px, trying to push -1px outward again is blocked at the ratcheted position:
+    const ratchetHold = panViewportByPixels(stepInwardX, -1, 0, 844, 390, 844, 390, false);
+    assertApprox(ratchetHold.panX, stepInwardX.panX, 1e-7, "ratchet prevents drifting back out");
+  });
+});
+
+describe("kukuDesktopInput - landscape soft-keyboard occlusion pan & reveal at 1.0x and 3.03x", () => {
+  const wrapW = 844;
+  const wrapH = 390;
+  const boxW = 693;
+  const boxH = 390;
+  const stageLeft = (wrapW - boxW) / 2; // 75.5
+  const stageTop = 0;
+  const bottomObstaclePx = 252; // leaves 138px visible height at top
+
+  function renderWrapY(ny: number, vp: ViewportTransform): number {
+    return stageTop + boxH * (0.5 + vp.zoom * (ny - 0.5 + vp.panY));
+  }
+
+  it("enables 1.0x panning above landscape keyboard, reveals ny=0.88 into [28..116px], and 1:1 drags to ny=1.0", () => {
+    const baseVp: ViewportTransform = { zoom: 1, panX: 0, panY: 0 };
+    assert.equal(isViewportPannable(baseVp, boxW, boxH, wrapW, wrapH, 0, 0), false);
+    assert.equal(
+      isViewportPannable(baseVp, boxW, boxH, wrapW, wrapH, bottomObstaclePx, 0),
+      true
+    );
+
+    // Tapping/focusing a bottom chat box (ny = 0.88, initially at 343.2px behind the 252px keyboard)
+    // automatically reveals it into the clear [28..116px] window above the keyboard:
+    const revealed = panViewportToRevealPoint(
+      0.5,
+      0.88,
+      baseVp,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      bottomObstaclePx,
+      0,
+      stageTop,
+      stageLeft
+    );
+    assert.equal(revealed.zoom, 1);
+    const revealedY = renderWrapY(0.88, revealed);
+    assert.ok(
+      revealedY >= 28 && revealedY <= 116,
+      `expected ny=0.88 at zoom=1.0 to render inside [28..116px], got ${revealedY}`
+    );
+
+    // Calling panViewportToRevealPoint again when already inside the clear window is idempotent:
+    const idempotent = panViewportToRevealPoint(
+      0.5,
+      0.88,
+      revealed,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      bottomObstaclePx,
+      0,
+      stageTop,
+      stageLeft
+    );
+    assert.equal(idempotent, revealed);
+
+    // Incremental 1px-per-frame finger drag upward from { zoom: 1, panX: 0, panY: 0 } accumulates
+    // smoothly without deadzone lock and reaches ny = 1.0 clear above the 138px keyboard top:
+    let dragVp: ViewportTransform = { zoom: 1, panX: 0, panY: 0 };
+    const firstPx = panViewportByPixels(
+      dragVp,
+      0,
+      -1,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      false,
+      bottomObstaclePx,
+      0
+    );
+    assertApprox(firstPx.panY, -1 / boxH, 1e-7, "first 1px drag at zoom=1 moves immediately");
+
+    for (let i = 0; i < 320; i++) {
+      dragVp = panViewportByPixels(
+        dragVp,
+        0,
+        -1,
+        boxW,
+        boxH,
+        wrapW,
+        wrapH,
+        false,
+        bottomObstaclePx,
+        0
+      );
+    }
+    const bottomEdgeWrapY = renderWrapY(1.0, dragVp);
+    assert.ok(
+      bottomEdgeWrapY <= wrapH - bottomObstaclePx - 16,
+      `expected ny=1.0 to pan clear above 138px keyboard top, got ${bottomEdgeWrapY}`
+    );
+
+    // Trackpad cursor auto-follow at zoom=1.0 also lifts bottom cursor positions above the keyboard:
+    const followed = autoPanForCursor(
+      0.5,
+      0.92,
+      baseVp,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      bottomObstaclePx,
+      0
+    );
+    const followedY = renderWrapY(0.92, followed);
+    assert.ok(
+      followedY < wrapH - bottomObstaclePx,
+      `expected autoPanForCursor at zoom=1.0 to lift ny=0.92 above 138px, got ${followedY}`
+    );
+  });
+
+  it("reveals ny=0.88 into [28..116px] at 3.03x zoom and grants 72px horizontal HUD rail clearance", () => {
+    const zoomedVp: ViewportTransform = { zoom: 3.03, panX: 0, panY: 0 };
+    const revealed = panViewportToRevealPoint(
+      0.5,
+      0.88,
+      zoomedVp,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      bottomObstaclePx,
+      0,
+      stageTop,
+      stageLeft
+    );
+    assertApprox(revealed.zoom, 3.03);
+    const revealedY = renderWrapY(0.88, revealed);
+    assert.ok(
+      revealedY >= 28 && revealedY <= 116,
+      `expected ny=0.88 at zoom=3.03 to render inside [28..116px], got ${revealedY}`
+    );
+
+    // Verify upgraded 72px hudAllowanceX lets nx=1.0 clear the 68px landscape right toolbar rail:
+    const fullBleedClamped = clampViewport({ zoom: 3.03, panX: -0.9, panY: 0 }, 844, 390, 844, 390);
+    const rightEdgeX = 844 * (0.5 + 3.03 * (1.0 - 0.5 + fullBleedClamped.panX));
+    assertApprox(rightEdgeX, 844 - 72, 1e-3, "nx=1.0 clears 68px right rail with 72px allowance");
+  });
+});
+
+describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME shortcut bar prefs", () => {
+  it("persists DesktopTouchMode (default 'touch') and evaluates shouldShowMobileImeShortcutBar modes", () => {
+    const backing = new Map<string, string>();
+    const mockStorage: Storage = {
+      get length() {
+        return backing.size;
+      },
+      clear() {
+        backing.clear();
+      },
+      getItem(key: string) {
+        return backing.has(key) ? (backing.get(key) ?? null) : null;
+      },
+      key(index: number) {
+        return Array.from(backing.keys())[index] ?? null;
+      },
+      removeItem(key: string) {
+        backing.delete(key);
+      },
+      setItem(key: string, value: string) {
+        backing.set(key, value);
+      },
+    };
+    const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      value: mockStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      // DesktopTouchMode defaults to "touch" and round-trips "trackpad" & "touch"
+      assert.equal(loadDesktopTouchMode(), "touch");
+      saveDesktopTouchMode("trackpad");
+      assert.equal(backing.get(DESKTOP_TOUCH_MODE_KEY), "trackpad");
+      assert.equal(loadDesktopTouchMode(), "trackpad");
+      saveDesktopTouchMode("touch");
+      assert.equal(loadDesktopTouchMode(), "touch");
+      backing.set(DESKTOP_TOUCH_MODE_KEY, "invalid-mode");
+      assert.equal(loadDesktopTouchMode(), "touch");
+      assert.equal(loadDesktopTouchMode("trackpad"), "trackpad");
+
+      // shouldShowMobileImeShortcutBar pure visibility truth table
+      assert.equal(shouldShowMobileImeShortcutBar(undefined, false), true);
+      assert.equal(shouldShowMobileImeShortcutBar(undefined, true), false);
+      assert.equal(shouldShowMobileImeShortcutBar("landscape_auto", false), true);
+      assert.equal(shouldShowMobileImeShortcutBar("landscape_auto", true), false);
+      assert.equal(shouldShowMobileImeShortcutBar("always", false), true);
+      assert.equal(shouldShowMobileImeShortcutBar("always", true), true);
+      assert.equal(shouldShowMobileImeShortcutBar("never", false), false);
+      assert.equal(shouldShowMobileImeShortcutBar("never", true), false);
+
+      // StageShortcutPreferences mobileImeShortcutBarMode normalization & persistence
+      assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarMode, "landscape_auto");
+      assert.equal(normalizeImeShortcutBarMode("always", "landscape_auto"), "always");
+      assert.equal(normalizeImeShortcutBarMode("never", "landscape_auto"), "never");
+      assert.equal(normalizeImeShortcutBarMode("bogus", "landscape_auto"), "landscape_auto");
+
+      assert.equal(loadStageShortcutPreferences().mobileImeShortcutBarMode, "landscape_auto");
+      const savedAlways = saveStageShortcutPreferences({ mobileImeShortcutBarMode: "always" });
+      assert.equal(savedAlways.mobileImeShortcutBarMode, "always");
+      assert.equal(loadStageShortcutPreferences().mobileImeShortcutBarMode, "always");
+
+      // StageShortcutPreferences mobileDefaultOrientation normalization & persistence
+      assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation, "auto_landscape");
+      assert.equal(
+        normalizeMobileStageOrientationMode("always_landscape", "auto_landscape"),
+        "always_landscape"
+      );
+      assert.equal(
+        normalizeMobileStageOrientationMode("keep_portrait", "auto_landscape"),
+        "keep_portrait"
+      );
+      assert.equal(
+        normalizeMobileStageOrientationMode("invalid", "auto_landscape"),
+        "auto_landscape"
+      );
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
+
+      const savedLandscape = saveStageShortcutPreferences({
+        mobileDefaultOrientation: "always_landscape",
+      });
+      assert.equal(savedLandscape.mobileDefaultOrientation, "always_landscape");
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "always_landscape");
+
+      const savedPortrait = saveStageShortcutPreferences({
+        mobileDefaultOrientation: "keep_portrait",
+      });
+      assert.equal(savedPortrait.mobileDefaultOrientation, "keep_portrait");
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
+
+      // Legacy / missing mobileDefaultOrientation in localStorage normalizes back to "auto_landscape"
+      backing.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobileImeShortcutBarMode: "never" }));
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
+    } finally {
+      if (prevDescriptor) {
+        Object.defineProperty(globalThis, "localStorage", prevDescriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, "localStorage");
+      }
+    }
+  });
+
+  it("evaluates resolveDesiredMobileStageOrientation across desktop, vertical monitor, mobile game, and launch overrides", () => {
+    // Explicit modes override all target kinds, dimensions, and launch hints
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "always_landscape",
+        isDesktopTarget: false,
+        frameWidth: 1080,
+        frameHeight: 2400,
+        launchOrientation: "portrait",
+      }),
+      "landscape"
+    );
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "keep_portrait",
+        isDesktopTarget: true,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        launchOrientation: "landscape",
+      }),
+      "portrait"
+    );
+
+    // Smart auto_landscape honors explicit launchOrientation first
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: false,
+        frameWidth: 1080,
+        frameHeight: 1920,
+        launchOrientation: "landscape",
+      }),
+      "landscape"
+    );
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: true,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        launchOrientation: "portrait",
+      }),
+      "portrait"
+    );
+
+    // Smart auto_landscape inspects frame aspect ratio when dimensions are known (> 0)
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: true,
+        frameWidth: 1920,
+        frameHeight: 1080,
+      }),
+      "landscape"
+    );
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: false,
+        frameWidth: 2400,
+        frameHeight: 1080,
+      }),
+      "landscape"
+    );
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: true,
+        frameWidth: 1080,
+        frameHeight: 1080,
+      }),
+      "landscape"
+    );
+    // Vertical 1080x1920 desktop monitor stays upright portrait!
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: true,
+        frameWidth: 1080,
+        frameHeight: 1920,
+      }),
+      "portrait"
+    );
+    // Portrait phone stays upright portrait!
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: false,
+        frameWidth: 1080,
+        frameHeight: 2340,
+      }),
+      "portrait"
+    );
+
+    // 0x0 pre-frame fallback falls back to isDesktopTarget
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: true,
+        frameWidth: 0,
+        frameHeight: 0,
+      }),
+      "landscape"
+    );
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "auto_landscape",
+        isDesktopTarget: false,
+        frameWidth: 0,
+        frameHeight: 0,
+      }),
+      "portrait"
+    );
   });
 });

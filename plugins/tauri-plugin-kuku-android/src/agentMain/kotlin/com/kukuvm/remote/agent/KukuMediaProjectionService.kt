@@ -536,7 +536,7 @@ class KukuMediaProjectionService : Service() {
         return try {
             val desiredFps = targetFps.get().coerceIn(15, 120)
             val maxFps = clampEncoderFpsForCodec(codec, mime, width, height, desiredFps)
-            val bps = targetBitrateBps.get().coerceIn(400_000, 16_000_000)
+            val bps = targetBitrateBps.get().coerceIn(400_000, 28_000_000)
 
             val primaryFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
                 applyLowLatencyVideoFlags(this, bps, maxFps, includeSyncHeaderPrepend = true)
@@ -926,7 +926,7 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun updateBitrateInternal(bitrateBps: Int) {
-        val clamped = bitrateBps.coerceIn(400_000, 16_000_000)
+        val clamped = bitrateBps.coerceIn(400_000, 28_000_000)
         if (kotlin.math.abs(clamped - targetBitrateBps.get()) < 24_000) return
         targetBitrateBps.set(clamped)
         val codec = mediaCodec ?: return
@@ -945,9 +945,8 @@ class KukuMediaProjectionService : Service() {
         var needsReconfig = false
         val now = SystemClock.uptimeMillis()
         if (maxShortEdge != null) {
-            // Map default `0` to `720` on mobile so 20:9 phones encode crisp 720x1600 in <2.5ms
-            // instead of 1080x2400, while still honoring explicit 1080p HD requests!
-            val normEdge = if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(720, 1440)
+            // `maxShortEdge <= 0` (`Original`) unlocks up to `1600` short-edge (`1600x2560` / `1440x3200` 2K+)
+            val normEdge = if (maxShortEdge <= 0) 1600 else maxShortEdge.coerceIn(540, 1600)
             val prevEdge = targetMaxShortEdge.get()
             if (prevEdge != normEdge && (!capturing.get() || now - lastShapeReconfigMs >= 3000L)) {
                 targetMaxShortEdge.set(normEdge)
@@ -1259,9 +1258,13 @@ class KukuMediaProjectionService : Service() {
             val cleanDpi = rawDpi.coerceIn(120, 640)
 
             val shortLimit = (shortEdgeOverride ?: targetMaxShortEdge.get()).let {
-                if (it <= 0) 720 else it.coerceIn(540, 1080)
+                if (it <= 0) 1600 else it.coerceIn(540, 1600)
             }
-            val maxLongCap = if (shortLimit >= 1080) 2400 else 1600
+            val maxLongCap = when {
+                shortLimit >= 1440 -> 3200
+                shortLimit >= 1080 -> 2400
+                else -> 1600
+            }
             val longEdge = max(rawW, rawH)
             var scale = if (longEdge > maxLongCap) maxLongCap.toDouble() / longEdge else 1.0
             val curShort = minOf(rawW, rawH) * scale
@@ -1351,7 +1354,7 @@ class KukuMediaProjectionService : Service() {
 
         fun setBitrate(bitrateBps: Int) {
             activeService?.updateBitrateInternal(bitrateBps)
-                ?: targetBitrateBps.set(bitrateBps.coerceIn(400_000, 16_000_000))
+                ?: targetBitrateBps.set(bitrateBps.coerceIn(400_000, 28_000_000))
         }
 
         fun setStreamShape(maxShortEdge: Int?, fps: Int?, useHevc: Boolean?) {
@@ -1360,7 +1363,7 @@ class KukuMediaProjectionService : Service() {
                 svc.updateStreamShapeInternal(maxShortEdge, fps, useHevc)
             } else {
                 if (maxShortEdge != null) {
-                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(720, 1440))
+                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 1600 else maxShortEdge.coerceIn(540, 1600))
                 }
                 if (fps != null) {
                     targetFps.set(fps.coerceIn(15, 120))

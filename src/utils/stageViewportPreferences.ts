@@ -3,6 +3,10 @@
  * KuKu Remote windows (`main`, `?view=vm`, `?view=settings`) via `localStorage`.
  */
 
+export type MobileImeShortcutBarMode = "always" | "landscape_auto" | "never";
+
+export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
+
 export interface StageShortcutPreferences {
   doubleTapCtrlUnlock: boolean;
   doubleTapEscExit: boolean;
@@ -14,8 +18,14 @@ export interface StageShortcutPreferences {
   keepConnectionOnStageExit: boolean;
   /** Automatically enter OS-level Picture-in-Picture when backgrounding the mobile app during a remote session. */
   mobileAutoPipOnBackground: boolean;
-  /** Intercept OS-level shortcuts (`Win`, `Alt+Tab`, `Win+D`, `Alt+F4`, `Ctrl+Shift+Esc`) while the remote desktop window is focused. */
+  /** Intercept OS-level shortcuts (`Win`, `Alt+Tab`, `Cmd+Tab`, `Cmd+Space`, `Ctrl+Arrows`) while the remote desktop window is focused. */
   captureSystemShortcuts: boolean;
+  /** Forward multi-touch trackpad gestures (pinch zoom, rotate, smart zoom, 2/3/4-finger swipes, Force Touch) directly to the remote host instead of zooming the local stage canvas. */
+  trackpadGesturePassthrough: boolean;
+  /** Controls visibility of the mobile IME auxiliary shortcut bar (`Esc`/`Tab`/`Ctrl`...) above the soft keyboard. */
+  mobileImeShortcutBarMode: MobileImeShortcutBarMode;
+  /** Default screen orientation behavior when entering a remote control session on a mobile device. */
+  mobileDefaultOrientation: MobileStageOrientationMode;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -32,12 +42,82 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   keepConnectionOnStageExit: true,
   mobileAutoPipOnBackground: true,
   captureSystemShortcuts: true,
+  trackpadGesturePassthrough: true,
+  mobileImeShortcutBarMode: "landscape_auto",
+  mobileDefaultOrientation: "auto_landscape",
 };
+
+function getStorageSafe(): Storage | null {
+  if (typeof window !== "undefined") {
+    try {
+      return window.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof globalThis !== "undefined") {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    if (desc && "value" in desc && desc.value) {
+      return desc.value as Storage;
+    }
+  }
+  return null;
+}
 
 function clampInterval(ms: unknown, fallback: number): number {
   const num = Number(ms);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(500, Math.max(200, Math.round(num)));
+}
+
+export function normalizeImeShortcutBarMode(
+  val: unknown,
+  fallback: MobileImeShortcutBarMode
+): MobileImeShortcutBarMode {
+  if (val === "always" || val === "landscape_auto" || val === "never") {
+    return val;
+  }
+  return fallback;
+}
+
+export function shouldShowMobileImeShortcutBar(
+  mode: MobileImeShortcutBarMode | undefined,
+  isLandscape: boolean
+): boolean {
+  const resolved = mode ?? "landscape_auto";
+  if (resolved === "never") return false;
+  if (resolved === "always") return true;
+  return !isLandscape;
+}
+
+export function normalizeMobileStageOrientationMode(
+  val: unknown,
+  fallback: MobileStageOrientationMode
+): MobileStageOrientationMode {
+  if (val === "auto_landscape" || val === "always_landscape" || val === "keep_portrait") {
+    return val;
+  }
+  return fallback;
+}
+
+export function resolveDesiredMobileStageOrientation(params: {
+  mode: MobileStageOrientationMode;
+  isDesktopTarget: boolean;
+  frameWidth: number;
+  frameHeight: number;
+  launchOrientation?: string | null;
+}): "landscape" | "portrait" {
+  if (params.mode === "always_landscape") return "landscape";
+  if (params.mode === "keep_portrait") return "portrait";
+
+  const launch = params.launchOrientation?.trim().toLowerCase();
+  if (launch === "landscape") return "landscape";
+  if (launch === "portrait") return "portrait";
+
+  if (params.frameWidth > 0 && params.frameHeight > 0) {
+    return params.frameWidth >= params.frameHeight ? "landscape" : "portrait";
+  }
+  return params.isDesktopTarget ? "landscape" : "portrait";
 }
 
 function normalizeStageShortcutPreferences(
@@ -78,15 +158,28 @@ function normalizeStageShortcutPreferences(
       typeof parsed.captureSystemShortcuts === "boolean"
         ? parsed.captureSystemShortcuts
         : DEFAULT_STAGE_SHORTCUT_PREFS.captureSystemShortcuts,
+    trackpadGesturePassthrough:
+      typeof parsed.trackpadGesturePassthrough === "boolean"
+        ? parsed.trackpadGesturePassthrough
+        : DEFAULT_STAGE_SHORTCUT_PREFS.trackpadGesturePassthrough,
+    mobileImeShortcutBarMode: normalizeImeShortcutBarMode(
+      parsed.mobileImeShortcutBarMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarMode
+    ),
+    mobileDefaultOrientation: normalizeMobileStageOrientationMode(
+      parsed.mobileDefaultOrientation,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation
+    ),
   };
 }
 
 export function loadStageShortcutPreferences(): StageShortcutPreferences {
-  if (typeof window === "undefined") {
+  const storage = getStorageSafe();
+  if (!storage) {
     return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
   }
   try {
-    const raw = window.localStorage.getItem(STAGE_PREFS_STORAGE_KEY);
+    const raw = storage.getItem(STAGE_PREFS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<StageShortcutPreferences>;
       if (parsed && typeof parsed === "object") {
@@ -97,7 +190,7 @@ export function loadStageShortcutPreferences(): StageShortcutPreferences {
     // Fall through to legacy v1 or defaults if v2 payload is malformed
   }
   try {
-    const legacyRaw = window.localStorage.getItem(LEGACY_STAGE_PREFS_STORAGE_KEY);
+    const legacyRaw = storage.getItem(LEGACY_STAGE_PREFS_STORAGE_KEY);
     if (!legacyRaw) return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
     const legacyParsed = JSON.parse(legacyRaw) as Partial<StageShortcutPreferences>;
     if (!legacyParsed || typeof legacyParsed !== "object") {
@@ -126,13 +219,30 @@ export function saveStageShortcutPreferences(
         : patch.doubleTapIntervalMs !== undefined
         ? true
         : current.customIntervalAdjusted,
+    mobileImeShortcutBarMode:
+      patch.mobileImeShortcutBarMode !== undefined
+        ? normalizeImeShortcutBarMode(
+            patch.mobileImeShortcutBarMode,
+            current.mobileImeShortcutBarMode
+          )
+        : current.mobileImeShortcutBarMode,
+    mobileDefaultOrientation:
+      patch.mobileDefaultOrientation !== undefined
+        ? normalizeMobileStageOrientationMode(
+            patch.mobileDefaultOrientation,
+            current.mobileDefaultOrientation
+          )
+        : current.mobileDefaultOrientation,
   };
-  if (typeof window !== "undefined") {
+  const storage = getStorageSafe();
+  if (storage) {
     try {
-      window.localStorage.setItem(STAGE_PREFS_STORAGE_KEY, JSON.stringify(next));
+      storage.setItem(STAGE_PREFS_STORAGE_KEY, JSON.stringify(next));
     } catch {
       // ignore storage quota errors
     }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
     window.dispatchEvent(new CustomEvent(STAGE_PREFS_SYNC_EVENT, { detail: next }));
   }
   return next;

@@ -63,15 +63,30 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
 const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
 const K_CG_SCROLL_UNIT_LINE: u32 = 1;
+const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
+const K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
+const K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
 
+const K_CG_EVENT_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
 const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+const K_CG_EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
+/// Explicit modifier bits controlled by `modifiers_to_cg_flags`; intrinsic non-modifier key bits
+/// (`kCGEventFlagMaskNumericPad = 0x0020_0000`, `kCGEventFlagMaskSecondaryFn = 0x0080_0000`)
+/// initialized by `CGEventCreateKeyboardEvent` on Arrow / Function / Navigation keys MUST be preserved
+/// so WindowServer Symbolic HotKeys (`⌃+←/→/↑/↓` Space switch & Mission Control) match physical Magic Keyboards.
+const K_CG_EXPLICIT_MODIFIER_CLEAR_MASK: u64 = K_CG_EVENT_FLAG_ALPHA_SHIFT
+    | K_CG_EVENT_FLAG_SHIFT
+    | K_CG_EVENT_FLAG_CONTROL
+    | K_CG_EVENT_FLAG_ALTERNATE
+    | K_CG_EVENT_FLAG_COMMAND;
 const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+const KUKU_SYNTHETIC_EVENT_MAGIC: i64 = 0x4B55_4B55_524D_5431;
 const RTLD_LAZY: i32 = 0x1;
 
 static LAST_CAPTURE_SPEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -83,9 +98,16 @@ unsafe extern "C" {
     fn kuku_macos_request_screen_capture() -> i32;
     fn kuku_macos_is_accessibility_trusted() -> i32;
     fn kuku_macos_prompt_accessibility() -> i32;
-    fn kuku_macos_capture_start(display_id: u32, max_w: u32, max_h: u32, fps: u32) -> i32;
+    fn kuku_macos_capture_start_ex(
+        display_id: u32,
+        max_w: u32,
+        max_h: u32,
+        fps: u32,
+        mark_primary: i32,
+    ) -> i32;
     fn kuku_macos_capture_stop();
     fn kuku_macos_capture_is_active() -> i32;
+    fn kuku_macos_capture_is_active_for_display(display_id: u32) -> i32;
     fn kuku_macos_capture_set_h264_mode(enabled: i32);
     fn kuku_macos_capture_set_hevc_mode(enabled: i32);
     fn kuku_macos_capture_set_h264_bitrate(bitrate_bps: u32);
@@ -93,8 +115,10 @@ unsafe extern "C" {
     fn kuku_macos_capture_set_fps(fps: u32);
     fn kuku_macos_set_shows_cursor(show: bool);
     fn kuku_macos_capture_request_h264_keyframe();
+    fn kuku_macos_capture_request_h264_keyframe_for_display(display_id: u32);
     fn kuku_macos_capture_wake(wake_fps: u32);
-    fn kuku_macos_capture_take_video(
+    fn kuku_macos_capture_take_video_for_display(
+        display_id: u32,
         after_seq: u32,
         out_w: *mut u32,
         out_h: *mut u32,
@@ -104,23 +128,15 @@ unsafe extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
-    fn kuku_macos_capture_take_h264(
-        after_seq: u32,
-        out_w: *mut u32,
-        out_h: *mut u32,
-        out_seq: *mut u32,
-        out_is_key: *mut u8,
-        out_ptr: *mut *mut u8,
-        out_len: *mut usize,
-    ) -> i32;
     fn kuku_macos_capture_take_audio_pcm24k(
         after_seq: u32,
         out_seq: *mut u32,
         out_pcm960: *mut i16,
     ) -> i32;
-    fn kuku_macos_capture_latest_seq() -> u32;
-    fn kuku_macos_capture_latest_h264_seq() -> u32;
-    fn kuku_macos_capture_take_rgba(
+    fn kuku_macos_capture_latest_seq_for_display(display_id: u32) -> u32;
+    fn kuku_macos_capture_latest_h264_seq_for_display(display_id: u32) -> u32;
+    fn kuku_macos_capture_take_rgba_for_display(
+        display_id: u32,
         since_seq: u32,
         out_w: *mut u32,
         out_h: *mut u32,
@@ -141,6 +157,16 @@ unsafe extern "C" {
     fn kuku_macos_sync_power_assertion(listening: i32, active_controllers: i32);
     fn kuku_macos_set_controller_app_nap_disabled(active: i32);
     fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
+    fn kuku_macos_post_media_key(nx_key_type: i32, is_down: i32);
+    fn kuku_macos_post_trackpad_gesture(
+        kind: u8,
+        phase: u8,
+        val: f32,
+        aux: f32,
+        qx: f64,
+        qy: f64,
+        cg_flags: u64,
+    );
     fn kuku_macos_set_privacy_blackout(enabled: i32);
     fn kuku_macos_capture_notify_display_resized(display_id: u32);
     fn kuku_macos_copy_all_display_modes(display_id: u32) -> *const c_void;
@@ -248,6 +274,7 @@ unsafe extern "C" {
         string_length: usize,
         unicode_string: *const u16,
     );
+    fn CGEventGetFlags(event: *const c_void) -> u64;
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventSetDoubleValueField(event: *mut c_void, field: u32, value: f64);
@@ -347,8 +374,9 @@ pub fn create_virtual_display(
             if let Some(created_mon) = mons.iter().find(|m| m.native_id == u64::from(out_did)) {
                 if hi_dpi {
                     // Explicitly engage the `2x` Retina HiDPI CGDisplayMode immediately on creation
-                    // (for 4K `3840x2160` request with HiDPI ON, `1920x1080 @ 2x` delivers 4K pixels).
-                    let (target_logical_w, target_logical_h) = if width >= 3200 && height >= 1800 {
+                    // (for 2K `2560x1440` / 4K `3840x2160` requests with HiDPI ON, `1280x720 @ 2x` /
+                    // `1920x1080 @ 2x` delivers exact physical Retina pixels instead of 5K `5120x2880`).
+                    let (target_logical_w, target_logical_h) = if width >= 2000 || height >= 1200 {
                         ((width / 2) & !1, (height / 2) & !1)
                     } else {
                         (width.clamp(800, 3840), height.clamp(600, 2160))
@@ -373,7 +401,13 @@ pub fn create_virtual_display(
 }
 
 pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
-    if target_id.trim().eq_ignore_ascii_case("all") || target_id.trim().is_empty() {
+    let trimmed = target_id.trim();
+    if trimmed == super::ALL_MONITORS_TARGET_ID {
+        return Err(
+            "VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: combined desktop target cannot be removed".into(),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("all") || trimmed.is_empty() {
         let _ = unsafe { kuku_macos_remove_virtual_display(0) };
         invalidate_monitor_topology_cache();
         return Ok(());
@@ -420,12 +454,18 @@ pub fn inspect_ui_tree(
     max_nodes: u16,
     clickable_only: bool,
 ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+    let eff_mon = if !cfg!(test) && monitor.id == super::ALL_MONITORS_TARGET_ID {
+        super::compute_virtual_desktop_bounds(&list_monitors())
+            .unwrap_or_else(|| monitor.clone())
+    } else {
+        monitor.clone()
+    };
     let ptr = unsafe {
         kuku_macos_inspect_ui_tree_json(
-            monitor.origin_x,
-            monitor.origin_y,
-            monitor.width,
-            monitor.height,
+            eff_mon.origin_x,
+            eff_mon.origin_y,
+            eff_mon.width,
+            eff_mon.height,
             max_depth.clamp(1, 12),
             max_nodes.clamp(8, 256),
             u8::from(clickable_only),
@@ -444,8 +484,8 @@ pub fn inspect_ui_tree(
         .map_err(|e| format!("failed to parse macOS AX UI tree: {e}"))?;
     Ok((
         parsed.root_window,
-        monitor.width,
-        monitor.height,
+        eff_mon.width,
+        eff_mon.height,
         parsed.nodes,
         parsed.truncated,
     ))
@@ -742,6 +782,24 @@ unsafe fn restore_single_macos_display(did: u32, saved: &MacSavedDisplayMode) ->
 pub fn list_monitor_display_modes(
     monitor: &DesktopMonitorInfo,
 ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        let vb = super::compute_virtual_desktop_bounds(&list_monitors())
+            .unwrap_or_else(|| monitor.clone());
+        let cur = (vb.width.max(320), vb.height.max(240));
+        return Ok(kuku_proto::DisplayModesSnapshot {
+            current: cur,
+            original: cur,
+            modes: vec![kuku_proto::DisplayResolutionOption {
+                width: cur.0,
+                height: cur.1,
+                is_native: true,
+                has_hi_dpi: false,
+                has_lo_dpi: true,
+            }],
+            current_hi_dpi: false,
+            supports_hi_dpi: false,
+        });
+    }
     let did = monitor.native_id as u32;
     let cur_bounds = unsafe { CGDisplayBounds(did) };
     let mut cur = (
@@ -832,6 +890,12 @@ pub fn set_monitor_display_resolution(
     height: u32,
     hi_dpi: Option<bool>,
 ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        return Err(
+            "COMBINED_DESKTOP_FIXED_TOPOLOGY: display resolution cannot be changed on combined All Displays view"
+                .into(),
+        );
+    }
     let did = monitor.native_id as u32;
     let saved_lock =
         MAC_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1137,12 +1201,20 @@ pub fn release_single_instance_mutex() {
             }
 }
 
+pub fn core_capture_input_permissions() -> (bool, bool) {
+    (
+        unsafe { kuku_macos_preflight_screen_capture() != 0 },
+        unsafe { kuku_macos_is_accessibility_trusted() != 0 },
+    )
+}
+
 pub fn permission_status() -> DesktopPermissionStatus {
+    let (screen_capture_granted, input_control_granted) = core_capture_input_permissions();
     DesktopPermissionStatus {
         supported: true,
         platform: "macos".into(),
-        screen_capture_granted: unsafe { kuku_macos_preflight_screen_capture() != 0 },
-        input_control_granted: unsafe { kuku_macos_is_accessibility_trusted() != 0 },
+        screen_capture_granted,
+        input_control_granted,
         is_elevated: true,
         firewall_ready: true,
         virtual_display_ready: true,
@@ -1184,15 +1256,535 @@ pub fn request_permission(kind: &str) -> bool {
     }
 }
 
+const MAC_TARGET_ALL_DISPLAYS: u64 = u64::MAX;
+const MAC_ALL_COMP_RING_CAP: usize = 96;
+const MAC_ALL_COMP_IDLE_TIMEOUT_MS: u64 = 3_500;
+const MAC_MAX_CONCURRENT_DISPLAYS: usize = 4;
+
+static GLOBAL_MAC_ACTIVE_TARGET: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static GLOBAL_MAC_TARGET_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+std::thread_local! {
+    static TLS_MAC_ACTIVE_TARGET: std::cell::Cell<(u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+fn mac_mono_micros() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+fn set_active_mac_target(target_code: u64) {
+    use std::sync::atomic::Ordering;
+    let prev = GLOBAL_MAC_ACTIVE_TARGET.swap(target_code, Ordering::AcqRel);
+    let ep = if prev != target_code {
+        GLOBAL_MAC_TARGET_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        GLOBAL_MAC_TARGET_EPOCH.load(Ordering::Acquire)
+    };
+    let now_us = mac_mono_micros();
+    TLS_MAC_ACTIVE_TARGET.with(|c| c.set((target_code, ep, now_us)));
+}
+
+fn current_active_mac_target() -> u64 {
+    use std::sync::atomic::Ordering;
+    let (tls_target, tls_ep, tls_us) = TLS_MAC_ACTIVE_TARGET.with(|c| c.get());
+    let g_ep = GLOBAL_MAC_TARGET_EPOCH.load(Ordering::Acquire);
+    let g_target = GLOBAL_MAC_ACTIVE_TARGET.load(Ordering::Acquire);
+    if tls_target != 0
+        && (tls_ep == g_ep || mac_mono_micros().saturating_sub(tls_us) <= 3_000)
+    {
+        return tls_target;
+    }
+    g_target
+}
+
+#[derive(Clone)]
+struct MacEncodedVideoSlot {
+    seq: u32,
+    width: u32,
+    height: u32,
+    is_key: bool,
+    is_hevc: bool,
+    data: Vec<u8>,
+}
+
+struct MacAllCompProtected {
+    rgba_frame: Option<(u32, u32, u32, Vec<u8>)>,
+    video_ring: std::collections::VecDeque<MacEncodedVideoSlot>,
+}
+
+struct MacAllCompShared {
+    prefer_h264: std::sync::atomic::AtomicBool,
+    prefer_hevc: std::sync::atomic::AtomicBool,
+    bitrate_bps: std::sync::atomic::AtomicU32,
+    max_short_edge: std::sync::atomic::AtomicU32,
+    target_fps: std::sync::atomic::AtomicU32,
+    force_keyframe: std::sync::atomic::AtomicBool,
+    stop_requested: std::sync::atomic::AtomicBool,
+    worker_alive: std::sync::atomic::AtomicBool,
+    last_poll_ms: std::sync::atomic::AtomicU64,
+    latest_rgba_seq: std::sync::atomic::AtomicU32,
+    latest_h264_seq: std::sync::atomic::AtomicU32,
+    mu: std::sync::Mutex<MacAllCompProtected>,
+    cv: std::sync::Condvar,
+}
+
+static MAC_ALL_COMP: std::sync::OnceLock<std::sync::Arc<MacAllCompShared>> =
+    std::sync::OnceLock::new();
+
+fn mac_all_comp() -> &'static std::sync::Arc<MacAllCompShared> {
+    MAC_ALL_COMP.get_or_init(|| {
+        std::sync::Arc::new(MacAllCompShared {
+            prefer_h264: std::sync::atomic::AtomicBool::new(true),
+            prefer_hevc: std::sync::atomic::AtomicBool::new(false),
+            bitrate_bps: std::sync::atomic::AtomicU32::new(8_000_000),
+            max_short_edge: std::sync::atomic::AtomicU32::new(0),
+            target_fps: std::sync::atomic::AtomicU32::new(60),
+            force_keyframe: std::sync::atomic::AtomicBool::new(true),
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+            worker_alive: std::sync::atomic::AtomicBool::new(false),
+            last_poll_ms: std::sync::atomic::AtomicU64::new(0),
+            latest_rgba_seq: std::sync::atomic::AtomicU32::new(0),
+            latest_h264_seq: std::sync::atomic::AtomicU32::new(0),
+            mu: std::sync::Mutex::new(MacAllCompProtected {
+                rgba_frame: None,
+                video_ring: std::collections::VecDeque::with_capacity(MAC_ALL_COMP_RING_CAP),
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    })
+}
+
+fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
+    use std::sync::atomic::Ordering;
+
+    struct WorkerAliveGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for WorkerAliveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _alive_guard = WorkerAliveGuard(&shared.worker_alive);
+
+    let mut per_display_cache: std::collections::HashMap<u32, (u32, u32, u32, Vec<u8>)> =
+        std::collections::HashMap::with_capacity(MAC_MAX_CONCURRENT_DISPLAYS);
+    let mut canvas_rgba: Vec<u8> = Vec::new();
+    let mut encoder: Option<(bool, kuku_remote::h264_vt::VideoToolboxH264Encoder)> = None;
+    let mut last_topo_sig = 0u64;
+    let mut last_canvas_dims = (0u32, 0u32);
+    let mut last_encode_at = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(5))
+        .unwrap_or_else(std::time::Instant::now);
+
+    loop {
+        if shared.stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+        let now_ms = now_monotonic_ms();
+        let last_poll = shared.last_poll_ms.load(Ordering::Acquire);
+        if last_poll > 0 && now_ms.saturating_sub(last_poll) > MAC_ALL_COMP_IDLE_TIMEOUT_MS {
+            break;
+        }
+
+        let tick_started = std::time::Instant::now();
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let mons = list_monitors();
+        let active_mons: Vec<DesktopMonitorInfo> = mons
+            .into_iter()
+            .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.native_id != 0)
+            .take(MAC_MAX_CONCURRENT_DISPLAYS)
+            .collect();
+
+        let Some(vbounds) = super::compute_virtual_desktop_bounds(&active_mons) else {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            continue;
+        };
+
+        let topo_sig = super::hash_monitor_topology(&active_mons);
+        let mut any_dirty = topo_sig != last_topo_sig;
+        last_topo_sig = topo_sig;
+
+        per_display_cache.retain(|did, _| active_mons.iter().any(|m| m.native_id as u32 == *did));
+
+        for m in &active_mons {
+            let did = m.native_id as u32;
+            unsafe {
+                if kuku_macos_capture_is_active_for_display(did) == 0 {
+                    let _ = kuku_macos_capture_start_ex(
+                        did,
+                        1920,
+                        1200,
+                        fps,
+                        i32::from(m.is_primary),
+                    );
+                }
+            }
+            let prev_seq = per_display_cache.get(&did).map_or(0, |e| e.2);
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let mut seq = 0u32;
+            let mut ptr_out: *mut u8 = ptr::null_mut();
+            let mut len_out: usize = 0;
+            let got = unsafe {
+                kuku_macos_capture_take_rgba_for_display(
+                    did,
+                    prev_seq,
+                    &mut w,
+                    &mut h,
+                    &mut seq,
+                    &mut ptr_out,
+                    &mut len_out,
+                )
+            };
+            if got == 1 && !ptr_out.is_null() && len_out > 0 {
+                let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+                unsafe { kuku_macos_free_buffer(ptr_out) };
+                per_display_cache.insert(did, (w, h, seq, data));
+                any_dirty = true;
+            }
+        }
+
+        let max_short = shared.max_short_edge.load(Ordering::Acquire);
+        let (canvas_w, canvas_h) =
+            super::compute_all_monitors_canvas_dims(vbounds.width, vbounds.height, max_short);
+        if (canvas_w, canvas_h) != last_canvas_dims {
+            last_canvas_dims = (canvas_w, canvas_h);
+            any_dirty = true;
+            shared.force_keyframe.store(true, Ordering::Release);
+        }
+
+        let want_h264 = shared.prefer_h264.load(Ordering::Acquire);
+        let want_hevc = shared.prefer_hevc.load(Ordering::Acquire);
+        if want_h264
+            && let Some((cur_want_hevc, _)) = &encoder
+            && *cur_want_hevc != want_hevc
+        {
+            encoder = None;
+            any_dirty = true;
+            shared.force_keyframe.store(true, Ordering::Release);
+        }
+
+        let force_kf = shared.force_keyframe.swap(false, Ordering::AcqRel);
+        let keepalive_due =
+            shared.latest_h264_seq.load(Ordering::Acquire) == 0
+                || last_encode_at.elapsed() >= std::time::Duration::from_millis(1_000);
+
+        if (any_dirty || force_kf || keepalive_due) && !per_display_cache.is_empty() {
+            let mut sources = Vec::with_capacity(active_mons.len());
+            for m in &active_mons {
+                let did = m.native_id as u32;
+                if let Some((sw, sh, _, buf)) = per_display_cache.get(&did) {
+                    sources.push(super::MonitorRgbaSource {
+                        monitor: m,
+                        src_w: *sw,
+                        src_h: *sh,
+                        rgba: buf,
+                    });
+                }
+            }
+            if !sources.is_empty()
+                && super::composite_monitors_into_rgba_canvas(
+                    &vbounds,
+                    canvas_w,
+                    canvas_h,
+                    &sources,
+                    &mut canvas_rgba,
+                )
+            {
+                let mut next_rgba_seq = 0u32;
+                if any_dirty || shared.latest_rgba_seq.load(Ordering::Acquire) == 0 {
+                    next_rgba_seq = shared
+                        .latest_rgba_seq
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if next_rgba_seq == 0 {
+                        next_rgba_seq = shared
+                            .latest_rgba_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                    }
+                }
+
+                let mut encoded_slot: Option<MacEncodedVideoSlot> = None;
+                if want_h264 {
+                    let bps = shared
+                        .bitrate_bps
+                        .load(Ordering::Acquire)
+                        .clamp(100_000, 60_000_000);
+                    let need_new_enc = match &encoder {
+                        None => true,
+                        Some((_, enc)) => enc.dimensions() != (canvas_w, canvas_h),
+                    };
+                    if need_new_enc {
+                        encoder = kuku_remote::h264_vt::VideoToolboxH264Encoder::new_with_codec(
+                            canvas_w, canvas_h, fps, bps, want_hevc,
+                        )
+                        .ok()
+                        .map(|e| (want_hevc, e));
+                    }
+                    if let Some((_, enc)) = &mut encoder {
+                        enc.set_bitrate(bps);
+                        enc.set_fps(fps);
+                        let req_kf =
+                            force_kf || need_new_enc || shared.latest_h264_seq.load(Ordering::Acquire) == 0;
+                        if let Ok((annex_b, is_key, ew, eh)) =
+                            enc.encode_rgba(&canvas_rgba, canvas_w, canvas_h, req_kf)
+                            && !annex_b.is_empty()
+                        {
+                            let mut hseq = shared
+                                .latest_h264_seq
+                                .fetch_add(1, Ordering::AcqRel)
+                                .wrapping_add(1);
+                            if hseq == 0 {
+                                hseq = shared
+                                    .latest_h264_seq
+                                    .fetch_add(1, Ordering::AcqRel)
+                                    .wrapping_add(1);
+                            }
+                            last_encode_at = std::time::Instant::now();
+                            encoded_slot = Some(MacEncodedVideoSlot {
+                                seq: hseq,
+                                width: ew,
+                                height: eh,
+                                is_key,
+                                is_hevc: enc.is_hevc(),
+                                data: annex_b,
+                            });
+                        }
+                    }
+                }
+
+                if (next_rgba_seq != 0 || encoded_slot.is_some())
+                    && let Ok(mut g) = shared.mu.lock()
+                {
+                    if next_rgba_seq != 0 {
+                        g.rgba_frame = Some((canvas_w, canvas_h, next_rgba_seq, canvas_rgba.clone()));
+                    }
+                    if let Some(slot) = encoded_slot {
+                        while g.video_ring.len() >= MAC_ALL_COMP_RING_CAP {
+                            g.video_ring.pop_front();
+                        }
+                        g.video_ring.push_back(slot);
+                    }
+                    shared.cv.notify_all();
+                }
+            }
+        }
+
+        let frame_budget = std::time::Duration::from_micros((1_000_000 / u64::from(fps)).max(8_000));
+        let elapsed = tick_started.elapsed();
+        if elapsed < frame_budget
+            && let Ok(g) = shared.mu.lock()
+        {
+            let _ = shared.cv.wait_timeout(g, frame_budget - elapsed);
+        }
+    }
+}
+
+fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
+    use std::sync::atomic::Ordering;
+    let mons = list_monitors();
+    let active_mons: Vec<DesktopMonitorInfo> = mons
+        .into_iter()
+        .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.native_id != 0)
+        .take(MAC_MAX_CONCURRENT_DISPLAYS)
+        .collect();
+    if active_mons.len() < 2 {
+        return false;
+    }
+
+    let comp_fps = fps.clamp(15, 60);
+    let mut started_any = false;
+    for m in &active_mons {
+        let did = m.native_id as u32;
+        let rc = unsafe {
+            kuku_macos_capture_start_ex(did, 1920, 1200, comp_fps, i32::from(m.is_primary))
+        };
+        if rc == 0 {
+            started_any = true;
+        }
+    }
+    if !started_any {
+        return false;
+    }
+
+    let shared = mac_all_comp();
+    shared.stop_requested.store(false, Ordering::Release);
+    shared.target_fps.store(comp_fps, Ordering::Release);
+    shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
+
+    if !shared.worker_alive.swap(true, Ordering::AcqRel) {
+        let worker_shared = std::sync::Arc::clone(shared);
+        if std::thread::Builder::new()
+            .name("kuku-mac-all-comp".into())
+            .spawn(move || run_mac_all_displays_compositor(worker_shared))
+            .is_err()
+        {
+            shared.worker_alive.store(false, Ordering::Release);
+            return false;
+        }
+    } else {
+        shared.cv.notify_all();
+    }
+
+    // On cold start (`latest_h264_seq == 0 && latest_rgba_seq == 0`), wait up to 75ms for frame #1
+    // so `has_native_h264_ring("desktop-all")` and `take_captured_video(0)` succeed on tick #1.
+    if shared.latest_h264_seq.load(Ordering::Acquire) == 0
+        && shared.latest_rgba_seq.load(Ordering::Acquire) == 0
+        && let Ok(mut g) = shared.mu.lock()
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(75);
+        while g.video_ring.is_empty() && g.rgba_frame.is_none() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let Ok((ng, _)) = shared.cv.wait_timeout(g, deadline - now) else {
+                break;
+            };
+            g = ng;
+        }
+    }
+    true
+}
+
+fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+    use std::sync::atomic::Ordering;
+    let shared = mac_all_comp();
+    shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
+    if !shared.worker_alive.load(Ordering::Acquire) {
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let _ = ensure_mac_all_displays_compositor_started(fps);
+    }
+
+    let guard = shared.mu.lock().ok()?;
+    if guard.video_ring.is_empty() {
+        drop(guard);
+        if after_seq == 0 {
+            shared.force_keyframe.store(true, Ordering::Release);
+            shared.cv.notify_all();
+        }
+        return None;
+    }
+
+    let chosen = if after_seq == 0 {
+        guard
+            .video_ring
+            .iter()
+            .rev()
+            .find(|s| s.is_key && !s.data.is_empty())
+            .cloned()
+    } else {
+        let gap_detected = guard
+            .video_ring
+            .front()
+            .is_some_and(|oldest| (oldest.seq.wrapping_sub(after_seq) as i32) > 1);
+        let newer_idr = guard
+            .video_ring
+            .iter()
+            .rev()
+            .find(|s| (s.seq.wrapping_sub(after_seq) as i32) > 0 && s.is_key && !s.data.is_empty())
+            .cloned();
+        if newer_idr.is_some() {
+            newer_idr
+        } else if gap_detected {
+            drop(guard);
+            shared.force_keyframe.store(true, Ordering::Release);
+            shared.cv.notify_all();
+            return None;
+        } else {
+            guard
+                .video_ring
+                .iter()
+                .find(|s| (s.seq.wrapping_sub(after_seq) as i32) > 0 && !s.data.is_empty())
+                .cloned()
+        }
+    };
+    drop(guard);
+
+    let Some(slot) = chosen else {
+        if after_seq == 0 {
+            shared.force_keyframe.store(true, Ordering::Release);
+            shared.cv.notify_all();
+        }
+        return None;
+    };
+    Some((
+        slot.is_hevc,
+        slot.width,
+        slot.height,
+        slot.seq,
+        slot.is_key,
+        slot.data,
+    ))
+}
+
+fn take_mac_all_comp_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+    use std::sync::atomic::Ordering;
+    let shared = mac_all_comp();
+    shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
+    if !shared.worker_alive.load(Ordering::Acquire) {
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let _ = ensure_mac_all_displays_compositor_started(fps);
+    }
+    let guard = shared.mu.lock().ok()?;
+    let (w, h, seq, ref rgba) = *guard.rgba_frame.as_ref()?;
+    if seq == 0 || seq == since_seq {
+        return None;
+    }
+    Some((w, h, seq, rgba.clone()))
+}
+
 pub(super) fn on_cursor_capture_changed(enabled: bool) {
     unsafe { kuku_macos_set_shows_cursor(enabled) };
+    if let Some(shared) = MAC_ALL_COMP.get() {
+        shared
+            .force_keyframe
+            .store(true, std::sync::atomic::Ordering::Release);
+        shared.cv.notify_all();
+    }
 }
 
 fn ensure_capture_alive_if_permitted() {
     if cfg!(test) {
         return;
     }
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        unsafe {
+            if kuku_macos_preflight_screen_capture() == 0 {
+                return;
+            }
+            kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
+        }
+        let fps = mac_all_comp()
+            .target_fps
+            .load(std::sync::atomic::Ordering::Acquire)
+            .clamp(15, 60);
+        let _ = ensure_mac_all_displays_compositor_started(fps);
+        return;
+    }
     unsafe {
+        let target_did = active_target as u32;
+        if target_did != 0 {
+            if kuku_macos_capture_is_active_for_display(target_did) != 0
+                || kuku_macos_preflight_screen_capture() == 0
+            {
+                return;
+            }
+            kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
+            let packed = LAST_CAPTURE_SPEC.load(std::sync::atomic::Ordering::Acquire);
+            let fps = if packed != 0 {
+                ((packed & 0xFFFF_FFFF) as u32).clamp(30, 144)
+            } else {
+                60
+            };
+            let _ = kuku_macos_capture_start_ex(target_did, 1920, 1200, fps, 1);
+            return;
+        }
         if kuku_macos_capture_is_active() != 0 || kuku_macos_preflight_screen_capture() == 0 {
             return;
         }
@@ -1208,57 +1800,167 @@ fn ensure_capture_alive_if_permitted() {
         } else {
             (CGMainDisplayID(), 60)
         };
-        let _ = kuku_macos_capture_start(did, 1920, 1200, fps);
+        let _ = kuku_macos_capture_start_ex(did, 1920, 1200, fps, 1);
     }
 }
 
 pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
+    if cfg!(test) {
+        return false;
+    }
     unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
     let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 144)).clamp(30, 144);
-    let did = monitor.native_id as u32;
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        if ensure_mac_all_displays_compositor_started(desired_fps) {
+            set_active_mac_target(MAC_TARGET_ALL_DISPLAYS);
+            return true;
+        }
+        let mons = list_monitors();
+        if let Some(first) = mons
+            .iter()
+            .find(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.native_id != 0)
+        {
+            let did = first.native_id as u32;
+            set_active_mac_target(u64::from(did));
+            LAST_CAPTURE_SPEC.store(
+                (u64::from(did) << 32) | u64::from(desired_fps),
+                std::sync::atomic::Ordering::Release,
+            );
+            return unsafe { kuku_macos_capture_start_ex(did, 1920, 1200, desired_fps, 1) == 0 };
+        }
+        return false;
+    }
+
+    let did = if monitor.native_id != 0 {
+        monitor.native_id as u32
+    } else {
+        unsafe { CGMainDisplayID() }
+    };
+    set_active_mac_target(u64::from(did));
     LAST_CAPTURE_SPEC.store(
         (u64::from(did) << 32) | u64::from(desired_fps),
         std::sync::atomic::Ordering::Release,
     );
-    let rc = unsafe { kuku_macos_capture_start(did, 1920, 1200, desired_fps) };
+    let rc = unsafe { kuku_macos_capture_start_ex(did, 1920, 1200, desired_fps, 1) };
     rc == 0
 }
 
 pub fn stop_capture() {
+    use std::sync::atomic::Ordering;
+    set_active_mac_target(0);
+    if let Some(shared) = MAC_ALL_COMP.get() {
+        shared.stop_requested.store(true, Ordering::Release);
+        shared.latest_rgba_seq.store(0, Ordering::Release);
+        shared.latest_h264_seq.store(0, Ordering::Release);
+        if let Ok(mut g) = shared.mu.lock() {
+            g.rgba_frame = None;
+            g.video_ring.clear();
+        }
+        shared.cv.notify_all();
+    }
     unsafe { kuku_macos_capture_stop() };
 }
 
 pub fn set_h264_mode(enabled: bool) {
+    use std::sync::atomic::Ordering;
+    let shared = mac_all_comp();
+    let prev = shared.prefer_h264.swap(enabled, Ordering::AcqRel);
+    if prev != enabled {
+        shared.force_keyframe.store(true, Ordering::Release);
+        if !enabled {
+            shared.latest_h264_seq.store(0, Ordering::Release);
+            if let Ok(mut g) = shared.mu.lock() {
+                g.video_ring.clear();
+            }
+        }
+        shared.cv.notify_all();
+    }
     unsafe { kuku_macos_capture_set_h264_mode(i32::from(enabled)) };
 }
 
 pub fn set_hevc_mode(enabled: bool) {
+    use std::sync::atomic::Ordering;
+    let shared = mac_all_comp();
+    let prev = shared.prefer_hevc.swap(enabled, Ordering::AcqRel);
+    if prev != enabled {
+        shared.force_keyframe.store(true, Ordering::Release);
+        shared.latest_h264_seq.store(0, Ordering::Release);
+        if let Ok(mut g) = shared.mu.lock() {
+            g.video_ring.clear();
+        }
+        shared.cv.notify_all();
+    }
     unsafe { kuku_macos_capture_set_hevc_mode(i32::from(enabled)) };
 }
 
 pub fn set_h264_bitrate(bitrate_bps: u32) {
+    mac_all_comp().bitrate_bps.store(
+        bitrate_bps.clamp(100_000, 60_000_000),
+        std::sync::atomic::Ordering::Release,
+    );
     unsafe { kuku_macos_capture_set_h264_bitrate(bitrate_bps) };
 }
 
 pub fn set_max_height(max_h: u32) {
+    use std::sync::atomic::Ordering;
+    let norm = if max_h > 0 && max_h < 720 { 720 } else { max_h };
+    let shared = mac_all_comp();
+    if shared.max_short_edge.swap(norm, Ordering::AcqRel) != norm {
+        shared.force_keyframe.store(true, Ordering::Release);
+        shared.cv.notify_all();
+    }
     unsafe { kuku_macos_capture_set_max_height(max_h) };
 }
 
 pub fn set_capture_fps(fps: u32) {
+    let shared = mac_all_comp();
+    shared
+        .target_fps
+        .store(fps.clamp(15, 60), std::sync::atomic::Ordering::Release);
+    shared.cv.notify_all();
     unsafe { kuku_macos_capture_set_fps(fps) };
 }
 
 pub fn request_h264_keyframe() {
     ensure_capture_alive_if_permitted();
-    unsafe { kuku_macos_capture_request_h264_keyframe() };
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        let shared = mac_all_comp();
+        shared
+            .force_keyframe
+            .store(true, std::sync::atomic::Ordering::Release);
+        shared.cv.notify_all();
+        return;
+    }
+    let did = active_target as u32;
+    if did != 0 {
+        unsafe { kuku_macos_capture_request_h264_keyframe_for_display(did) };
+    } else {
+        unsafe { kuku_macos_capture_request_h264_keyframe() };
+    }
 }
 
 pub fn wake_capture(wake_fps: u32) {
+    if let Some(shared) = MAC_ALL_COMP.get() {
+        let cur = shared.target_fps.load(std::sync::atomic::Ordering::Acquire);
+        let next = wake_fps.clamp(15, 60);
+        if next > cur {
+            shared
+                .target_fps
+                .store(next, std::sync::atomic::Ordering::Release);
+        }
+        shared.cv.notify_all();
+    }
     unsafe { kuku_macos_capture_wake(wake_fps) };
 }
 
 pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
     ensure_capture_alive_if_permitted();
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        return take_mac_all_comp_video(after_seq);
+    }
+    let did = active_target as u32;
     let mut w = 0u32;
     let mut h = 0u32;
     let mut seq = 0u32;
@@ -1267,7 +1969,8 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut len_out: usize = 0;
     let ok = unsafe {
-        kuku_macos_capture_take_video(
+        kuku_macos_capture_take_video_for_display(
+            did,
             after_seq,
             &mut w,
             &mut h,
@@ -1339,49 +2042,52 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
 }
 
 pub fn take_captured_h264(after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
-    ensure_capture_alive_if_permitted();
-    let mut w = 0u32;
-    let mut h = 0u32;
-    let mut seq = 0u32;
-    let mut is_key = 0u8;
-    let mut ptr_out: *mut u8 = ptr::null_mut();
-    let mut len_out: usize = 0;
-    let ok = unsafe {
-        kuku_macos_capture_take_h264(
-            after_seq,
-            &mut w,
-            &mut h,
-            &mut seq,
-            &mut is_key,
-            &mut ptr_out,
-            &mut len_out,
-        )
-    };
-    if ok != 1 || ptr_out.is_null() || len_out == 0 {
-        return None;
-    }
-    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
-    unsafe { kuku_macos_free_buffer(ptr_out) };
-    Some((w, h, seq, is_key != 0, data))
+    take_captured_video(after_seq).map(|(_, w, h, seq, is_key, data)| (w, h, seq, is_key, data))
 }
 
 pub fn latest_capture_seq() -> u32 {
-    unsafe { kuku_macos_capture_latest_seq() }
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        let shared = mac_all_comp();
+        shared
+            .last_poll_ms
+            .store(now_monotonic_ms(), std::sync::atomic::Ordering::Release);
+        return shared
+            .latest_rgba_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+    }
+    unsafe { kuku_macos_capture_latest_seq_for_display(active_target as u32) }
 }
 
 pub fn latest_h264_seq() -> u32 {
-    unsafe { kuku_macos_capture_latest_h264_seq() }
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        let shared = mac_all_comp();
+        shared
+            .last_poll_ms
+            .store(now_monotonic_ms(), std::sync::atomic::Ordering::Release);
+        return shared
+            .latest_h264_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+    }
+    unsafe { kuku_macos_capture_latest_h264_seq_for_display(active_target as u32) }
 }
 
 pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     ensure_capture_alive_if_permitted();
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        return take_mac_all_comp_rgba(since_seq);
+    }
+    let did = active_target as u32;
     let mut w = 0u32;
     let mut h = 0u32;
     let mut seq = 0u32;
     let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut len_out: usize = 0;
     let ok = unsafe {
-        kuku_macos_capture_take_rgba(
+        kuku_macos_capture_take_rgba_for_display(
+            did,
             since_seq,
             &mut w,
             &mut h,
@@ -1405,6 +2111,28 @@ fn now_monotonic_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Maps KRP `WHEEL_PHASE_*` & `WHEEL_MOMENTUM_*` nibbles from `WheelScroll::phase_flags` into
+/// Quartz `(CGScrollPhase, CGMomentumScrollPhase)` values for `kCGScrollWheelEventScrollPhase (99)`
+/// and `kCGScrollWheelEventMomentumPhase (123)`.
+fn decode_macos_cg_wheel_phases(phase_flags: u8) -> (i64, i64) {
+    let (sp, mp) = kuku_proto::unpack_wheel_phase_flags(phase_flags);
+    let cg_scroll_phase = match sp {
+        kuku_proto::WHEEL_PHASE_BEGAN => 1,
+        kuku_proto::WHEEL_PHASE_CHANGED => 2,
+        kuku_proto::WHEEL_PHASE_ENDED => 4,
+        kuku_proto::WHEEL_PHASE_CANCELLED => 8,
+        kuku_proto::WHEEL_PHASE_MAY_BEGIN => 128,
+        _ => 0,
+    };
+    let cg_momentum_phase = match mp {
+        kuku_proto::WHEEL_MOMENTUM_BEGIN => 1,
+        kuku_proto::WHEEL_MOMENTUM_CONTINUE => 2,
+        kuku_proto::WHEEL_MOMENTUM_END => 3,
+        _ => 0,
+    };
+    (cg_scroll_phase, cg_momentum_phase)
+}
+
 /// Converts KRP wheel scroll deltas into Quartz `CGEventCreateScrollWheelEvent2` parameters
 /// `(units, wheel1_y, wheel2_x, is_continuous, precise_dy, precise_dx)`:
 /// - `line_units = true`: discrete notched mouse wheel (`kCGScrollEventUnitLine`, `is_continuous = false`),
@@ -1412,12 +2140,22 @@ fn now_monotonic_ms() -> u64 {
 /// - `line_units = false`: smooth pixel-accurate trackpad / 2-finger gesture (`kCGScrollEventUnitPixel`,
 ///   `is_continuous = true`), preserving exact sub-pixel `f64` `PointDeltaAxis1/2` values so gentle
 ///   `< 0.5px` trackpad glides never stall in a rounding deadzone and never invert direction.
-fn quantize_macos_scroll_wheel(
+/// - When `has_phase_boundary` is `true` (`Began` / `Ended` / `Cancelled` / `MayBegin` / `MomentumEnd`),
+///   zero-delta `(0.0, 0.0)` phase packets are preserved so Safari/Finder/NSScrollView finish swipe-back,
+///   rubber-band, and page-snap animations cleanly.
+fn quantize_macos_scroll_wheel_with_phase(
     line_units: bool,
     dx: f32,
     dy: f32,
+    has_phase_boundary: bool,
 ) -> Option<(u32, i32, i32, bool, f64, f64)> {
-    if !dx.is_finite() || !dy.is_finite() || (dx.abs() < 0.005 && dy.abs() < 0.005) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    if dx.abs() < 0.005 && dy.abs() < 0.005 {
+        if has_phase_boundary && !line_units {
+            return Some((K_CG_SCROLL_UNIT_PIXEL, 0, 0, true, 0.0, 0.0));
+        }
         return None;
     }
     if line_units {
@@ -1467,10 +2205,33 @@ fn quantize_macos_scroll_wheel(
         };
         let wy = quantize_px(py);
         let wx = quantize_px(px);
-        if wy == 0 && wx == 0 && py.abs() < 0.05 && px.abs() < 0.05 {
+        if wy == 0 && wx == 0 && py.abs() < 0.05 && px.abs() < 0.05 && !has_phase_boundary {
             return None;
         }
         Some((K_CG_SCROLL_UNIT_PIXEL, wy, wx, true, py, px))
+    }
+}
+
+#[cfg(test)]
+fn quantize_macos_scroll_wheel(
+    line_units: bool,
+    dx: f32,
+    dy: f32,
+) -> Option<(u32, i32, i32, bool, f64, f64)> {
+    quantize_macos_scroll_wheel_with_phase(line_units, dx, dy, false)
+}
+
+#[inline]
+unsafe fn apply_cg_keyboard_flags(ev: *mut c_void, explicit_mod_flags: u64, fn_globe_held: bool) {
+    let intrinsic = unsafe { CGEventGetFlags(ev.cast()) } & !K_CG_EXPLICIT_MODIFIER_CLEAR_MASK;
+    let fn_bit = if fn_globe_held {
+        K_CG_EVENT_FLAG_SECONDARY_FN
+    } else {
+        0
+    };
+    unsafe {
+        CGEventSetFlags(ev, intrinsic | explicit_mod_flags | fn_bit);
+        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, KUKU_SYNTHETIC_EVENT_MAGIC);
     }
 }
 
@@ -1489,6 +2250,7 @@ fn post_mouse_event_with_flags(
         let src = CGEventSourceCreate(1);
         let ev = CGEventCreateMouseEvent(src, ev_type, pt, button);
         if !ev.is_null() {
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, KUKU_SYNTHETIC_EVENT_MAGIC);
             if let Some(cs) = click_state {
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, cs);
             }
@@ -1512,14 +2274,25 @@ fn post_mouse_event_with_flags(
 /// preserving negative `origin_x` / `origin_y` when an external display is arranged to the left
 /// of or above the primary display in macOS System Settings -> Displays.
 fn resolve_live_monitor_bounds_f64(monitor: &DesktopMonitorInfo) -> (f64, f64, f64, f64) {
-    if !cfg!(test) && monitor.native_id != 0 {
-        let b = unsafe { CGDisplayBounds(monitor.native_id as u32) };
-        if b.size.width >= 64.0
-            && b.size.height >= 64.0
-            && b.origin.x.is_finite()
-            && b.origin.y.is_finite()
-        {
-            return (b.origin.x, b.origin.y, b.size.width, b.size.height);
+    if !cfg!(test) {
+        if monitor.id == super::ALL_MONITORS_TARGET_ID {
+            if let Some(vb) = super::compute_virtual_desktop_bounds(&list_monitors()) {
+                return (
+                    f64::from(vb.origin_x),
+                    f64::from(vb.origin_y),
+                    f64::from(vb.width.max(1)),
+                    f64::from(vb.height.max(1)),
+                );
+            }
+        } else if monitor.native_id != 0 {
+            let b = unsafe { CGDisplayBounds(monitor.native_id as u32) };
+            if b.size.width >= 64.0
+                && b.size.height >= 64.0
+                && b.origin.x.is_finite()
+                && b.origin.y.is_finite()
+            {
+                return (b.origin.x, b.origin.y, b.size.width, b.size.height);
+            }
         }
     }
     (
@@ -1633,10 +2406,15 @@ pub fn release_all_modifiers() {
     }
     unsafe {
         let src = CGEventSourceCreate(1);
-        for kc in [55u16, 54, 56, 60, 58, 61, 59, 62] {
+        for kc in [55u16, 54, 56, 60, 58, 61, 59, 62, 63] {
             let ev = CGEventCreateKeyboardEvent(src, kc, false);
             if !ev.is_null() {
                 CGEventSetFlags(ev, 0);
+                CGEventSetIntegerValueField(
+                    ev,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    KUKU_SYNTHETIC_EVENT_MAGIC,
+                );
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev.cast());
             }
@@ -1645,6 +2423,11 @@ pub fn release_all_modifiers() {
         if !flags_ev.is_null() {
             CGEventSetType(flags_ev, K_CG_EVENT_FLAGS_CHANGED);
             CGEventSetFlags(flags_ev, 0);
+            CGEventSetIntegerValueField(
+                flags_ev,
+                K_CG_EVENT_SOURCE_USER_DATA,
+                KUKU_SYNTHETIC_EVENT_MAGIC,
+            );
             CGEventPost(K_CG_HID_EVENT_TAP, flags_ev);
             CFRelease(flags_ev.cast());
         }
@@ -1887,9 +2670,16 @@ pub fn dispatch_input(
                 return dispatch_input(monitor, state, &synthetic);
             }
         }
-        KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+        KrpInputPacket::WheelScroll {
+            line_units,
+            dx,
+            dy,
+            phase_flags,
+        } => {
+            let (cg_scroll_phase, cg_momentum_phase) = decode_macos_cg_wheel_phases(*phase_flags);
+            let has_phase = cg_scroll_phase != 0 || cg_momentum_phase != 0;
             if let Some((unit, wy, wx, is_continuous, py, px)) =
-                quantize_macos_scroll_wheel(*line_units, *dx, *dy)
+                quantize_macos_scroll_wheel_with_phase(*line_units, *dx, *dy, has_phase)
                 && !cfg!(test)
             {
                 let flags = modifiers_to_cg_flags(state.held_modifier_mask);
@@ -1897,6 +2687,11 @@ pub fn dispatch_input(
                     let src = CGEventSourceCreate(1);
                     let ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wy, wx, 0);
                     if !ev.is_null() {
+                        CGEventSetIntegerValueField(
+                            ev,
+                            K_CG_EVENT_SOURCE_USER_DATA,
+                            KUKU_SYNTHETIC_EVENT_MAGIC,
+                        );
                         CGEventSetIntegerValueField(
                             ev,
                             K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
@@ -1914,6 +2709,20 @@ pub fn dispatch_input(
                                 px,
                             );
                         }
+                        if cg_scroll_phase != 0 {
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
+                                cg_scroll_phase,
+                            );
+                        }
+                        if cg_momentum_phase != 0 || cg_scroll_phase != 0 {
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+                                cg_momentum_phase,
+                            );
+                        }
                         if flags != 0 {
                             CGEventSetFlags(ev, flags);
                         }
@@ -1926,12 +2735,128 @@ pub fn dispatch_input(
                 }
             }
         }
+        KrpInputPacket::TrackpadGesture {
+            kind,
+            phase,
+            value,
+            aux_value,
+        } => {
+            use kuku_proto::TrackpadGestureKind;
+            match kind {
+                TrackpadGestureKind::Magnify
+                | TrackpadGestureKind::Rotate
+                | TrackpadGestureKind::SmartMagnify
+                | TrackpadGestureKind::SwipeNav => {
+                    if !cfg!(test) {
+                        let (gx, gy) = if state.seeded_abs {
+                            (state.last_abs_x, state.last_abs_y)
+                        } else if let Some(cur) = current_quartz_cursor_pos() {
+                            cur
+                        } else {
+                            let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
+                            (ox + mw * 0.5, oy + mh * 0.5)
+                        };
+                        let cg_flags = modifiers_to_cg_flags(state.held_modifier_mask);
+                        unsafe {
+                            kuku_macos_post_trackpad_gesture(
+                                *kind as u8,
+                                *phase as u8,
+                                *value,
+                                *aux_value,
+                                gx,
+                                gy,
+                                cg_flags,
+                            );
+                        }
+                    }
+                }
+                TrackpadGestureKind::MissionControl => {
+                    if !cfg!(test) {
+                        unsafe {
+                            let _ = kuku_macos_trigger_dock_action(1);
+                        }
+                    }
+                }
+                TrackpadGestureKind::AppExpose => {
+                    if !cfg!(test) {
+                        unsafe {
+                            let _ = kuku_macos_trigger_dock_action(3);
+                        }
+                    }
+                }
+                TrackpadGestureKind::Launchpad => {
+                    if !cfg!(test) {
+                        unsafe {
+                            let _ = kuku_macos_trigger_dock_action(4);
+                        }
+                    }
+                }
+                TrackpadGestureKind::ShowDesktop => {
+                    if !cfg!(test) {
+                        unsafe {
+                            let _ = kuku_macos_trigger_dock_action(2);
+                        }
+                    }
+                }
+                TrackpadGestureKind::SwitchSpace => {
+                    if *value < -0.05 {
+                        tap_macos_combo(0x7B, K_CG_EVENT_FLAG_CONTROL);
+                    } else if *value > 0.05 {
+                        tap_macos_combo(0x7C, K_CG_EVENT_FLAG_CONTROL);
+                    }
+                }
+                TrackpadGestureKind::LookupQuickLook => {
+                    tap_macos_combo(0x02, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_CONTROL);
+                }
+            }
+        }
         KrpInputPacket::HidKey {
             usb_hid_usage,
             pressed,
             modifiers,
             ..
         } => {
+            if let Some(nx_media) = super::macos_media_nx_keytype(*usb_hid_usage) {
+                if !cfg!(test) {
+                    unsafe {
+                        kuku_macos_post_media_key(nx_media, i32::from(*pressed));
+                    }
+                }
+                return Ok(());
+            }
+            if *usb_hid_usage == 0xEE {
+                // Apple Magic Keyboard `Fn / Globe` (`kVK_Function = 0x3F`): emits `kCGEventFlagsChanged`
+                // with `kCGEventFlagMaskSecondaryFn` so `Globe+E` (Emoji), `Globe+F` (Fullscreen),
+                // `Globe+C` (Control Center), and single-tap Globe IME switch work natively!
+                state.fn_globe_held = *pressed;
+                if !cfg!(test) {
+                    let flags = modifiers_to_cg_flags(*modifiers | state.held_modifier_mask)
+                        | if *pressed {
+                            K_CG_EVENT_FLAG_SECONDARY_FN
+                        } else {
+                            0
+                        };
+                    unsafe {
+                        let src = CGEventSourceCreate(1);
+                        let ev = CGEventCreateKeyboardEvent(src, 0x3F, *pressed);
+                        if !ev.is_null() {
+                            CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+                            CGEventSetFlags(ev, flags);
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_EVENT_SOURCE_USER_DATA,
+                                KUKU_SYNTHETIC_EVENT_MAGIC,
+                            );
+                            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                            CFRelease(ev.cast());
+                        }
+                        if !src.is_null() {
+                            CFRelease(src);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if (0xE0..=0xE7).contains(usb_hid_usage) {
                 let bit = 1u8 << (*usb_hid_usage - 0xE0);
                 if *pressed {
@@ -1942,18 +2867,21 @@ pub fn dispatch_input(
             }
             if let Some(kc) = hid_usage_to_macos_keycode(*usb_hid_usage) {
                 let flags = modifiers_to_cg_flags(*modifiers | state.held_modifier_mask);
-                unsafe {
-                    // kCGEventSourceStateHIDSystemState = 1 ensures clean delivery without inheriting
-                    // stale host modifier state across AppKit, Electron, and terminal apps.
-                    let src = CGEventSourceCreate(1);
-                    let ev = CGEventCreateKeyboardEvent(src, kc, *pressed);
-                    if !ev.is_null() {
-                        CGEventSetFlags(ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                        CFRelease(ev.cast());
-                    }
-                    if !src.is_null() {
-                        CFRelease(src);
+                if !cfg!(test) {
+                    unsafe {
+                        // kCGEventSourceStateHIDSystemState = 1 ensures clean delivery without inheriting
+                        // stale host modifier state across AppKit, Electron, and terminal apps, while
+                        // `apply_cg_keyboard_flags` preserves intrinsic Arrow/F-key SecondaryFn/NumericPad flags.
+                        let src = CGEventSourceCreate(1);
+                        let ev = CGEventCreateKeyboardEvent(src, kc, *pressed);
+                        if !ev.is_null() {
+                            apply_cg_keyboard_flags(ev, flags, state.fn_globe_held);
+                            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                            CFRelease(ev.cast());
+                        }
+                        if !src.is_null() {
+                            CFRelease(src);
+                        }
                     }
                 }
                 unobscure_cursor_after_keystroke_if_captured(monitor, state);
@@ -1971,6 +2899,11 @@ pub fn dispatch_input(
                         let down = CGEventCreateKeyboardEvent(src, 0, true);
                         if !down.is_null() {
                             CGEventSetFlags(down, 0);
+                            CGEventSetIntegerValueField(
+                                down,
+                                K_CG_EVENT_SOURCE_USER_DATA,
+                                KUKU_SYNTHETIC_EVENT_MAGIC,
+                            );
                             CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
                             CGEventPost(K_CG_HID_EVENT_TAP, down);
                             CFRelease(down.cast());
@@ -1978,6 +2911,11 @@ pub fn dispatch_input(
                         let up = CGEventCreateKeyboardEvent(src, 0, false);
                         if !up.is_null() {
                             CGEventSetFlags(up, 0);
+                            CGEventSetIntegerValueField(
+                                up,
+                                K_CG_EVENT_SOURCE_USER_DATA,
+                                KUKU_SYNTHETIC_EVENT_MAGIC,
+                            );
                             CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
                             CGEventPost(K_CG_HID_EVENT_TAP, up);
                             CFRelease(up.cast());
@@ -1988,13 +2926,13 @@ pub fn dispatch_input(
                 let tap_key = |keycode: u16| {
                     let down = CGEventCreateKeyboardEvent(src, keycode, true);
                     if !down.is_null() {
-                        CGEventSetFlags(down, 0);
+                        apply_cg_keyboard_flags(down, 0, false);
                         CGEventPost(K_CG_HID_EVENT_TAP, down);
                         CFRelease(down.cast());
                     }
                     let up = CGEventCreateKeyboardEvent(src, keycode, false);
                     if !up.is_null() {
-                        CGEventSetFlags(up, 0);
+                        apply_cg_keyboard_flags(up, 0, false);
                         CGEventPost(K_CG_HID_EVENT_TAP, up);
                         CFRelease(up.cast());
                     }
@@ -2074,6 +3012,8 @@ pub fn dispatch_input(
         KrpInputPacket::ReleaseAll => {
             release_all_modifiers();
             state.held_modifier_mask = 0;
+            state.fn_globe_held = false;
+            state.pinch_zoom_accum = 0.0;
             state.multitouch_down = false;
             let held_btns = state.last_buttons;
             state.last_buttons = 0;
@@ -2134,6 +3074,7 @@ pub fn dispatch_input(
                 }
             }
         }
+        KrpInputPacket::TargetBind { .. } => {}
     }
     Ok(())
 }
@@ -2639,13 +3580,13 @@ fn tap_macos_combo_with_up_flags(keycode: u16, down_flags: u64, up_flags: u64) {
         let src = CGEventSourceCreate(1);
         let down = CGEventCreateKeyboardEvent(src, keycode, true);
         if !down.is_null() {
-            CGEventSetFlags(down, down_flags);
+            apply_cg_keyboard_flags(down, down_flags, false);
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down.cast());
         }
         let up = CGEventCreateKeyboardEvent(src, keycode, false);
         if !up.is_null() {
-            CGEventSetFlags(up, up_flags);
+            apply_cg_keyboard_flags(up, up_flags, false);
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(up.cast());
         }
@@ -2743,6 +3684,42 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                 }
                 Ok("triggered macOS Mission Control".into())
             }
+            "app_expose" => {
+                if !cfg!(test) {
+                    unsafe {
+                        let _ = kuku_macos_trigger_dock_action(3);
+                    }
+                }
+                Ok("triggered macOS App Expose".into())
+            }
+            "launchpad" => {
+                if !cfg!(test) {
+                    unsafe {
+                        let _ = kuku_macos_trigger_dock_action(4);
+                    }
+                }
+                Ok("triggered macOS Launchpad".into())
+            }
+            "space_left" => {
+                tap_macos_combo(0x7B, K_CG_EVENT_FLAG_CONTROL);
+                Ok("switched to previous macOS Space".into())
+            }
+            "space_right" => {
+                tap_macos_combo(0x7C, K_CG_EVENT_FLAG_CONTROL);
+                Ok("switched to next macOS Space".into())
+            }
+            "input_source_switch" => {
+                tap_macos_combo(0x31, K_CG_EVENT_FLAG_CONTROL);
+                Ok("sent Ctrl+Space (macOS Input Source switch)".into())
+            }
+            "emoji_picker" => {
+                tap_macos_combo(0x31, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_CONTROL);
+                Ok("sent Ctrl+Cmd+Space (macOS Emoji picker)".into())
+            }
+            "lookup_quicklook" => {
+                tap_macos_combo(0x02, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_CONTROL);
+                Ok("sent Ctrl+Cmd+D (macOS Look Up)".into())
+            }
             "show_desktop" => {
                 if !cfg!(test) {
                     unsafe {
@@ -2832,6 +3809,15 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
             usb_hid_usage,
             canonical,
         } => {
+            if let Some(nx_media) = super::macos_media_nx_keytype(usb_hid_usage) {
+                if !cfg!(test) {
+                    unsafe {
+                        kuku_macos_post_media_key(nx_media, 1);
+                        kuku_macos_post_media_key(nx_media, 0);
+                    }
+                }
+                return Ok(format!("sent {canonical}"));
+            }
             let Some(kc) = super::hid_usage_to_macos_keycode(usb_hid_usage) else {
                 return Err(format!(
                     "INVALID_ARGUMENT: key '{canonical}' (HID 0x{usb_hid_usage:02X}) has no macOS CGKeyCode mapping"
@@ -2916,9 +3902,28 @@ mod macos_host_tests {
                     line_units: false,
                     dx: 1.25,
                     dy: -18.5,
+                    phase_flags: kuku_proto::pack_wheel_phase_flags(
+                        kuku_proto::WHEEL_PHASE_CHANGED,
+                        kuku_proto::WHEEL_MOMENTUM_NONE,
+                    ),
                 }
             )
             .is_ok()
+        );
+        // Zero-delta phase-end packet MUST preserve continuous pixel scroll parameters (`(0, 0)`)
+        let (end_unit, end_wy, end_wx, end_cont, end_py, end_px) =
+            quantize_macos_scroll_wheel_with_phase(false, 0.0, 0.0, true)
+                .expect("zero-delta phase-end boundary");
+        assert_eq!(end_unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert_eq!((end_wy, end_wx), (0, 0));
+        assert!(end_cont);
+        assert_eq!((end_py, end_px), (0.0, 0.0));
+        assert_eq!(
+            decode_macos_cg_wheel_phases(kuku_proto::pack_wheel_phase_flags(
+                kuku_proto::WHEEL_PHASE_ENDED,
+                kuku_proto::WHEEL_MOMENTUM_BEGIN,
+            )),
+            (4, 1)
         );
         assert!(
             dispatch_input(
@@ -2928,6 +3933,33 @@ mod macos_host_tests {
                     line_units: true,
                     dx: 0.0,
                     dy: 3.0,
+                    phase_flags: 0,
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch_input(
+                &mon,
+                &mut st,
+                &KrpInputPacket::TrackpadGesture {
+                    kind: kuku_proto::TrackpadGestureKind::Magnify,
+                    phase: kuku_proto::TrackpadGesturePhase::Changed,
+                    value: 0.06,
+                    aux_value: 0.0,
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch_input(
+                &mon,
+                &mut st,
+                &KrpInputPacket::TrackpadGesture {
+                    kind: kuku_proto::TrackpadGestureKind::SwitchSpace,
+                    phase: kuku_proto::TrackpadGesturePhase::None,
+                    value: -1.0,
+                    aux_value: 0.0,
                 }
             )
             .is_ok()
@@ -3148,6 +4180,11 @@ mod macos_host_tests {
         assert_eq!(send_key_combo("copy").unwrap(), "sent Cmd+C");
         assert_eq!(send_key_combo("redo").unwrap(), "sent Cmd+Shift+Z");
         assert!(send_key_combo("task_view").unwrap().contains("Mission Control"));
+        assert!(send_key_combo("app_expose").unwrap().contains("App Expose"));
+        assert!(send_key_combo("launchpad").unwrap().contains("Launchpad"));
+        assert!(send_key_combo("space_left").unwrap().contains("Space"));
+        assert!(send_key_combo("space_right").unwrap().contains("Space"));
+        assert!(send_key_combo("MediaPlayPause").is_ok());
         assert!(send_key_combo("lock_screen").is_ok());
         assert!(send_key_combo("sleep").is_ok());
 

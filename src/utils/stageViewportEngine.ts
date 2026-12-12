@@ -111,7 +111,7 @@ export function computeStageViewportMetrics(params: {
   const frameWidth = Math.max(1, params.frameWidth || 1920);
   const frameHeight = Math.max(1, params.frameHeight || 1080);
   const dpr = Math.max(0.5, params.dpr || 1);
-  const { state, fitWindowResolution = false, cssRotated90 = false } = params;
+  const { state } = params;
 
   let renderedCssWidth: number;
   let renderedCssHeight: number;
@@ -126,10 +126,6 @@ export function computeStageViewportMetrics(params: {
     logicalScale = phys / dpr;
     renderedCssWidth = (frameWidth * phys) / dpr;
     renderedCssHeight = (frameHeight * phys) / dpr;
-  } else if (fitWindowResolution && !cssRotated90) {
-    renderedCssWidth = displayWidth;
-    renderedCssHeight = displayHeight;
-    logicalScale = displayWidth / frameWidth;
   } else {
     logicalScale = Math.min(displayWidth / frameWidth, displayHeight / frameHeight);
     renderedCssWidth = frameWidth * logicalScale;

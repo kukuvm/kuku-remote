@@ -424,11 +424,17 @@ fn spawn_stream_driver(
         let mut fin_sent = false;
         let mut unacked: VecDeque<SentSeg> = VecDeque::with_capacity(MAX_IN_FLIGHT_SEGS);
         let mut ooo: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        const FAST_RTO_TICK: Duration = Duration::from_millis(20);
+        const IDLE_KEEPALIVE_TICK: Duration = Duration::from_millis(5_000);
+
         let mut last_rx_at = Instant::now();
         let mut last_tx_at = Instant::now();
         let mut dirty_ack = false;
-        let mut tick = tokio::time::interval(Duration::from_millis(20));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut was_fast_tick = false;
+        let mut timer_fired = false;
+        let mut next_timer_at = tokio::time::Instant::now() + IDLE_KEEPALIVE_TICK;
+        let timer = tokio::time::sleep_until(next_timer_at);
+        tokio::pin!(timer);
 
         let send_raw = |bytes: &[u8], peer_st: &Mutex<SocketAddr>| {
             if is_connected_sock {
@@ -553,6 +559,75 @@ fn spawn_stream_driver(
                 break;
             }
 
+            let now_tok = tokio::time::Instant::now();
+            let needs_fast_tick = !unacked.is_empty() || dirty_ack;
+            if timer_fired || now_tok >= next_timer_at {
+                timer_fired = false;
+                let now = Instant::now();
+                if now.saturating_duration_since(last_rx_at) >= IDLE_DEAD_TIMEOUT {
+                    fail_reason = Some("UDP reliable stream timed out".into());
+                    break;
+                }
+                // Retransmit un-SACKed segments past adaptive RTO (`32ms * 2^retries`, capped at 360ms)
+                let mut aborted = false;
+                let sack = compute_sack_bits(rcv_nxt, &ooo);
+                for seg in &mut unacked {
+                    if seg.sacked {
+                        continue;
+                    }
+                    if now.saturating_duration_since(seg.first_sent_at) >= UNACKED_ABORT_TIMEOUT {
+                        aborted = true;
+                        break;
+                    }
+                    let shift = seg.retries.min(4);
+                    let rto_ms = (32u64 << shift).min(360);
+                    if now.saturating_duration_since(seg.last_sent_at)
+                        >= Duration::from_millis(rto_ms)
+                    {
+                        let dgram = encode_data_packet(
+                            outbound_dir,
+                            conn_id,
+                            seg.seq,
+                            rcv_nxt,
+                            sack,
+                            &seg.payload,
+                        );
+                        send_raw(&dgram, &peer_state);
+                        seg.last_sent_at = now;
+                        seg.retries = seg.retries.saturating_add(1);
+                        last_tx_at = now;
+                    }
+                }
+                if aborted {
+                    fail_reason = Some("UDP reliable stream retransmit limit exceeded".into());
+                    break;
+                }
+                // Keep NAT pinhole warm every 8s when idle
+                if now.saturating_duration_since(last_tx_at) >= Duration::from_secs(8) {
+                    let ka = encode_ack_packet(outbound_dir, conn_id, snd_nxt, rcv_nxt, sack);
+                    send_raw(&ka, &peer_state);
+                    last_tx_at = now;
+                }
+                let period = if needs_fast_tick {
+                    FAST_RTO_TICK
+                } else {
+                    IDLE_KEEPALIVE_TICK
+                };
+                next_timer_at = now_tok + period;
+                was_fast_tick = needs_fast_tick;
+                timer.as_mut().reset(next_timer_at);
+            } else if needs_fast_tick
+                && (!was_fast_tick || next_timer_at > now_tok + FAST_RTO_TICK)
+            {
+                next_timer_at = now_tok + FAST_RTO_TICK;
+                was_fast_tick = true;
+                timer.as_mut().reset(next_timer_at);
+            } else if !needs_fast_tick && was_fast_tick {
+                next_timer_at = now_tok + IDLE_KEEPALIVE_TICK;
+                was_fast_tick = false;
+                timer.as_mut().reset(next_timer_at);
+            }
+
             tokio::select! {
                 biased;
                 ev_opt = pkt_rx.recv() => {
@@ -627,50 +702,8 @@ fn spawn_stream_driver(
                     }
                 }
                 _ = driver_wake.notified() => {}
-                _ = tick.tick() => {
-                    let now = Instant::now();
-                    if now.saturating_duration_since(last_rx_at) >= IDLE_DEAD_TIMEOUT {
-                        fail_reason = Some("UDP reliable stream timed out".into());
-                        break;
-                    }
-                    // Retransmit un-SACKed segments past adaptive RTO (`32ms * 1.4^retries`)
-                    let mut aborted = false;
-                    let sack = compute_sack_bits(rcv_nxt, &ooo);
-                    for seg in &mut unacked {
-                        if seg.sacked {
-                            continue;
-                        }
-                        if now.saturating_duration_since(seg.first_sent_at) >= UNACKED_ABORT_TIMEOUT {
-                            aborted = true;
-                            break;
-                        }
-                        let shift = seg.retries.min(4);
-                        let rto_ms = (32u64 << shift).min(360);
-                        if now.saturating_duration_since(seg.last_sent_at) >= Duration::from_millis(rto_ms) {
-                            let dgram = encode_data_packet(
-                                outbound_dir,
-                                conn_id,
-                                seg.seq,
-                                rcv_nxt,
-                                sack,
-                                &seg.payload,
-                            );
-                            send_raw(&dgram, &peer_state);
-                            seg.last_sent_at = now;
-                            seg.retries = seg.retries.saturating_add(1);
-                            last_tx_at = now;
-                        }
-                    }
-                    if aborted {
-                        fail_reason = Some("UDP reliable stream retransmit limit exceeded".into());
-                        break;
-                    }
-                    // Keep NAT pinhole warm every 8s when idle
-                    if now.saturating_duration_since(last_tx_at) >= Duration::from_secs(8) {
-                        let ka = encode_ack_packet(outbound_dir, conn_id, snd_nxt, rcv_nxt, sack);
-                        send_raw(&ka, &peer_state);
-                        last_tx_at = now;
-                    }
+                _ = &mut timer => {
+                    timer_fired = true;
                 }
             }
         }
@@ -1071,6 +1104,56 @@ mod tests {
         assert_eq!(reply.len(), expected_reply.len());
         assert_eq!(reply, expected_reply);
 
+        rx_task.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_reliable_stream_rearms_20ms_rto_from_5s_idle_sleep_on_dropped_packet() {
+        let host_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_addr = host_std.local_addr().unwrap();
+        host_std.set_nonblocking(true).unwrap();
+        let host_sock = Arc::new(UdpSocket::from_std(host_std).unwrap());
+
+        let drop_next_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (acceptor, mut accept_rx) = HostUdpStreamAcceptor::new();
+        let acc_clone = Arc::clone(&acceptor);
+        let sock_clone = Arc::clone(&host_sock);
+        let drop_flag = Arc::clone(&drop_next_data);
+        let rx_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock_clone.recv_from(&mut buf).await {
+                if n > DATA_HDR_LEN
+                    && buf[2] == UDP_PKT_STREAM_DATA
+                    && drop_flag.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    continue;
+                }
+                acc_clone.handle_datagram(&buf[..n], peer, &sock_clone);
+            }
+        });
+
+        let mut c_stream = connect_udp_reliable_stream(host_addr, Duration::from_secs(2))
+            .await
+            .expect("client UDP stream connected");
+        let (mut h_stream, _) = accept_rx.recv().await.expect("accept UDP stream");
+
+        // Let both drivers settle cleanly into their 5,000ms idle sleep (`unacked.is_empty() && !dirty_ack`).
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        // Drop the first data datagram after idle; re-armed 20ms RTO must retransmit in << 300ms (never 5,000ms!).
+        drop_next_data.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t0 = Instant::now();
+        c_stream.write_all(b"wake-from-idle-rto").await.unwrap();
+        let mut got = [0u8; 18];
+        tokio::time::timeout(Duration::from_millis(400), h_stream.read_exact(&mut got))
+            .await
+            .expect("20ms RTO must recover dropped packet without waiting 5s idle sleep")
+            .unwrap();
+        assert_eq!(&got, b"wake-from-idle-rto");
+        assert!(t0.elapsed() < Duration::from_millis(300));
+
+        drop(c_stream);
+        drop(h_stream);
         rx_task.abort();
     }
 }

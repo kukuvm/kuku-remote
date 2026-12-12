@@ -54,7 +54,7 @@ pub struct RelayRateLimiter {
 impl RelayRateLimiter {
     pub fn from_kbps(kbps: u32) -> Self {
         let bps = (kbps.max(64) as f64) * 1000.0 / 8.0;
-        let burst = (bps * 0.6).max(32.0 * 1024.0);
+        let burst = (bps * 0.6).clamp(32.0 * 1024.0, 128.0 * 1024.0);
         Self {
             bytes_per_sec: bps,
             burst_bytes: burst,
@@ -65,7 +65,7 @@ impl RelayRateLimiter {
 
     pub fn update_kbps(&mut self, kbps: u32) {
         self.bytes_per_sec = (kbps.max(64) as f64) * 1000.0 / 8.0;
-        self.burst_bytes = (self.bytes_per_sec * 0.6).max(32.0 * 1024.0);
+        self.burst_bytes = (self.bytes_per_sec * 0.6).clamp(32.0 * 1024.0, 128.0 * 1024.0);
         if self.available > self.burst_bytes {
             self.available = self.burst_bytes;
         }

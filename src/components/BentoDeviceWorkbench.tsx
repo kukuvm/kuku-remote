@@ -348,8 +348,15 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     const devId = selectedItem.deviceId;
     let cancelled = false;
 
-    const sampleOnce = async () => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const sampleOnce = async (isPeriodic = false) => {
+      if (
+        typeof document !== "undefined" &&
+        (document.hidden ||
+          document.visibilityState === "hidden" ||
+          (isPeriodic && !document.hasFocus()))
+      ) {
+        return;
+      }
       try {
         const res = await remoteApi.getRemoteSystemTelemetry(hostId, targetId);
         if (!cancelled && res) {
@@ -361,9 +368,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       }
     };
 
-    void sampleOnce();
+    void sampleOnce(false);
     const timer = window.setInterval(() => {
-      void sampleOnce();
+      void sampleOnce(true);
     }, 3000);
     return () => {
       cancelled = true;

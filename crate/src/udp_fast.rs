@@ -2090,7 +2090,33 @@ impl HostUdpMux {
     /// allowing NAT-ed hosts and controllers to exchange ChaCha20-Poly1305 datagrams through the
     /// relay with zero TCP head-of-line blocking!
     pub fn connect_relay_outbound(relay_ws_url: &str) -> Option<Arc<Self>> {
-        let (relay_sid, relay_port, host_token) = parse_relay_ws_info(relay_ws_url)?;
+        Self::connect_relay_outbound_with_caps(relay_ws_url, None)
+    }
+
+    /// Same as [`Self::connect_relay_outbound`], honoring `X-KuKu-Relay-Caps` (`supports_udp_fast`
+    /// and explicit `udp_port`, e.g. `17690/udp` behind a `:443` `wss://` Caddy/Nginx proxy).
+    pub fn connect_relay_outbound_with_caps(
+        relay_ws_url: &str,
+        relay_caps: Option<&kuku_proto::RelayTransportCapabilities>,
+    ) -> Option<Arc<Self>> {
+        if relay_caps.is_some_and(|c| !c.supports_udp_fast) {
+            return None;
+        }
+        let (relay_sid, parsed_port, host_token) = parse_relay_ws_info(relay_ws_url)?;
+        let relay_port = match relay_caps.and_then(|c| c.udp_port).filter(|&p| p > 0) {
+            Some(explicit_udp_port) => explicit_udp_port,
+            None => {
+                // Built-in `KuKu Cloud` fallback (`/v1/relay/{sid}` behind `wss://...:443`) omits
+                // `X-KuKu-Relay-Caps` and has no UDP listener on port 443; skip blackhole UDP bind.
+                if relay_caps.is_none()
+                    && relay_ws_url.trim().starts_with("wss://")
+                    && parsed_port == 443
+                {
+                    return None;
+                }
+                parsed_port
+            }
+        };
         let relay_addr = resolve_udp_endpoint_addr(relay_ws_url, relay_port)?;
         let std_sock = if let std::net::IpAddr::V4(v4) = relay_addr.ip() {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
