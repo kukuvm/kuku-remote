@@ -116,9 +116,10 @@ static void kuku_compute_scstream_dims(
 ) {
     uint32_t w = srcW > 0 ? srcW : 1280;
     uint32_t h = srcH > 0 ? srcH : 720;
-    // Cap long edge at 2560 for HEVC Retina LAN clarity, or 1920 for universal H.264 Level <= 4.2/5.0
-    // hardware WebCodecs decoding across mobile & desktop controllers without 4K/5K bandwidth waste.
-    uint32_t maxLongEdge = preferHevc ? 2560u : 1920u;
+    // Cap default unconstrained (`maxShortEdge == 0`) long edge at 3840 for HEVC 4K Retina clarity,
+    // or 2560 for H.264 Retina HiDPI clarity across mobile & desktop WebCodecs decoders (explicit
+    // 4K / Original presets still pass `maxShortEdge = 2160` -> `3840` on both codecs).
+    uint32_t maxLongEdge = preferHevc ? 3840u : 2560u;
     if (maxShortEdge > 0) {
         uint32_t effShort = maxShortEdge < 720u ? 720u : maxShortEdge;
         uint64_t boundLong = ((uint64_t)effShort * 16ULL) / 9ULL;
@@ -3213,6 +3214,119 @@ int kuku_macos_is_virtual_display(uint32_t displayId) {
     return found ? 1 : 0;
 }
 
+static void kuku_append_virtual_mode_unique(
+    NSMutableArray *modes,
+    Class modeCls,
+    uint32_t mw,
+    uint32_t mh,
+    double mhz,
+    uint32_t maxW,
+    uint32_t maxH
+) {
+    mw &= ~1u;
+    mh &= ~1u;
+    if (mw < 800 || mh < 600 || mw > maxW || mh > maxH) {
+        return;
+    }
+    for (id existing in modes) {
+        if ([existing respondsToSelector:@selector(width)] && [existing respondsToSelector:@selector(height)]) {
+            uint32_t ew = (uint32_t)[[existing valueForKey:@"width"] unsignedIntValue];
+            uint32_t eh = (uint32_t)[[existing valueForKey:@"height"] unsignedIntValue];
+            if (ew == mw && eh == mh) {
+                return;
+            }
+        }
+    }
+    id m = [[modeCls alloc] initWithWidth:mw height:mh refreshRate:mhz];
+    if (m) {
+        [modes addObject:m];
+    }
+}
+
+static id kuku_build_virtual_display_settings(
+    Class modeCls,
+    Class settingsCls,
+    uint32_t w,
+    uint32_t h,
+    double hz,
+    BOOL useHiDpi,
+    uint32_t maxW,
+    uint32_t maxH
+) {
+    NSMutableArray *modes = [NSMutableArray arrayWithCapacity:10];
+    kuku_append_virtual_mode_unique(modes, modeCls, w, h, hz, maxW, maxH);
+    if (useHiDpi) {
+        if (w * 2 <= maxW && h * 2 <= maxH) {
+            kuku_append_virtual_mode_unique(modes, modeCls, w * 2, h * 2, hz, maxW, maxH);
+        }
+        if ((w / 2) >= 800 && (h / 2) >= 600) {
+            kuku_append_virtual_mode_unique(modes, modeCls, w / 2, h / 2, hz, maxW, maxH);
+        }
+    }
+    const uint32_t extraRes[7][2] = {
+        {1280, 720},
+        {1440, 900},
+        {1600, 900},
+        {1920, 1080},
+        {2560, 1440},
+        {3840, 2160},
+        {5120, 2880},
+    };
+    for (size_t i = 0; i < 7; i++) {
+        kuku_append_virtual_mode_unique(modes, modeCls, extraRes[i][0], extraRes[i][1], hz, maxW, maxH);
+    }
+
+    id settings = [[settingsCls alloc] init];
+    if (!settings) return nil;
+    if ([settings respondsToSelector:@selector(setHiDPI:)]) {
+        [settings setHiDPI:(useHiDpi ? 1 : 0)];
+    }
+    if ([settings respondsToSelector:@selector(setModes:)]) {
+        [settings setModes:modes];
+    }
+    return settings;
+}
+
+int kuku_macos_update_virtual_display_hidpi(
+    uint32_t displayId,
+    uint32_t width,
+    uint32_t height,
+    uint32_t refreshRate,
+    int hiDpi
+) {
+    if (displayId == 0) return -1;
+    Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+    Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+    if (!modeCls || !settingsCls) return -1;
+
+    uint32_t w = width >= 800 ? (width & ~1u) : 1920;
+    uint32_t h = height >= 600 ? (height & ~1u) : 1080;
+    double hz = (refreshRate >= 30 && refreshRate <= 144) ? (double)refreshRate : 60.0;
+    BOOL useHiDpi = (hiDpi != 0);
+    uint32_t maxW = (w * 2 > 5120) ? (w * 2 <= 6144 ? w * 2 : 6144) : 5120;
+    uint32_t maxH = (h * 2 > 2880) ? (h * 2 <= 3456 ? h * 2 : 3456) : 2880;
+
+    __block BOOL applied = NO;
+    dispatch_sync(kuku_virtual_display_queue(), ^{
+        @autoreleasepool {
+            os_unfair_lock_lock(&gVirtualDisplayLock);
+            id vdisp = gVirtualDisplays ? gVirtualDisplays[@(displayId)] : nil;
+            os_unfair_lock_unlock(&gVirtualDisplayLock);
+            if (!vdisp) return;
+            id settings = kuku_build_virtual_display_settings(modeCls, settingsCls, w, h, hz, useHiDpi, maxW, maxH);
+            if (settings && [vdisp respondsToSelector:@selector(applySettings:)]) {
+                applied = [vdisp applySettings:settings];
+            }
+        }
+    });
+    if (applied) {
+        struct timespec ts = { 0, 35 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+        return 0;
+    }
+    return -2;
+}
+
 int kuku_macos_create_virtual_display(
     uint32_t width,
     uint32_t height,
@@ -3257,8 +3371,10 @@ int kuku_macos_create_virtual_display(
             if ([desc respondsToSelector:@selector(setName:)]) {
                 [desc setValue:dispName forKey:@"name"];
             }
-            uint32_t maxW = useHiDpi ? (w * 2 > 3840 ? w * 2 : 3840) : (w > 3840 ? w : 3840);
-            uint32_t maxH = useHiDpi ? (h * 2 > 2160 ? h * 2 : 2160) : (h > 2160 ? h : 2160);
+            // Reserve up to 5K (`5120x2880`) backing capability on descriptor so HiDPI (`setHiDPI:1`)
+            // can be toggled dynamically in-session via `applySettings:` without recreating the display.
+            uint32_t maxW = (w * 2 > 5120) ? (w * 2 <= 6144 ? w * 2 : 6144) : 5120;
+            uint32_t maxH = (h * 2 > 2880) ? (h * 2 <= 3456 ? h * 2 : 3456) : 2880;
             if ([desc respondsToSelector:@selector(setMaxPixelsWide:)]) [desc setMaxPixelsWide:maxW];
             if ([desc respondsToSelector:@selector(setMaxPixelsHigh:)]) [desc setMaxPixelsHigh:maxH];
             if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) {
@@ -3269,34 +3385,11 @@ int kuku_macos_create_virtual_display(
             if ([desc respondsToSelector:@selector(setSerialNum:)]) [desc setSerialNum:serial];
             if ([desc respondsToSelector:@selector(setQueue:)]) [desc setQueue:kuku_virtual_display_queue()];
 
-            NSMutableArray *modes = [NSMutableArray arrayWithCapacity:6];
-            id primaryMode = [[modeCls alloc] initWithWidth:w height:h refreshRate:hz];
-            if (primaryMode) [modes addObject:primaryMode];
-            if (useHiDpi) {
-                id retinaMode = [[modeCls alloc] initWithWidth:(w * 2) height:(h * 2) refreshRate:hz];
-                if (retinaMode) [modes addObject:retinaMode];
-            }
-            const uint32_t extraRes[3][2] = { {1920, 1080}, {2560, 1440}, {3840, 2160} };
-            for (size_t i = 0; i < 3; i++) {
-                uint32_t ew = extraRes[i][0];
-                uint32_t eh = extraRes[i][1];
-                if ((ew != w || eh != h) && ew <= maxW && eh <= maxH) {
-                    id m = [[modeCls alloc] initWithWidth:ew height:eh refreshRate:60.0];
-                    if (m) [modes addObject:m];
-                }
-            }
-
-            id settings = [[settingsCls alloc] init];
-            if ([settings respondsToSelector:@selector(setHiDPI:)]) {
-                [settings setHiDPI:(useHiDpi ? 1 : 0)];
-            }
-            if ([settings respondsToSelector:@selector(setModes:)]) {
-                [settings setModes:modes];
-            }
+            id settings = kuku_build_virtual_display_settings(modeCls, settingsCls, w, h, hz, useHiDpi, maxW, maxH);
 
             id vdisp = [[dispCls alloc] initWithDescriptor:desc];
             if (!vdisp) return;
-            if ([vdisp respondsToSelector:@selector(applySettings:)]) {
+            if (settings && [vdisp respondsToSelector:@selector(applySettings:)]) {
                 [vdisp applySettings:settings];
             }
             uint32_t did = [vdisp respondsToSelector:@selector(displayID)] ? [vdisp displayID] : 0;
@@ -3946,5 +4039,256 @@ int kuku_macos_write_clipboard_files(
         NSInteger cc = [pb changeCount];
         if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
         return ok ? 0 : -3;
+    }
+}
+
+static atomic_uint_fast64_t s_drag_pb_baseline_seq = 0;
+static atomic_bool s_remote_left_btn_down = false;
+
+void kuku_macos_notify_left_button_state(int pressed) {
+    @autoreleasepool {
+        if (pressed != 0) {
+            NSPasteboard *dragPb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+            NSInteger cc = dragPb ? [dragPb changeCount] : 0;
+            atomic_store(&s_drag_pb_baseline_seq, (cc >= 0) ? (uint64_t)cc : 0);
+            atomic_store(&s_remote_left_btn_down, true);
+        } else {
+            atomic_store(&s_remote_left_btn_down, false);
+        }
+    }
+}
+
+char *kuku_macos_read_active_drag_bundle_json(void) {
+    @autoreleasepool {
+        bool remote_down = atomic_load(&s_remote_left_btn_down);
+        bool hw_down = CGEventSourceButtonState(
+            kCGEventSourceStateCombinedSessionState,
+            kCGMouseButtonLeft
+        );
+        if (!remote_down && !hw_down) {
+            return NULL;
+        }
+        NSPasteboard *dragPb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+        if (!dragPb) {
+            return NULL;
+        }
+        NSInteger cc = [dragPb changeCount];
+        uint64_t seq = (cc >= 0) ? (uint64_t)cc : 0;
+        uint64_t baseline = atomic_load(&s_drag_pb_baseline_seq);
+        if (seq == 0 || seq == baseline) {
+            return NULL;
+        }
+
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
+        NSArray *urls = [dragPb readObjectsForClasses:@[[NSURL class]] options:opts];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (id obj in urls) {
+            if (![obj isKindOfClass:[NSURL class]]) continue;
+            NSURL *u = (NSURL *)obj;
+            if (![u isFileURL]) continue;
+            NSString *p = u.path;
+            if (p.length == 0 || [seen containsObject:p]) continue;
+            if (![fm fileExistsAtPath:p]) continue;
+            [seen addObject:p];
+            [paths addObject:p];
+            if (paths.count >= 64) break;
+        }
+        if (paths.count == 0) {
+            return NULL;
+        }
+
+        NSDictionary *payload = @{
+            @"seq": @(seq),
+            @"paths": paths
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!jsonData || jsonData.length == 0) {
+            return NULL;
+        }
+        char *buf = (char *)malloc(jsonData.length + 1);
+        if (!buf) {
+            return NULL;
+        }
+        memcpy(buf, jsonData.bytes, jsonData.length);
+        buf[jsonData.length] = '\0';
+        return buf;
+    }
+}
+
+char *kuku_macos_resolve_drop_target_json(double qx, double qy) {
+    @autoreleasepool {
+        CGPoint pt = CGPointMake(qx, qy);
+        CFArrayRef winList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        NSString *hitOwner = nil;
+        CGRect hitBounds = CGRectZero;
+        pid_t selfPid = getpid();
+
+        if (winList) {
+            CFIndex count = CFArrayGetCount(winList);
+            for (CFIndex i = 0; i < count; i++) {
+                NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(winList, i);
+                if (![info isKindOfClass:[NSDictionary class]]) continue;
+                NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
+                if (!layerNum || [layerNum intValue] != 0) continue;
+                NSNumber *alphaNum = info[(__bridge NSString *)kCGWindowAlpha];
+                if (alphaNum && [alphaNum doubleValue] < 0.05) continue;
+                NSNumber *ownerPidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
+                if (ownerPidNum && [ownerPidNum intValue] == (int)selfPid) continue;
+                NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
+                if (!boundsDict) continue;
+                CGRect bounds = CGRectZero;
+                if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                    continue;
+                }
+                if (bounds.size.width < 40.0 || bounds.size.height < 40.0) continue;
+                if (CGRectContainsPoint(bounds, pt)) {
+                    hitOwner = info[(__bridge NSString *)kCGWindowOwnerName] ?: @"";
+                    hitBounds = bounds;
+                    break;
+                }
+            }
+            CFRelease(winList);
+        }
+
+        NSString *kind = @"desktop";
+        NSString *dir = @"";
+        NSString *label = @"Desktop";
+        BOOL preferPaste = NO;
+
+        if (!hitOwner) {
+            NSString *desk = [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES) firstObject];
+            if (desk.length > 0) {
+                dir = desk;
+            }
+        } else if ([hitOwner isEqualToString:@"Finder"]) {
+            kind = @"finder";
+            label = @"Finder";
+        } else {
+            kind = @"app_window";
+            label = hitOwner;
+            preferPaste = YES;
+        }
+
+        NSDictionary *payload = @{
+            @"kind": kind,
+            @"dir": dir,
+            @"label": label,
+            @"prefer_paste": @(preferPaste),
+            @"win_x": @((int)hitBounds.origin.x),
+            @"win_y": @((int)hitBounds.origin.y),
+            @"win_w": @((int)hitBounds.size.width),
+            @"win_h": @((int)hitBounds.size.height)
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!jsonData || jsonData.length == 0) {
+            return NULL;
+        }
+        char *buf = (char *)malloc(jsonData.length + 1);
+        if (!buf) {
+            return NULL;
+        }
+        memcpy(buf, jsonData.bytes, jsonData.length);
+        buf[jsonData.length] = '\0';
+        return buf;
+    }
+}
+
+@interface KukuMacOutboundDragSource : NSObject <NSDraggingSource>
+@end
+
+@implementation KukuMacOutboundDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+    sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    (void)context;
+    return NSDragOperationCopy;
+}
+@end
+
+static KukuMacOutboundDragSource *kuku_shared_outbound_drag_source(void) {
+    static KukuMacOutboundDragSource *s_src = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_src = [[KukuMacOutboundDragSource alloc] init];
+    });
+    return s_src;
+}
+
+int kuku_macos_start_outbound_file_drag(
+    void *ns_window_ptr,
+    const char * const *paths,
+    size_t count
+) {
+    if (!ns_window_ptr || !paths || count == 0) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+        NSView *view = [win contentView];
+        if (!win || !view) {
+            return -2;
+        }
+        NSPoint locInWin = [win mouseLocationOutsideOfEventStream];
+        NSPoint locInView = [view convertPoint:locInWin fromView:nil];
+        NSMutableArray<NSDraggingItem *> *items = [NSMutableArray arrayWithCapacity:count];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+
+        for (size_t i = 0; i < count && items.count < 64; i++) {
+            const char *raw = paths[i];
+            if (!raw || raw[0] == '\0') continue;
+            NSString *nsPath = [NSString stringWithUTF8String:raw];
+            if (nsPath.length == 0) continue;
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:nsPath isDirectory:&isDir]) continue;
+            NSURL *fileUrl = [NSURL fileURLWithPath:nsPath isDirectory:isDir];
+            if (!fileUrl) continue;
+
+            NSDraggingItem *dragItem = [[NSDraggingItem alloc] initWithPasteboardWriter:fileUrl];
+            NSImage *icon = [ws iconForFile:nsPath];
+            NSSize iconSize = NSMakeSize(36.0, 36.0);
+            CGFloat offset = (CGFloat)(items.count * 6);
+            NSRect frame = NSMakeRect(
+                locInView.x - 18.0 + offset,
+                locInView.y - 18.0 - offset,
+                iconSize.width,
+                iconSize.height
+            );
+            [dragItem setDraggingFrame:frame contents:icon];
+            [items addObject:dragItem];
+        }
+        if (items.count == 0) {
+            return -3;
+        }
+
+        NSEvent *curEv = [win currentEvent];
+        NSEvent *dragEv = nil;
+        if (curEv && curEv.window == win &&
+            (curEv.type == NSEventTypeLeftMouseDown || curEv.type == NSEventTypeLeftMouseDragged)) {
+            dragEv = curEv;
+        } else {
+            dragEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                        location:locInWin
+                                   modifierFlags:0
+                                       timestamp:[NSProcessInfo processInfo].systemUptime
+                                    windowNumber:win.windowNumber
+                                         context:nil
+                                     eventNumber:0
+                                      clickCount:1
+                                        pressure:1.0f];
+        }
+        if (!dragEv) {
+            return -4;
+        }
+
+        [view beginDraggingSessionWithItems:items
+                                      event:dragEv
+                                     source:kuku_shared_outbound_drag_source()];
+        return 0;
     }
 }

@@ -522,6 +522,27 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Result<(), String> {
         Err("FILE_CLIPBOARD_UNSUPPORTED".into())
     }
+    /// Resolves the drop destination directory or window kind at normalized `[0..=65535]` coordinates `(norm_x, norm_y)`.
+    fn resolve_drop_target(
+        &self,
+        _target_id: &str,
+        _norm_x: u16,
+        _norm_y: u16,
+    ) -> Result<kuku_proto::ResolvedDropTarget, String> {
+        Ok(kuku_proto::ResolvedDropTarget {
+            target_kind: "fallback".into(),
+            target_dir: None,
+            display_label: String::new(),
+            prefer_clipboard_paste: false,
+        })
+    }
+    /// Inspects any active OS mouse file/folder drag in progress on the controlled desktop host.
+    fn inspect_active_file_drag(
+        &self,
+        _target_id: &str,
+    ) -> Option<(Vec<ClipboardFileItem>, u64)> {
+        None
+    }
     fn latest_frame_seq(&self, target_id: &str) -> Option<u32>;
     /// Returns `(width, height, seq, rotation_deg, shared_rgba)` only when a new frame is due.
     #[allow(clippy::type_complexity)]
@@ -736,35 +757,40 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Result<(), (String, String)> {
         Ok(())
     }
-    /// Queries supported OS display modes `(current, original, modes)` for `target_id`.
-    #[allow(clippy::type_complexity)]
+    /// Queries supported OS display modes and HiDPI scaling state for `target_id`.
     fn list_display_modes(
         &self,
         target_id: &str,
-    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+    ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
         let cur = self
             .list_targets()
             .into_iter()
             .find(|t| t.id == target_id)
             .map(|t| t.resolution)
             .unwrap_or((1920, 1080));
-        Ok((
-            cur,
-            cur,
-            vec![kuku_proto::DisplayResolutionOption {
+        Ok(kuku_proto::DisplayModesSnapshot {
+            current: cur,
+            original: cur,
+            modes: vec![kuku_proto::DisplayResolutionOption {
                 width: cur.0,
                 height: cur.1,
                 is_native: true,
+                has_hi_dpi: false,
+                has_lo_dpi: true,
             }],
-        ))
+            current_hi_dpi: false,
+            supports_hi_dpi: false,
+        })
     }
-    /// Switches the controlled host's display resolution (`0, 0` = restore original resolution).
+    /// Switches the controlled host's display resolution (`0, 0` = restore original resolution)
+    /// and optional Retina/HiDPI scaling preference (`hi_dpi`).
     fn set_display_resolution(
         &self,
         _target_id: &str,
         _width: u32,
         _height: u32,
-    ) -> Result<(u32, u32), String> {
+        _hi_dpi: Option<bool>,
+    ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
         Err("当前被控设备暂不支持远程切换系统屏幕分辨率".into())
     }
     /// Creates a dynamic extended virtual display on desktop hosts (`macOS CGVirtualDisplay` / Windows IDD / Linux X11).
@@ -4320,7 +4346,7 @@ async fn serve_krp_ws_stream(
                     last_sent_audio_seq = aseq;
                     send_ctrl!(ServerCtrlOutbound::Audio(apkt));
                 }
-                if auto_clipboard_enabled && last_clipboard_poll.elapsed() >= Duration::from_millis(1200) {
+                if auto_clipboard_enabled && last_clipboard_poll.elapsed() >= Duration::from_millis(550) {
                     last_clipboard_poll = Instant::now();
                     let b = Arc::clone(&backend);
                     let tid_clone = tid.clone();
@@ -5591,7 +5617,9 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::StatFile { .. }
         | KrpRpcRequest::DownloadFileInit { .. }
         | KrpRpcRequest::DownloadFileChunk { .. }
-        | KrpRpcRequest::DownloadFileClose { .. } => Some("file_transfer"),
+        | KrpRpcRequest::DownloadFileClose { .. }
+        | KrpRpcRequest::ResolveDropTarget { .. }
+        | KrpRpcRequest::InspectActiveFileDrag { .. } => Some("file_transfer"),
         KrpRpcRequest::CheckTerminalEnvironment { .. }
         | KrpRpcRequest::VerifyTerminalAccess { .. }
         | KrpRpcRequest::OpenLocalTerminalCoView { .. }
@@ -7580,11 +7608,13 @@ async fn handle_rpc_text(
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             match tokio::task::spawn_blocking(move || b.list_display_modes(&tid)).await {
-                Ok(Ok((current, original, modes))) => vec![KrpRpcMessage::DisplayModes {
+                Ok(Ok(snap)) => vec![KrpRpcMessage::DisplayModes {
                     target_id,
-                    current,
-                    original,
-                    modes,
+                    current: snap.current,
+                    original: snap.original,
+                    modes: snap.modes,
+                    current_hi_dpi: snap.current_hi_dpi,
+                    supports_hi_dpi: snap.supports_hi_dpi,
                 }],
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
                     code: "display_modes_failed".into(),
@@ -7600,23 +7630,33 @@ async fn handle_rpc_text(
             target_id,
             width,
             height,
+            hi_dpi,
         } => {
             let act_detail = if width == 0 || height == 0 {
                 "restore_native".to_owned()
             } else {
-                format!("{width}x{height}")
+                match hi_dpi {
+                    Some(true) => format!("{width}x{height}@hidpi"),
+                    Some(false) => format!("{width}x{height}@1x"),
+                    None => format!("{width}x{height}"),
+                }
             };
             backend.on_controller_activity(session_id, "display_resolution", Some(&act_detail));
             let b = Arc::clone(backend);
             let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || b.set_display_resolution(&tid, width, height))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                b.set_display_resolution(&tid, width, height, hi_dpi)
+            })
+            .await
             {
-                Ok(Ok((applied_w, applied_h))) => {
-                    // Align stream height ceiling to the newly applied physical display resolution
-                    // so text renders 1:1 without secondary software downscaling blur!
-                    let short_edge = applied_w.min(applied_h);
-                    if width > 0 && height > 0 && short_edge >= 480 {
+                Ok(Ok(applied)) => {
+                    // Align stream height ceiling to the newly applied PHYSICAL backing pixel
+                    // resolution (e.g. `2880x1800` or `3840x2160` for `2x` Retina HiDPI modes!)
+                    // so Retina HiDPI text renders 1:1 without secondary 1x downscaling blur!
+                    let short_edge = applied.pixel.0.min(applied.pixel.1).clamp(720, 2160);
+                    if (width > 0 && height > 0 || hi_dpi == Some(true))
+                        && applied.pixel.0.min(applied.pixel.1) >= 480
+                    {
                         qos.apply_quality_preset(
                             kuku_proto::StreamQualityPreset::Ultra,
                             Some(short_edge),
@@ -7626,13 +7666,14 @@ async fn handle_rpc_text(
                         qos.apply_quality_preset(kuku_proto::StreamQualityPreset::Auto, None, None);
                     }
                     backend.request_h264_keyframe(&target_id);
+                    let suffix = if applied.hi_dpi { " (HiDPI)" } else { "" };
                     vec![
                         KrpRpcMessage::TargetsSnapshot {
                             targets: backend.list_targets(),
                         },
                         KrpRpcMessage::ActionOk {
                             action: "set_display_resolution".into(),
-                            detail: format!("{applied_w}x{applied_h}"),
+                            detail: format!("{}x{}{suffix}", applied.logical.0, applied.logical.1),
                         },
                     ]
                 }
@@ -7664,9 +7705,23 @@ async fn handle_rpc_text(
             })
             .await
             {
-                Ok(Ok(_created_id)) => vec![KrpRpcMessage::TargetsSnapshot {
-                    targets: backend.list_targets(),
-                }],
+                Ok(Ok(_created_id)) => {
+                    let eff_short = if hi_dpi {
+                        width.min(height).saturating_mul(2).clamp(1080, 2160)
+                    } else {
+                        width.min(height).clamp(720, 2160)
+                    };
+                    if hi_dpi || eff_short > 1080 {
+                        qos.apply_quality_preset(
+                            kuku_proto::StreamQualityPreset::Ultra,
+                            Some(eff_short),
+                            None,
+                        );
+                    }
+                    vec![KrpRpcMessage::TargetsSnapshot {
+                        targets: backend.list_targets(),
+                    }]
+                }
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
                     code: "create_virtual_display_failed".into(),
                     message,
@@ -8709,6 +8764,59 @@ async fn handle_rpc_text(
                     code: "remote_ota_unsupported".into(),
                     message: "controlled host does not support remote self-update".into(),
                 }]
+            }
+        }
+        KrpRpcRequest::ResolveDropTarget {
+            target_id,
+            norm_x,
+            norm_y,
+        } => {
+            backend.on_controller_activity(session_id, "file_drop_resolve", None);
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || b.resolve_drop_target(&tid, norm_x, norm_y))
+                .await
+            {
+                Ok(Ok(resolved)) => vec![KrpRpcMessage::DropTargetResolved {
+                    target_id,
+                    target_kind: resolved.target_kind,
+                    target_dir: resolved.target_dir,
+                    display_label: resolved.display_label,
+                    prefer_clipboard_paste: resolved.prefer_clipboard_paste,
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: extract_error_code_or_default(&message, "resolve_drop_target_failed"),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::InspectActiveFileDrag { target_id } => {
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || b.inspect_active_file_drag(&tid)).await {
+                Ok(Some((files, seq))) => {
+                    let active = !files.is_empty();
+                    vec![KrpRpcMessage::ActiveFileDragData {
+                        target_id,
+                        active,
+                        files,
+                        seq,
+                    }]
+                }
+                Ok(None) => vec![KrpRpcMessage::ActiveFileDragData {
+                    target_id,
+                    active: false,
+                    files: Vec::new(),
+                    seq: 0,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
             }
         }
     };

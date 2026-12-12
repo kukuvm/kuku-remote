@@ -765,6 +765,14 @@ pub struct LocalClipboardBundle {
     pub seq: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalDropTargetHint {
+    pub target_kind: String,
+    pub target_dir: Option<String>,
+    pub display_label: String,
+    pub prefer_clipboard_paste: bool,
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 pub(crate) fn build_clipboard_file_entries(
     raw_paths: &[String],
@@ -937,7 +945,7 @@ mod platform;
 
 #[cfg(target_os = "windows")]
 #[path = "desktop_host_windows.rs"]
-mod platform;
+pub(crate) mod platform;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[path = "desktop_host_linux.rs"]
@@ -945,17 +953,18 @@ mod platform;
 
 pub use platform::{
     create_virtual_display, current_cursor_shape, dispatch_input, ensure_capture_started,
-    get_clipboard, init_process_dpi_awareness, inspect_ui_tree, is_virtual_display_ready,
-    latest_capture_seq, latest_h264_seq, list_monitor_display_modes, list_monitors,
-    monitor_topology_epoch, permission_status, query_session_lock_state,
+    get_clipboard, init_process_dpi_awareness, inspect_active_file_drag, inspect_ui_tree,
+    is_virtual_display_ready, latest_capture_seq, latest_h264_seq, list_monitor_display_modes,
+    list_monitors, monitor_topology_epoch, permission_status, query_session_lock_state,
     read_local_clipboard_bundle, release_all_modifiers, release_single_instance_mutex,
-    remove_virtual_display, request_h264_keyframe, request_permission,
+    remove_virtual_display, request_h264_keyframe, request_permission, resolve_drop_target_at,
     restore_all_display_resolutions, send_key_combo, set_capture_fps, set_clipboard,
     set_h264_bitrate, set_h264_mode, set_hevc_mode, set_host_cursor_hidden, set_max_height,
-    set_monitor_display_resolution, set_privacy_blackout, startup_recover_host_cursor_cloak,
-    stop_capture, supports_host_cursor_cloak, sync_host_power_keepawake, take_captured_audio,
-    take_captured_h264, take_captured_rgba, take_captured_video,
-    try_acquire_single_instance_or_signal_existing, wake_capture, write_local_clipboard_files,
+    set_monitor_display_resolution, set_privacy_blackout, start_native_outbound_file_drag,
+    startup_recover_host_cursor_cloak, stop_capture, supports_host_cursor_cloak,
+    sync_host_power_keepawake, take_captured_audio, take_captured_h264, take_captured_rgba,
+    take_captured_video, try_acquire_single_instance_or_signal_existing, wake_capture,
+    write_local_clipboard_files,
 };
 
 #[cfg(target_os = "macos")]

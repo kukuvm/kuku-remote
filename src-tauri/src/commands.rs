@@ -4324,6 +4324,8 @@ pub struct RemoteDisplayModesView {
     pub current: (u32, u32),
     pub original: (u32, u32),
     pub modes: Vec<kuku_proto::DisplayResolutionOption>,
+    pub current_hi_dpi: bool,
+    pub supports_hi_dpi: bool,
 }
 
 #[tauri::command]
@@ -4333,12 +4335,14 @@ pub async fn list_remote_display_modes(
     state: State<'_, RemoteAppState>,
 ) -> Result<RemoteDisplayModesView, String> {
     let client = get_client(&state, &host_id)?;
-    let (current, original, modes) = client.list_display_modes(&target_id).await?;
+    let snap = client.list_display_modes(&target_id).await?;
     Ok(RemoteDisplayModesView {
         target_id,
-        current,
-        original,
-        modes,
+        current: snap.current,
+        original: snap.original,
+        modes: snap.modes,
+        current_hi_dpi: snap.current_hi_dpi,
+        supports_hi_dpi: snap.supports_hi_dpi,
     })
 }
 
@@ -4348,11 +4352,12 @@ pub async fn set_remote_display_resolution(
     target_id: String,
     width: u32,
     height: u32,
+    hi_dpi: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<String, String> {
     let client = get_client(&state, &host_id)?;
     client
-        .set_display_resolution(&target_id, width, height)
+        .set_display_resolution(&target_id, width, height, hi_dpi)
         .await
 }
 
@@ -4375,12 +4380,16 @@ pub async fn create_remote_virtual_display(
             .into_iter()
             .map(|t| t.id)
             .collect();
+        let default_hi_dpi = {
+            let hp = client.host_platform.to_ascii_lowercase();
+            hp.contains("mac") || hp.contains("darwin") || cfg!(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        };
         let targets = client
             .create_virtual_display(
                 width,
                 height,
                 refresh_rate.unwrap_or(60),
-                hi_dpi.unwrap_or(false),
+                hi_dpi.unwrap_or(default_hi_dpi),
                 name,
             )
             .await?;
@@ -4472,6 +4481,14 @@ pub fn set_native_pointer_lock(
         fix_x_pct.unwrap_or(0.5),
         fix_y_pct.unwrap_or(0.5),
     )
+}
+
+#[tauri::command]
+pub fn set_native_system_key_capture(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<bool, String> {
+    crate::system_key_hook::set_system_key_capture(&window, enabled)
 }
 
 fn resolve_client_and_target(
@@ -4798,6 +4815,15 @@ pub struct ExpandedDropFile {
     pub relative_path: String,
     pub file_name: String,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteActiveDragDto {
+    pub active: bool,
+    pub files: Vec<RemoteClipboardFileDto>,
+    pub seq: u64,
 }
 
 const MAX_DROP_BATCH_FILES: usize = 500;
@@ -4891,6 +4917,7 @@ fn expand_local_drop_paths_sync(paths: &[String]) -> Result<Vec<ExpandedDropFile
                 relative_path: file_name.clone(),
                 file_name,
                 size_bytes: size,
+                is_dir: false,
             });
         } else if resolved_meta.is_dir() {
             let root_name = root_path
@@ -4911,6 +4938,7 @@ fn expand_local_drop_paths_sync(paths: &[String]) -> Result<Vec<ExpandedDropFile
                 entries.sort_by_key(|e| e.file_name());
 
                 let mut subdirs = Vec::new();
+                let mut added_child = false;
                 for entry in entries {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if is_ignored_folder_junk(&name) {
@@ -4926,6 +4954,7 @@ fn expand_local_drop_paths_sync(paths: &[String]) -> Result<Vec<ExpandedDropFile
                     let rel_path = format!("{rel_prefix}/{name}");
                     if meta.is_dir() {
                         if depth < MAX_DROP_DIR_DEPTH {
+                            added_child = true;
                             subdirs.push((entry_path, rel_path, depth + 1));
                         }
                     } else if meta.is_file() {
@@ -4944,13 +4973,34 @@ fn expand_local_drop_paths_sync(paths: &[String]) -> Result<Vec<ExpandedDropFile
                         if total_bytes > MAX_DROP_BATCH_BYTES {
                             return Err("单次拖拽文件总大小超过上限（最多 4 GiB）".to_owned());
                         }
+                        added_child = true;
                         out.push(ExpandedDropFile {
                             local_path: entry_path.to_string_lossy().into_owned(),
                             relative_path: rel_path,
                             file_name: name,
                             size_bytes: size,
+                            is_dir: false,
                         });
                     }
+                }
+                if !added_child {
+                    if out.len() >= MAX_DROP_BATCH_FILES {
+                        return Err(format!(
+                            "单次拖拽文件数量超过上限（最多 {MAX_DROP_BATCH_FILES} 个）"
+                        ));
+                    }
+                    let leaf_name = dir_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| rel_prefix.clone());
+                    out.push(ExpandedDropFile {
+                        local_path: dir_path.to_string_lossy().into_owned(),
+                        relative_path: rel_prefix,
+                        file_name: leaf_name,
+                        size_bytes: 0,
+                        is_dir: true,
+                    });
                 }
                 // Push subdirectories in reverse sorted order so LIFO stack visits them in alphabetical order.
                 for sub in subdirs.into_iter().rev() {
@@ -5218,6 +5268,156 @@ fn prune_clipboard_cache_root(cache_root: &Path, keep_dir: Option<&Path>) {
     }
 }
 
+enum PlannedRemotePullNode {
+    CreateDir {
+        local_dir: PathBuf,
+    },
+    DownloadFile {
+        remote_path: String,
+        local_dest: PathBuf,
+        display_name: String,
+    },
+}
+
+fn allocate_non_clobbering_dest(
+    dir: &Path,
+    sanitized_name: &str,
+    used_names: &mut HashSet<String>,
+) -> PathBuf {
+    let mut candidate = sanitized_name.to_owned();
+    let mut candidate_path = dir.join(&candidate);
+    if used_names.insert(candidate.to_ascii_lowercase()) && !candidate_path.exists() {
+        return candidate_path;
+    }
+    let (stem, ext) = match sanitized_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (sanitized_name, None),
+    };
+    let mut n = 1usize;
+    loop {
+        candidate = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        candidate_path = dir.join(&candidate);
+        if !candidate_path.exists() && used_names.insert(candidate.to_ascii_lowercase()) {
+            return candidate_path;
+        }
+        n += 1;
+    }
+}
+
+async fn plan_remote_tree_pull(
+    client: &Arc<KrpRemoteClient>,
+    tid: &str,
+    unique_paths: &[String],
+    dest_root: &Path,
+    max_total_bytes: u64,
+    check_existing_disk: bool,
+) -> Result<(Vec<String>, Vec<PlannedRemotePullNode>, u64, usize), String> {
+    let mut used_top_names = HashSet::new();
+    let mut top_level_local_paths = Vec::with_capacity(unique_paths.len());
+    let mut ops = Vec::new();
+    let mut planned_bytes: u64 = 0;
+    let mut planned_files: usize = 0;
+
+    for (idx, rp) in unique_paths.iter().enumerate() {
+        let stat_opt = client.stat_file(tid, rp).await.unwrap_or(None);
+        let (is_dir, size_hint, name_hint) = match stat_opt {
+            Some(entry) => (entry.is_dir, entry.size_bytes, entry.name),
+            None => (false, 0, rp.clone()),
+        };
+        let safe_top = sanitize_clipboard_filename(&name_hint, idx);
+        let top_dest = if check_existing_disk {
+            allocate_non_clobbering_dest(dest_root, &safe_top, &mut used_top_names)
+        } else {
+            allocate_unique_clipboard_dest(dest_root, &safe_top, &mut used_top_names)
+        };
+        if top_dest.parent() != Some(dest_root) {
+            return Err("非法目标文件名".to_owned());
+        }
+
+        if !is_dir {
+            planned_files += 1;
+            if planned_files > MAX_DROP_BATCH_FILES {
+                return Err(format!(
+                    "单次拷贝文件数量超过上限（最多 {MAX_DROP_BATCH_FILES} 个）"
+                ));
+            }
+            planned_bytes = planned_bytes.saturating_add(size_hint);
+            if planned_bytes > max_total_bytes {
+                return Err(format!(
+                    "远程文件总大小超过 {} MiB 上限，请改用文件管理器分批传输",
+                    max_total_bytes / (1024 * 1024)
+                ));
+            }
+            top_level_local_paths.push(top_dest.to_string_lossy().into_owned());
+            ops.push(PlannedRemotePullNode::DownloadFile {
+                remote_path: rp.clone(),
+                local_dest: top_dest,
+                display_name: safe_top,
+            });
+        } else {
+            top_level_local_paths.push(top_dest.to_string_lossy().into_owned());
+            ops.push(PlannedRemotePullNode::CreateDir {
+                local_dir: top_dest.clone(),
+            });
+            let mut dir_stack: Vec<(String, PathBuf, usize)> = vec![(rp.clone(), top_dest, 0)];
+            let mut visited_remote = HashSet::new();
+            while let Some((rem_dir, loc_dir, depth)) = dir_stack.pop() {
+                if !visited_remote.insert(rem_dir.clone()) {
+                    continue;
+                }
+                let listing = client.list_files(tid, Some(&rem_dir)).await?;
+                let mut sub_used = HashSet::new();
+                let mut child_dirs = Vec::new();
+                for (cidx, child) in listing.entries.into_iter().enumerate() {
+                    if is_ignored_folder_junk(&child.name) {
+                        continue;
+                    }
+                    let safe_child = sanitize_clipboard_filename(&child.name, cidx);
+                    let child_dest = allocate_unique_clipboard_dest(&loc_dir, &safe_child, &mut sub_used);
+                    if child_dest.parent() != Some(loc_dir.as_path()) {
+                        continue;
+                    }
+                    if child.is_dir {
+                        if depth < 16 {
+                            ops.push(PlannedRemotePullNode::CreateDir {
+                                local_dir: child_dest.clone(),
+                            });
+                            child_dirs.push((child.path, child_dest, depth + 1));
+                        }
+                    } else {
+                        planned_files += 1;
+                        if planned_files > MAX_DROP_BATCH_FILES {
+                            return Err(format!(
+                                "文件夹内文件数量超过上限（最多 {MAX_DROP_BATCH_FILES} 个）"
+                            ));
+                        }
+                        planned_bytes = planned_bytes.saturating_add(child.size_bytes);
+                        if planned_bytes > max_total_bytes {
+                            return Err(format!(
+                                "远程文件夹总大小超过 {} MiB 上限，请改用文件管理器传输",
+                                max_total_bytes / (1024 * 1024)
+                            ));
+                        }
+                        ops.push(PlannedRemotePullNode::DownloadFile {
+                            remote_path: child.path,
+                            local_dest: child_dest,
+                            display_name: safe_child,
+                        });
+                    }
+                }
+                for sub in child_dirs.into_iter().rev() {
+                    dir_stack.push(sub);
+                }
+            }
+        }
+    }
+
+    Ok((top_level_local_paths, ops, planned_bytes, planned_files))
+}
+
 #[tauri::command]
 pub async fn sync_remote_clipboard_files_to_local(
     app: AppHandle,
@@ -5249,30 +5449,22 @@ pub async fn sync_remote_clipboard_files_to_local(
             });
         }
 
-        let mut planned_bytes: u64 = 0;
-        let mut files_to_download = Vec::new();
-        for rp in &unique_paths {
-            match client.stat_file(&tid, rp).await {
-                Ok(Some(entry)) => {
-                    if entry.is_dir {
-                        continue;
-                    }
-                    planned_bytes = planned_bytes.saturating_add(entry.size_bytes);
-                    if planned_bytes > MAX_CLIPBOARD_SYNC_BYTES {
-                        return Err(
-                            "远程剪贴板文件总大小超过 200 MiB 上限，请改用文件管理器传输".to_owned(),
-                        );
-                    }
-                    files_to_download.push((rp.clone(), entry.name));
-                }
-                Ok(None) => continue,
-                Err(_) => {
-                    files_to_download.push((rp.clone(), rp.clone()));
-                }
-            }
-        }
+        let cache_root = state.data_dir.join("clipboard-cache");
+        let session_dir = cache_root.join(sanitize_cache_segment(&format!(
+            "{}_{}",
+            client.host_id, tid
+        )));
+        let (top_level_paths, ops, planned_bytes, total_files) = plan_remote_tree_pull(
+            &client,
+            &tid,
+            &unique_paths,
+            &session_dir,
+            MAX_CLIPBOARD_SYNC_BYTES,
+            false,
+        )
+        .await?;
 
-        if files_to_download.is_empty() {
+        if top_level_paths.is_empty() || ops.is_empty() {
             return Ok(SyncRemoteClipboardResult {
                 staged_paths: Vec::new(),
                 total_bytes: 0,
@@ -5280,11 +5472,6 @@ pub async fn sync_remote_clipboard_files_to_local(
             });
         }
 
-        let cache_root = state.data_dir.join("clipboard-cache");
-        let session_dir = cache_root.join(sanitize_cache_segment(&format!(
-            "{}_{}",
-            client.host_id, tid
-        )));
         let cache_root_prep = cache_root.clone();
         let session_dir_prep = session_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -5298,31 +5485,76 @@ pub async fn sync_remote_clipboard_files_to_local(
         .await
         .map_err(|e| e.to_string())??;
 
-        let mut used_names = HashSet::new();
-        let mut staged_paths = Vec::with_capacity(files_to_download.len());
         let mut total_bytes: u64 = 0;
+        let mut done_files: usize = 0;
+        let show_progress = planned_bytes >= 2 * 1024 * 1024 || total_files >= 4;
 
-        for (idx, (rp, name_hint)) in files_to_download.iter().enumerate() {
-            let safe_name = sanitize_clipboard_filename(name_hint, idx);
-            let dest_path = allocate_unique_clipboard_dest(&session_dir, &safe_name, &mut used_names);
-            if dest_path.parent() != Some(session_dir.as_path()) {
-                return Err("非法剪贴板缓存文件名".to_owned());
+        for op in ops {
+            match op {
+                PlannedRemotePullNode::CreateDir { local_dir } => {
+                    std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
+                }
+                PlannedRemotePullNode::DownloadFile {
+                    remote_path,
+                    local_dest,
+                    display_name,
+                } => {
+                    if let Some(parent) = local_dest.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    if show_progress {
+                        let _ = app.emit(
+                            "remote-drag-download-progress",
+                            serde_json::json!({
+                                "active": true,
+                                "done_count": done_files,
+                                "total_count": total_files.max(1),
+                                "transferred_bytes": total_bytes,
+                                "total_bytes": planned_bytes,
+                                "active_file_name": display_name,
+                            }),
+                        );
+                    }
+                    let (_saved, bytes) = client
+                        .download_remote_file_to_path(&tid, &remote_path, &local_dest)
+                        .await?;
+                    done_files += 1;
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    if total_bytes > MAX_CLIPBOARD_SYNC_BYTES {
+                        let _ = std::fs::remove_file(&local_dest);
+                        return Err(
+                            "远程剪贴板文件总大小超过 200 MiB 上限，请改用文件管理器传输".to_owned(),
+                        );
+                    }
+                }
             }
-            let (saved_path, bytes) = client
-                .download_remote_file_to_path(&tid, rp, &dest_path)
-                .await?;
-            total_bytes = total_bytes.saturating_add(bytes);
-            if total_bytes > MAX_CLIPBOARD_SYNC_BYTES {
-                let _ = std::fs::remove_file(&dest_path);
-                return Err(
-                    "远程剪贴板文件总大小超过 200 MiB 上限，请改用文件管理器传输".to_owned(),
-                );
-            }
-            staged_paths.push(saved_path);
         }
 
-        let seq = write_local_clipboard_files_blocking(staged_paths.clone()).await?;
-        record_suppressed_clipboard_echo(&staged_paths, seq);
+        if show_progress {
+            let _ = app.emit(
+                "remote-drag-download-progress",
+                serde_json::json!({
+                    "active": false,
+                    "done_count": total_files,
+                    "total_count": total_files.max(1),
+                    "transferred_bytes": total_bytes,
+                    "total_bytes": total_bytes.max(planned_bytes),
+                    "active_file_name": "",
+                }),
+            );
+        }
+
+        let staged_paths: Vec<String> = top_level_paths
+            .into_iter()
+            .filter(|p| std::path::Path::new(p).exists())
+            .collect();
+        let seq = if staged_paths.is_empty() {
+            0
+        } else {
+            let s = write_local_clipboard_files_blocking(staged_paths.clone()).await?;
+            record_suppressed_clipboard_echo(&staged_paths, s);
+            s
+        };
         let _ = app.emit(
             "remote-clipboard-synced-to-local",
             serde_json::json!({
@@ -5339,6 +5571,268 @@ pub async fn sync_remote_clipboard_files_to_local(
             total_bytes,
             seq,
         })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_remote_drop_target(
+    host_id: Option<String>,
+    target_id: Option<String>,
+    norm_x: u16,
+    norm_y: u16,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::ResolvedDropTarget, String> {
+    Box::pin(async move {
+        let (client, tid) =
+            resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
+        client.resolve_drop_target(&tid, norm_x, norm_y).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_remote_active_drag(
+    host_id: Option<String>,
+    target_id: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteActiveDragDto, String> {
+    Box::pin(async move {
+        let (client, tid) =
+            resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
+        let bundle = client.inspect_active_file_drag(&tid).await?;
+        Ok(RemoteActiveDragDto {
+            active: bundle.active,
+            files: bundle
+                .files
+                .into_iter()
+                .map(|f| RemoteClipboardFileDto {
+                    name: f.name,
+                    remote_path: f.remote_path,
+                    size_bytes: f.size_bytes,
+                    is_dir: f.is_dir,
+                })
+                .collect(),
+            seq: bundle.seq,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pull_remote_drag_files_to_local(
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+    host_id: Option<String>,
+    target_id: Option<String>,
+    remote_paths: Vec<String>,
+    local_dir: Option<String>,
+) -> Result<SyncRemoteClipboardResult, String> {
+    Box::pin(async move {
+        let (client, tid) =
+            resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
+        let mut unique_paths = Vec::new();
+        let mut seen = HashSet::new();
+        for rp in remote_paths {
+            let trimmed = rp.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            unique_paths.push(trimmed.to_owned());
+            if unique_paths.len() >= MAX_CLIPBOARD_SYNC_FILES {
+                break;
+            }
+        }
+        if unique_paths.is_empty() {
+            return Ok(SyncRemoteClipboardResult {
+                staged_paths: Vec::new(),
+                total_bytes: 0,
+                seq: 0,
+            });
+        }
+
+        let dest_root = if let Some(ref custom_dir) = local_dir
+            && !custom_dir.trim().is_empty()
+        {
+            resolve_local_browse_dir(Some(custom_dir.trim()), &state)
+        } else {
+            resolve_local_browse_dir(Some("@downloads"), &state).join("KukuShare")
+        };
+        std::fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+
+        let (top_level_paths, ops, planned_bytes, total_files) = plan_remote_tree_pull(
+            &client,
+            &tid,
+            &unique_paths,
+            &dest_root,
+            MAX_DROP_BATCH_BYTES,
+            true,
+        )
+        .await?;
+
+        let mut total_bytes: u64 = 0;
+        let mut done_files: usize = 0;
+        for op in ops {
+            match op {
+                PlannedRemotePullNode::CreateDir { local_dir } => {
+                    std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
+                }
+                PlannedRemotePullNode::DownloadFile {
+                    remote_path,
+                    local_dest,
+                    display_name,
+                } => {
+                    if let Some(parent) = local_dest.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let _ = app.emit(
+                        "remote-drag-download-progress",
+                        serde_json::json!({
+                            "active": true,
+                            "done_count": done_files,
+                            "total_count": total_files.max(1),
+                            "transferred_bytes": total_bytes,
+                            "total_bytes": planned_bytes,
+                            "active_file_name": display_name,
+                        }),
+                    );
+                    let (_saved, bytes) = client
+                        .download_remote_file_to_path(&tid, &remote_path, &local_dest)
+                        .await?;
+                    done_files += 1;
+                    total_bytes = total_bytes.saturating_add(bytes);
+                }
+            }
+        }
+
+        let _ = app.emit(
+            "remote-drag-download-progress",
+            serde_json::json!({
+                "active": false,
+                "done_count": total_files,
+                "total_count": total_files.max(1),
+                "transferred_bytes": total_bytes,
+                "total_bytes": total_bytes.max(planned_bytes),
+                "active_file_name": "",
+            }),
+        );
+
+        let staged_paths: Vec<String> = top_level_paths
+            .into_iter()
+            .filter(|p| std::path::Path::new(p).exists())
+            .collect();
+        let seq = if staged_paths.is_empty() {
+            0
+        } else {
+            match write_local_clipboard_files_blocking(staged_paths.clone()).await {
+                Ok(s) => {
+                    record_suppressed_clipboard_echo(&staged_paths, s);
+                    s
+                }
+                Err(_) => 0,
+            }
+        };
+
+        Ok(SyncRemoteClipboardResult {
+            staged_paths,
+            total_bytes,
+            seq,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn start_native_file_drag(
+    window: tauri::WebviewWindow,
+    local_paths: Vec<String>,
+) -> Result<bool, String> {
+    Box::pin(async move {
+        let cleaned: Vec<String> = local_paths
+            .into_iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let ns_win = window.ns_window().map_err(|e| e.to_string())? as usize;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window
+                .run_on_main_thread(move || {
+                    let res =
+                        crate::desktop_host::start_native_outbound_file_drag(ns_win, &cleaned);
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| e.to_string())?;
+            rx.await.map_err(|e| e.to_string())?
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window
+                .run_on_main_thread(move || {
+                    let res = crate::desktop_host::start_native_outbound_file_drag(hwnd, &cleaned);
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| e.to_string())?;
+            rx.await.map_err(|e| e.to_string())?
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = window;
+            Ok(false)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reveal_local_path_in_folder(local_path: String) -> Result<(), String> {
+    Box::pin(async move {
+        let p = PathBuf::from(local_path.trim());
+        if !p.exists() {
+            return Err("本地文件或目录不存在".to_owned());
+        }
+        tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(&p)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", p.display()))
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let target_dir = if p.is_dir() {
+                    p.as_path()
+                } else {
+                    p.parent().unwrap_or(p.as_path())
+                };
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(target_dir)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let _ = p;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     })
     .await
 }
@@ -9332,6 +9826,26 @@ mod ipc_stack_budget_tests {
                 ret_sz_5::<AppHandle, St, _, _, _, _>(sync_remote_clipboard_files_to_local),
             ),
             (
+                "resolve_remote_drop_target",
+                ret_sz_5::<_, _, _, _, St, _>(resolve_remote_drop_target),
+            ),
+            (
+                "inspect_remote_active_drag",
+                ret_sz_3::<_, _, St, _>(inspect_remote_active_drag),
+            ),
+            (
+                "pull_remote_drag_files_to_local",
+                ret_sz_6::<AppHandle, St, _, _, _, _, _>(pull_remote_drag_files_to_local),
+            ),
+            (
+                "start_native_file_drag",
+                ret_sz_2::<tauri::WebviewWindow, _, _>(start_native_file_drag),
+            ),
+            (
+                "reveal_local_path_in_folder",
+                ret_sz_1::<_, _>(reveal_local_path_in_folder),
+            ),
+            (
                 "release_remote_modifiers",
                 ret_sz_3::<_, _, St, _>(release_remote_modifiers),
             ),
@@ -9708,9 +10222,23 @@ mod tests {
 
         let rels: Vec<&str> = expanded.iter().map(|e| e.relative_path.as_str()).collect();
         assert_eq!(rels, vec!["MyFolder/top.txt", "MyFolder/sub/a.png", "solo.bin"]);
+        assert!(expanded.iter().all(|e| !e.is_dir));
         assert_eq!(expanded[0].size_bytes, 5);
         assert_eq!(expanded[1].size_bytes, 7);
         assert_eq!(expanded[2].size_bytes, 3);
+
+        let empty_dir = base.join("EmptyFolder");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let expanded_empty =
+            expand_local_drop_paths_sync(&[empty_dir.to_string_lossy().into_owned()])
+                .expect("expand empty folder");
+        assert_eq!(expanded_empty.len(), 1);
+        assert!(expanded_empty[0].is_dir);
+        assert_eq!(expanded_empty[0].relative_path, "EmptyFolder");
+
+        let mut used = HashSet::new();
+        let p1 = allocate_non_clobbering_dest(&base, "solo.bin", &mut used);
+        assert_eq!(p1.file_name().unwrap().to_str(), Some("solo (1).bin"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -3494,13 +3494,17 @@ impl OhosRemoteRuntime {
                     .get("targetId")
                     .and_then(Value::as_str)
                     .unwrap_or("display-0");
-                let (current, original, modes) =
-                    self.get_client(host_id)?.list_display_modes(target_id).await?;
+                let snap = self
+                    .get_client(host_id)?
+                    .list_display_modes(target_id)
+                    .await?;
                 Ok(json!({
                     "target_id": target_id,
-                    "current": current,
-                    "original": original,
-                    "modes": modes,
+                    "current": snap.current,
+                    "original": snap.original,
+                    "modes": snap.modes,
+                    "current_hi_dpi": snap.current_hi_dpi,
+                    "supports_hi_dpi": snap.supports_hi_dpi,
                 }))
             }
             "set_remote_display_resolution" => {
@@ -3514,9 +3518,10 @@ impl OhosRemoteRuntime {
                     .unwrap_or("display-0");
                 let width = args.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let height = args.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let hi_dpi = args.get("hiDpi").and_then(Value::as_bool);
                 let detail = self
                     .get_client(host_id)?
-                    .set_display_resolution(target_id, width, height)
+                    .set_display_resolution(target_id, width, height, hi_dpi)
                     .await?;
                 Ok(json!(detail))
             }
@@ -3531,10 +3536,10 @@ impl OhosRemoteRuntime {
                     .get("refreshRate")
                     .and_then(Value::as_u64)
                     .unwrap_or(60) as u32;
-                let hi_dpi = args.get("hiDpi").and_then(Value::as_bool).unwrap_or(false);
+                let client = self.get_client(host_id)?;
+                let hi_dpi = args.get("hiDpi").and_then(Value::as_bool).unwrap_or(true);
                 let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
-                let targets = self
-                    .get_client(host_id)?
+                let targets = client
                     .create_virtual_display(width, height, refresh_rate, hi_dpi, name)
                     .await?;
                 serde_json::to_value(targets).map_err(|e| e.to_string())

@@ -3600,6 +3600,34 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   </div>
 
+                  {!isWebControllerRuntime() && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefSystemKeyGrabTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("stage.prefSystemKeyGrabDesc")}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={stagePrefs.captureSystemShortcuts}
+                        onChange={(e) =>
+                          updateStagePrefs({ captureSystemShortcuts: e.target.checked })
+                        }
+                      />
+                    </label>
+                  )}
+
                   <label
                     style={{
                       display: "flex",

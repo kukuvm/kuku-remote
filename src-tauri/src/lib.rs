@@ -24,6 +24,7 @@ pub mod ota_updater;
 pub mod pin_vault;
 pub mod pointer_lock;
 pub mod qr_login;
+pub mod system_key_hook;
 pub mod win_service;
 pub mod win_vdd;
 
@@ -2329,6 +2330,7 @@ pub fn run() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::pointer_lock::restore_pointer_lock_unconditional();
+                        crate::system_key_hook::clear_window_capture(window.label());
                     }
                     if !desktop_tray::is_quitting() {
                         if window.label() == desktop_tray::HOST_GUARD_WINDOW_LABEL {
@@ -2388,6 +2390,7 @@ pub fn run() {
                 tauri::WindowEvent::Destroyed => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::pointer_lock::restore_pointer_lock_unconditional();
+                        crate::system_key_hook::clear_window_capture(window.label());
                     }
                     if window.label() == "crash-dialog" {
                         window.app_handle().exit(0);
@@ -2922,6 +2925,7 @@ pub fn run() {
             commands::submit_pending_connect_auth,
             commands::cancel_pending_connect_auth,
             commands::set_native_pointer_lock,
+            commands::set_native_system_key_capture,
             commands::set_remote_cursor_capture,
             commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
@@ -2936,6 +2940,11 @@ pub fn run() {
             commands::get_remote_clipboard_bundle,
             commands::stage_remote_clipboard_files,
             commands::sync_remote_clipboard_files_to_local,
+            commands::resolve_remote_drop_target,
+            commands::inspect_remote_active_drag,
+            commands::pull_remote_drag_files_to_local,
+            commands::start_native_file_drag,
+            commands::reveal_local_path_in_folder,
             commands::capture_target_thumbnail,
             commands::list_remote_apps,
             commands::launch_remote_app,

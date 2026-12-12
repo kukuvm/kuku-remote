@@ -32,7 +32,10 @@ import {
   isHostOnLan,
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
-import { computeMatchedSecondDisplayResolution } from "./WirelessSecondDisplayModal";
+import {
+  computeMatchedSecondDisplayResolution,
+  shouldAutoEnableHiDpi,
+} from "./WirelessSecondDisplayModal";
 
 export interface DesktopStageBarProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -90,6 +93,8 @@ export interface DesktopStageBarProps {
   onToggleViewOnlyMode?: () => void;
   smartMacWinMap: boolean;
   onToggleSmartMacWinMap?: () => void;
+  captureSystemShortcuts?: boolean;
+  onToggleCaptureSystemShortcuts?: () => void;
   cssRotated90: boolean;
   onToggleRotateScreen?: () => void;
   viewport: ViewportTransform;
@@ -124,6 +129,8 @@ export interface DesktopStageBarProps {
   onToggleLockHostOnExit?: () => void;
   fitWindowResolution?: boolean;
   onChangeFitWindowResolution?: (enabled: boolean) => void;
+  hiDpiOverride?: boolean;
+  onChangeHiDpiOverride?: (enabled: boolean) => void;
   hostCursorHidden?: boolean;
   onToggleHostCursorHidden?: () => void;
   onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
@@ -260,6 +267,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleViewOnlyMode,
     smartMacWinMap,
     onToggleSmartMacWinMap,
+    captureSystemShortcuts = true,
+    onToggleCaptureSystemShortcuts,
     cssRotated90,
     onToggleRotateScreen,
     viewport,
@@ -291,6 +300,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleLockHostOnExit,
     fitWindowResolution = false,
     onChangeFitWindowResolution,
+    hiDpiOverride,
+    onChangeHiDpiOverride,
     hostCursorHidden = false,
     onToggleHostCursorHidden,
     onTrackVirtualDisplay,
@@ -319,6 +330,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const [viewBarHidden, setViewBarHidden] = useState(false);
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
   const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
+  const [virtualDispHiDpi, setVirtualDispHiDpi] = useState<boolean>(() =>
+    shouldAutoEnableHiDpi(isMacTarget)
+  );
+  const [virtualDispHiDpiTouched, setVirtualDispHiDpiTouched] = useState(false);
   const [floatingBallEnabled, setFloatingBallEnabled] = useState(false);
   const [floatingBallExpanded, setFloatingBallExpanded] = useState(false);
   const [fbPos, setFbPos] = useState<{ right: number; top: number }>({ right: 18, top: 88 });
@@ -364,8 +379,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }, [viewOnlyMode]);
 
   useEffect(() => {
+    if (!virtualDispHiDpiTouched) {
+      setVirtualDispHiDpi(shouldAutoEnableHiDpi(isMacTarget));
+    }
+  }, [isMacTarget, virtualDispHiDpiTouched]);
+
+  useEffect(() => {
     if (
-      openMenu !== "control" ||
+      (openMenu !== "control" && openMenu !== "scale" && openMenu !== "switcher") ||
       !isDesktopTarget ||
       !activeHost?.connected ||
       !activeTarget
@@ -405,6 +426,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             height: h,
             is_native: w === cw && h === ch,
           })),
+          current_hi_dpi: shouldAutoEnableHiDpi(isMacTarget),
+          supports_hi_dpi: isMacTarget,
         });
       });
     return () => {
@@ -413,12 +436,55 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }, [
     openMenu,
     isDesktopTarget,
+    isMacTarget,
     activeHost?.host_id,
     activeHost?.connected,
     activeTarget?.id,
     activeTarget?.resolution[0],
     activeTarget?.resolution[1],
   ]);
+
+  const effectiveHiDpiEnabled =
+    displayModesInfo?.current_hi_dpi !== undefined
+      ? Boolean(displayModesInfo.current_hi_dpi)
+      : hiDpiOverride ?? shouldAutoEnableHiDpi(isMacTarget);
+  const canToggleHostHiDpi = Boolean(
+    isDesktopTarget &&
+      activeTarget &&
+      (displayModesInfo == null ||
+        displayModesInfo.supports_hi_dpi !== false ||
+        isMacTarget ||
+        activeTarget.capabilities.desktop?.is_virtual)
+  );
+
+  const handleToggleHostHiDpi = () => {
+    if (!activeHost || !activeTarget || switchingDisplayRes || !isTargetRunning) return;
+    const nextHiDpi = !effectiveHiDpiEnabled;
+    onChangeHiDpiOverride?.(nextHiDpi);
+    if (!virtualDispHiDpiTouched) {
+      setVirtualDispHiDpi(nextHiDpi);
+    }
+    const cur = displayModesInfo?.current ?? activeTarget.resolution;
+    const reqW = cur[0] || activeTarget.resolution[0] || 1920;
+    const reqH = cur[1] || activeTarget.resolution[1] || 1080;
+    setSwitchingDisplayRes(true);
+    void remoteApi
+      .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, reqW, reqH, nextHiDpi)
+      .then(() => remoteApi.listRemoteDisplayModes(activeHost.host_id, activeTarget.id).catch(() => null))
+      .then((fresh) => {
+        if (fresh) setDisplayModesInfo(fresh);
+        const applied = fresh?.current ?? [reqW, reqH];
+        onShowToast?.(
+          t(nextHiDpi ? "stage.hiDpiEnabledToast" : "stage.hiDpiDisabledToast", {
+            res: `${applied[0]}×${applied[1]}`,
+          })
+        );
+        void remoteApi.refreshHostTargets(activeHost.host_id).catch(() => {});
+        void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+      })
+      .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+      .finally(() => setSwitchingDisplayRes(false));
+  };
 
   const handleSelectHostDisplayRes = (rawVal: string) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
@@ -447,9 +513,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         return;
       }
     }
+    const reqHiDpi =
+      rawVal === "restore"
+        ? null
+        : hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null);
     setSwitchingDisplayRes(true);
     void remoteApi
-      .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, reqW, reqH)
+      .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, reqW, reqH, reqHiDpi)
       .then(() => remoteApi.listRemoteDisplayModes(activeHost.host_id, activeTarget.id).catch(() => null))
       .then((fresh) => {
         if (fresh) setDisplayModesInfo(fresh);
@@ -603,7 +673,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     }
   };
 
-  const handleCreateVirtualDisplay = (w: number, h: number, hz: number, hiDpi = false) => {
+  const handleCreateVirtualDisplay = (w: number, h: number, hz: number, hiDpi = virtualDispHiDpi) => {
     if (!activeHost || virtualDispBusy) return;
     const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
     setVirtualDispBusy(true);
@@ -953,8 +1023,27 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       activeTarget?.capabilities.desktop?.supports_virtual_display !== false && (
                       <>
                         <div className="kr-pro-divider" />
-                        <div className="kr-pro-popover-section-title">
-                          {t("stage.virtualDisplaySectionTitle")}
+                        <div
+                          className="kr-pro-popover-section-title"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          <span>{t("stage.virtualDisplaySectionTitle")}</span>
+                          <button
+                            type="button"
+                            className={`kr-pro-mini-toggle${virtualDispHiDpi ? " active" : ""}`}
+                            title={t("stage.hiDpiToggleLabel")}
+                            onClick={() => {
+                              setVirtualDispHiDpiTouched(true);
+                              setVirtualDispHiDpi((v) => !v);
+                            }}
+                          >
+                            {t("stage.virtualDisplayHiDpiToggle")} {virtualDispHiDpi ? "ON" : "OFF"}
+                          </button>
                         </div>
                         <button
                           type="button"
@@ -965,8 +1054,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             if (activeTarget?.capabilities.desktop?.is_virtual) {
                               handleRemoveVirtualDisplay(activeTarget.id);
                             } else {
-                              const matched = computeMatchedSecondDisplayResolution();
-                              handleCreateVirtualDisplay(matched.width, matched.height, 60, matched.hiDpi);
+                              const matched = computeMatchedSecondDisplayResolution(isMacTarget);
+                              handleCreateVirtualDisplay(
+                                matched.width,
+                                matched.height,
+                                60,
+                                virtualDispHiDpi
+                              );
                             }
                           }}
                         >
@@ -980,7 +1074,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             className="kr-btn"
                             disabled={virtualDispBusy}
                             style={{ height: 27, minHeight: 27, padding: "0 6px", fontSize: 11 }}
-                            onClick={() => handleCreateVirtualDisplay(1920, 1080, 60)}
+                            onClick={() => handleCreateVirtualDisplay(1920, 1080, 60, virtualDispHiDpi)}
                           >
                             + 1080p
                           </button>
@@ -989,7 +1083,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             className="kr-btn"
                             disabled={virtualDispBusy}
                             style={{ height: 27, minHeight: 27, padding: "0 6px", fontSize: 11 }}
-                            onClick={() => handleCreateVirtualDisplay(2560, 1440, 144)}
+                            onClick={() => handleCreateVirtualDisplay(2560, 1440, 144, virtualDispHiDpi)}
                           >
                             + 2K 144Hz
                           </button>
@@ -998,7 +1092,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             className="kr-btn"
                             disabled={virtualDispBusy}
                             style={{ height: 27, minHeight: 27, padding: "0 6px", fontSize: 11 }}
-                            onClick={() => handleCreateVirtualDisplay(3840, 2160, 60)}
+                            onClick={() => handleCreateVirtualDisplay(3840, 2160, 60, virtualDispHiDpi)}
                           >
                             + 4K
                           </button>
@@ -1397,6 +1491,22 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       )}
 
+                      {canToggleHostHiDpi && (
+                        <div className="kr-pro-inline-row">
+                          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                            {t("stage.hiDpiToggleLabel")}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={!isTargetRunning || switchingDisplayRes}
+                            className={`kr-pro-mini-toggle${effectiveHiDpiEnabled ? " active" : ""}`}
+                            onClick={handleToggleHostHiDpi}
+                          >
+                            {effectiveHiDpiEnabled ? "ON" : "OFF"}
+                          </button>
+                        </div>
+                      )}
+
                       {onToggleMinimap && (
                         <div className="kr-pro-inline-row">
                           <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -1645,77 +1755,100 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     </div>
 
                     {isDesktopTarget && activeTarget && (
-                      <div className="kr-pro-inline-row">
-                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                          {t("stage.proHostDisplayResLabel")}
-                        </span>
-                        <select
-                          aria-label="host-display-resolution"
-                          className="kr-input"
-                          disabled={!isTargetRunning || switchingDisplayRes}
-                          value={(() => {
-                            if (fitWindowResolution) return "fit_window";
-                            const cur = displayModesInfo?.current ?? activeTarget.resolution;
-                            const orig = displayModesInfo?.original ?? activeTarget.resolution;
-                            if (cur[0] === orig[0] && cur[1] === orig[1]) {
-                              return "restore";
-                            }
-                            return `${cur[0]}x${cur[1]}`;
-                          })()}
-                          onChange={(e) => handleSelectHostDisplayRes(e.target.value)}
-                          style={{
-                            height: 26,
-                            minHeight: 26,
-                            padding: "0 8px",
-                            fontSize: 11.5,
-                            width: 166,
-                          }}
-                        >
-                          {(() => {
-                            const cur = displayModesInfo?.current ?? activeTarget.resolution;
-                            const orig = displayModesInfo?.original ?? activeTarget.resolution;
-                            const modes = displayModesInfo?.modes ?? [
-                              { width: orig[0], height: orig[1], is_native: true },
-                            ];
-                            const hasCurrentInList =
-                              (cur[0] === orig[0] && cur[1] === orig[1]) ||
-                              modes.some((m) => m.width === cur[0] && m.height === cur[1]);
-                            return (
-                              <>
-                                <option value="fit_window">
-                                  {fitWindowResolution
-                                    ? t("stage.proHostDisplayResFitWindowActive", {
-                                        w: cur[0],
-                                        h: cur[1],
-                                      })
-                                    : t("stage.proHostDisplayResFitWindow")}
-                                </option>
-                                <option value="restore">
-                                  {t("stage.proHostDisplayResRestore", {
-                                    w: orig[0],
-                                    h: orig[1],
-                                  })}
-                                </option>
-                                {!fitWindowResolution && !hasCurrentInList && (
-                                  <option value={`${cur[0]}x${cur[1]}`}>
-                                    {cur[0]}×{cur[1]}
+                      <>
+                        <div className="kr-pro-inline-row">
+                          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                            {t("stage.proHostDisplayResLabel")}
+                          </span>
+                          <select
+                            aria-label="host-display-resolution"
+                            className="kr-input"
+                            disabled={!isTargetRunning || switchingDisplayRes}
+                            value={(() => {
+                              if (fitWindowResolution) return "fit_window";
+                              const cur = displayModesInfo?.current ?? activeTarget.resolution;
+                              const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                              if (cur[0] === orig[0] && cur[1] === orig[1]) {
+                                return "restore";
+                              }
+                              return `${cur[0]}x${cur[1]}`;
+                            })()}
+                            onChange={(e) => handleSelectHostDisplayRes(e.target.value)}
+                            style={{
+                              height: 26,
+                              minHeight: 26,
+                              padding: "0 8px",
+                              fontSize: 11.5,
+                              width: 166,
+                            }}
+                          >
+                            {(() => {
+                              const cur = displayModesInfo?.current ?? activeTarget.resolution;
+                              const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                              const modes = displayModesInfo?.modes ?? [
+                                { width: orig[0], height: orig[1], is_native: true },
+                              ];
+                              const hasCurrentInList =
+                                (cur[0] === orig[0] && cur[1] === orig[1]) ||
+                                modes.some((m) => m.width === cur[0] && m.height === cur[1]);
+                              return (
+                                <>
+                                  <option value="fit_window">
+                                    {fitWindowResolution
+                                      ? t("stage.proHostDisplayResFitWindowActive", {
+                                          w: cur[0],
+                                          h: cur[1],
+                                        })
+                                      : t("stage.proHostDisplayResFitWindow")}
                                   </option>
-                                )}
-                                {modes
-                                  .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
-                                  .map((m) => (
-                                    <option
-                                      key={`${m.width}x${m.height}`}
-                                      value={`${m.width}x${m.height}`}
-                                    >
-                                      {m.width}×{m.height}
+                                  <option value="restore">
+                                    {t("stage.proHostDisplayResRestore", {
+                                      w: orig[0],
+                                      h: orig[1],
+                                    })}
+                                  </option>
+                                  {!fitWindowResolution && !hasCurrentInList && (
+                                    <option value={`${cur[0]}x${cur[1]}`}>
+                                      {cur[0]}×{cur[1]}
+                                      {effectiveHiDpiEnabled ? " (HiDPI)" : ""}
                                     </option>
-                                  ))}
-                              </>
-                            );
-                          })()}
-                        </select>
-                      </div>
+                                  )}
+                                  {modes
+                                    .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
+                                    .map((m) => (
+                                      <option
+                                        key={`${m.width}x${m.height}`}
+                                        value={`${m.width}x${m.height}`}
+                                      >
+                                        {m.width}×{m.height}
+                                        {m.has_hi_dpi && (effectiveHiDpiEnabled || !m.has_lo_dpi)
+                                          ? " (HiDPI)"
+                                          : ""}
+                                      </option>
+                                    ))}
+                                </>
+                              );
+                            })()}
+                          </select>
+                        </div>
+
+                        {canToggleHostHiDpi && (
+                          <div className="kr-pro-inline-row">
+                            <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                              {t("stage.hiDpiToggleLabel")}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="toggle-host-hidpi"
+                              disabled={!isTargetRunning || switchingDisplayRes}
+                              className={`kr-pro-mini-toggle${effectiveHiDpiEnabled ? " active" : ""}`}
+                              onClick={handleToggleHostHiDpi}
+                            >
+                              {effectiveHiDpiEnabled ? "ON" : "OFF"}
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
 
                     {onApplyStreamQuality && (
@@ -1890,6 +2023,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               : t("drawer.activateKeymapBtn")}
                           </button>
                         )
+                      )}
+
+                      {isDesktopTarget && onToggleCaptureSystemShortcuts && (
+                        <button
+                          type="button"
+                          className={`kr-pro-tile-btn${captureSystemShortcuts ? " active" : ""}`}
+                          title={t("stage.proSystemKeyGrabDesc")}
+                          onClick={onToggleCaptureSystemShortcuts}
+                        >
+                          {t("stage.proSystemKeyGrab")}
+                        </button>
                       )}
 
                       {isDesktopTarget &&

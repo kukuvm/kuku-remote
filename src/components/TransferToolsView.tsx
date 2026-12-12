@@ -166,6 +166,9 @@ interface FileBrowserPaneProps {
   onTransferSelected: () => void;
   onQuickUploadClick?: () => void;
   onDropUploadFiles?: (files: File[]) => void;
+  onDropPeerPaths?: (paths: string[]) => void;
+  nativeExternalDragOver?: boolean;
+  paneDomRef?: RefObject<HTMLDivElement | null>;
 }
 
 /** Dual-pane symmetric local/remote file browser with breadcrumbs and drag-drop upload. */
@@ -199,6 +202,9 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     onTransferSelected,
     onQuickUploadClick,
     onDropUploadFiles,
+    onDropPeerPaths,
+    nativeExternalDragOver = false,
+    paneDomRef,
   } = props;
 
   const [pathDraft, setPathDraft] = useState("");
@@ -231,13 +237,20 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
   }, [listing?.entries, filterText]);
 
   const selectedCount = selectedPaths.size;
-  const canAcceptDrop = Boolean(onDropUploadFiles && !disabled && !atDrivesRoot);
+  const expectedPeerSide = side === "local" ? "remote" : "local";
+  const canAcceptDrop = Boolean(
+    (onDropUploadFiles || onDropPeerPaths) && !disabled && !atDrivesRoot
+  );
 
   const hasDraggedFiles = (e: ReactDragEvent<HTMLElement>): boolean =>
-    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+    Boolean(onDropUploadFiles) && Array.from(e.dataTransfer?.types ?? []).includes("Files");
+
+  const hasPeerPaneDrag = (e: ReactDragEvent<HTMLElement>): boolean =>
+    Boolean(onDropPeerPaths) &&
+    Array.from(e.dataTransfer?.types ?? []).includes(`application/x-kuku-fm-${expectedPeerSide}`);
 
   const handleDragEnter = (e: ReactDragEvent<HTMLDivElement>) => {
-    if (!canAcceptDrop || !hasDraggedFiles(e)) return;
+    if (!canAcceptDrop || (!hasDraggedFiles(e) && !hasPeerPaneDrag(e))) return;
     e.preventDefault();
     e.stopPropagation();
     dragDepthRef.current += 1;
@@ -245,7 +258,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
   };
 
   const handleDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
-    if (!canAcceptDrop || !hasDraggedFiles(e)) return;
+    if (!canAcceptDrop || (!hasDraggedFiles(e) && !hasPeerPaneDrag(e))) return;
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = "copy";
@@ -263,19 +276,38 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
   };
 
   const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
-    if (!canAcceptDrop || !onDropUploadFiles) return;
+    if (!canAcceptDrop) return;
     e.preventDefault();
     e.stopPropagation();
     dragDepthRef.current = 0;
     setDragOver(false);
-    const files = Array.from(e.dataTransfer?.files ?? []);
-    if (files.length > 0) {
-      onDropUploadFiles(files);
+    if (onDropPeerPaths && hasPeerPaneDrag(e)) {
+      const raw = e.dataTransfer?.getData(`application/x-kuku-fm-${expectedPeerSide}`);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as { paths?: string[] };
+          if (Array.isArray(parsed?.paths) && parsed.paths.length > 0) {
+            onDropPeerPaths(parsed.paths);
+            return;
+          }
+        } catch {
+          // ignore malformed drag payload
+        }
+      }
+    }
+    if (onDropUploadFiles) {
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length > 0) {
+        onDropUploadFiles(files);
+      }
     }
   };
 
+  const showDropBanner = (dragOver || nativeExternalDragOver) && canAcceptDrop;
+
   return (
     <div
+      ref={paneDomRef}
       className="kr-fm-pane"
       style={{ position: "relative" }}
       onDragEnter={handleDragEnter}
@@ -283,7 +315,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      {dragOver && canAcceptDrop && (
+      {showDropBanner && (
         <div
           style={{
             position: "absolute",
@@ -306,7 +338,9 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
           }}
         >
           <div style={{ fontSize: 22 }}>📥</div>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t("drawer.fmDropOverlayTitle")}</div>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>
+            {side === "local" ? t("drawer.fmDropReceiveTitle") : t("drawer.fmDropOverlayTitle")}
+          </div>
           <div
             style={{
               fontSize: 11.5,
@@ -765,6 +799,19 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               <div
                 key={entry.path}
                 className={`kr-fm-row ${isSel ? "selected" : ""}`}
+                draggable={!disabled && !atDrivesRoot}
+                onDragStart={(e) => {
+                  if (disabled || atDrivesRoot) return;
+                  const dragPaths = isSel
+                    ? Array.from(selectedPaths)
+                    : [entry.path];
+                  e.dataTransfer.effectAllowed = "copy";
+                  e.dataTransfer.setData(
+                    `application/x-kuku-fm-${side}`,
+                    JSON.stringify({ paths: dragPaths })
+                  );
+                  e.dataTransfer.setData("text/plain", entry.name);
+                }}
                 onClick={(e) => onToggleSelect(entry, e.metaKey || e.ctrlKey || e.shiftKey)}
                 onDoubleClick={() => {
                   if (entry.is_dir) {
@@ -989,113 +1036,184 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     });
   };
 
-  const handleSendSelectedToRemote = async () => {
-    if (!activeHost || !activeTarget || !localListing || !remoteListing) return;
-    const files = localListing.entries.filter((e) => !e.is_dir && localSelected.has(e.path));
-    if (files.length === 0) return;
-
-    for (const f of files) {
-      const jobId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const startedAt = performance.now();
-      setJobs((prev) => [
-        {
-          id: jobId,
-          direction: "upload",
-          fileName: f.name,
-          sizeBytes: f.size_bytes,
-          fromPath: f.path,
-          toPath: remoteListing.current_path,
-          status: "running",
-        },
-        ...prev,
-      ]);
+  const uploadLocalPathsToRemoteCurrentDir = useCallback(
+    async (rawPaths: string[]) => {
+      if (!activeHost || !activeTarget || !remoteListing || rawPaths.length === 0) return;
+      const baseDest = remoteListing.current_path;
+      if (isVirtualDrivesRoot(baseDest)) return;
       try {
-        const out = await remoteApi.pushLocalFileToRemote(
-          activeHost.host_id,
-          activeTarget.id,
-          f.path,
-          remoteListing.current_path
-        );
-        const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
-        const speedBps =
-          !out.instant_dedup_hit && f.size_bytes > 0
-            ? Math.round((f.size_bytes * 1000) / elapsedMs)
-            : undefined;
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.id === jobId
-              ? {
-                  ...j,
-                  status: "done",
-                  detail: out.detail,
-                  dedupHit: out.instant_dedup_hit,
-                  elapsedMs,
-                  speedBps,
-                }
-              : j
-          )
-        );
-        onShowToast(t("drawer.fileSentToast", { detail: out.detail }));
+        const expanded = await remoteApi.expandLocalDropPaths(rawPaths);
+        if (expanded.length === 0) return;
+        for (const item of expanded) {
+          const normRel = item.relativePath.replace(/\\/g, "/");
+          const slashIdx = normRel.lastIndexOf("/");
+          const subDir = slashIdx > 0 ? normRel.slice(0, slashIdx) : "";
+          const targetDir = subDir ? joinChildPath(baseDest, subDir) : baseDest;
+          if (item.isDir) {
+            await remoteApi.createRemoteDir(
+              activeHost.host_id,
+              activeTarget.id,
+              joinChildPath(baseDest, normRel)
+            );
+            continue;
+          }
+          const jobId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const startedAt = performance.now();
+          setJobs((prev) => [
+            {
+              id: jobId,
+              direction: "upload",
+              fileName: item.fileName,
+              sizeBytes: item.sizeBytes,
+              fromPath: item.localPath,
+              toPath: targetDir,
+              status: "running",
+            },
+            ...prev,
+          ]);
+          try {
+            const out = await remoteApi.pushLocalFileToRemote(
+              activeHost.host_id,
+              activeTarget.id,
+              item.localPath,
+              targetDir
+            );
+            const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+            const speedBps =
+              !out.instant_dedup_hit && item.sizeBytes > 0
+                ? Math.round((item.sizeBytes * 1000) / elapsedMs)
+                : undefined;
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobId
+                  ? {
+                      ...j,
+                      status: "done",
+                      detail: out.detail,
+                      dedupHit: out.instant_dedup_hit,
+                      elapsedMs,
+                      speedBps,
+                    }
+                  : j
+              )
+            );
+            onShowToast(t("drawer.fileSentToast", { detail: out.detail }));
+          } catch (err) {
+            const msg = localizeRemoteError(err, t);
+            setJobs((prev) =>
+              prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
+            );
+            onShowToast(msg);
+          }
+        }
+        void loadRemoteDir(baseDest, false);
       } catch (err) {
-        const msg = localizeRemoteError(err, t);
-        setJobs((prev) =>
-          prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
-        );
-        onShowToast(msg);
+        onShowToast(localizeRemoteError(err, t));
       }
-    }
-    void loadRemoteDir(remoteListing.current_path, false);
+    },
+    [activeHost, activeTarget, loadRemoteDir, onShowToast, remoteListing, t]
+  );
+
+  const downloadRemotePathsToLocalCurrentDir = useCallback(
+    async (remotePaths: string[]) => {
+      if (!activeHost || !activeTarget || !localListing || remotePaths.length === 0) return;
+      const localDest = localListing.current_path;
+      if (isVirtualDrivesRoot(localDest)) return;
+      const entryByPath = new Map((remoteListing?.entries ?? []).map((e) => [e.path, e]));
+
+      for (const rp of remotePaths) {
+        const meta = entryByPath.get(rp);
+        const leafName = meta?.name ?? (rp.split(/[/\\]/).pop() || "file");
+        const isDir = Boolean(meta?.is_dir);
+        const sizeHint = meta?.size_bytes ?? 0;
+        const jobId = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const startedAt = performance.now();
+        setJobs((prev) => [
+          {
+            id: jobId,
+            direction: "download",
+            fileName: leafName,
+            sizeBytes: sizeHint,
+            fromPath: rp,
+            toPath: localDest,
+            status: "running",
+          },
+          ...prev,
+        ]);
+        try {
+          if (isDir) {
+            const res = await remoteApi.pullRemoteDragFilesToLocal(
+              activeTarget.id,
+              [rp],
+              localDest
+            );
+            const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+            const detailPath = res.stagedPaths[0] ?? localDest;
+            const speedBps =
+              res.totalBytes > 0 ? Math.round((res.totalBytes * 1000) / elapsedMs) : undefined;
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobId
+                  ? {
+                      ...j,
+                      sizeBytes: res.totalBytes || sizeHint,
+                      status: "done",
+                      detail: detailPath,
+                      elapsedMs,
+                      speedBps,
+                    }
+                  : j
+              )
+            );
+            onShowToast(t("drawer.filePulledToast", { detail: detailPath }));
+          } else {
+            const out = await remoteApi.pullRemoteFileToLocal(
+              activeHost.host_id,
+              activeTarget.id,
+              rp,
+              localDest
+            );
+            const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+            const speedBps =
+              !out.instant_dedup_hit && sizeHint > 0
+                ? Math.round((sizeHint * 1000) / elapsedMs)
+                : undefined;
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobId
+                  ? { ...j, status: "done", detail: out.detail, elapsedMs, speedBps }
+                  : j
+              )
+            );
+            onShowToast(t("drawer.filePulledToast", { detail: out.detail }));
+          }
+        } catch (err) {
+          const msg = localizeRemoteError(err, t);
+          setJobs((prev) =>
+            prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
+          );
+          onShowToast(msg);
+        }
+      }
+      void loadLocalDir(localDest, false);
+    },
+    [activeHost, activeTarget, loadLocalDir, localListing, onShowToast, remoteListing?.entries, t]
+  );
+
+  const handleSendSelectedToRemote = async () => {
+    if (!localListing) return;
+    const selected = localListing.entries
+      .filter((e) => localSelected.has(e.path))
+      .map((e) => e.path);
+    await uploadLocalPathsToRemoteCurrentDir(selected);
   };
 
   const handleReceiveSelectedFromRemote = async () => {
-    if (!activeHost || !activeTarget || !localListing || !remoteListing) return;
-    const files = remoteListing.entries.filter((e) => !e.is_dir && remoteSelected.has(e.path));
-    if (files.length === 0) return;
-
-    for (const f of files) {
-      const jobId = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const startedAt = performance.now();
-      setJobs((prev) => [
-        {
-          id: jobId,
-          direction: "download",
-          fileName: f.name,
-          sizeBytes: f.size_bytes,
-          fromPath: f.path,
-          toPath: localListing.current_path,
-          status: "running",
-        },
-        ...prev,
-      ]);
-      try {
-        const out = await remoteApi.pullRemoteFileToLocal(
-          activeHost.host_id,
-          activeTarget.id,
-          f.path,
-          localListing.current_path
-        );
-        const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
-        const speedBps =
-          !out.instant_dedup_hit && f.size_bytes > 0
-            ? Math.round((f.size_bytes * 1000) / elapsedMs)
-            : undefined;
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.id === jobId
-              ? { ...j, status: "done", detail: out.detail, elapsedMs, speedBps }
-              : j
-          )
-        );
-        onShowToast(t("drawer.filePulledToast", { detail: out.detail }));
-      } catch (err) {
-        const msg = localizeRemoteError(err, t);
-        setJobs((prev) =>
-          prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
-        );
-        onShowToast(msg);
-      }
-    }
-    void loadLocalDir(localListing.current_path, false);
+    if (!remoteListing) return;
+    const selected = remoteListing.entries
+      .filter((e) => remoteSelected.has(e.path))
+      .map((e) => e.path);
+    await downloadRemotePathsToLocalCurrentDir(selected);
   };
 
   const handleQuickUploadFile = async (file: File, refreshAfter = true) => {
@@ -1163,15 +1281,57 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     }
   };
 
+  const remotePaneDomRef = useRef<HTMLDivElement | null>(null);
+  const [nativeExternalDragOverRemote, setNativeExternalDragOverRemote] = useState(false);
+
+  useEffect(() => {
+    if (!isTargetLive) {
+      setNativeExternalDragOverRemote(false);
+      return;
+    }
+    const onNativeTransferDrop = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          kind?: string;
+          paths?: string[];
+          clientX?: number;
+          clientY?: number;
+        }>
+      ).detail;
+      if (!detail) return;
+      const paneEl = remotePaneDomRef.current;
+      const rect = paneEl?.getBoundingClientRect();
+      const overRemotePane =
+        !rect ||
+        rect.width <= 0 ||
+        ((detail.clientX ?? 0) >= rect.left - 24 &&
+          (detail.clientX ?? 0) <= rect.right + 24 &&
+          (detail.clientY ?? 0) >= rect.top - 24 &&
+          (detail.clientY ?? 0) <= rect.bottom + 24);
+      if (detail.kind === "enter" || detail.kind === "over") {
+        setNativeExternalDragOverRemote(overRemotePane);
+      } else if (detail.kind === "leave" || detail.kind === "cancel") {
+        setNativeExternalDragOverRemote(false);
+      } else if (detail.kind === "drop" && Array.isArray(detail.paths) && detail.paths.length > 0) {
+        setNativeExternalDragOverRemote(false);
+        if (overRemotePane) {
+          void uploadLocalPathsToRemoteCurrentDir(detail.paths);
+        }
+      }
+    };
+    window.addEventListener("kuku:transfer-native-drop", onNativeTransferDrop);
+    return () => window.removeEventListener("kuku:transfer-native-drop", onNativeTransferDrop);
+  }, [isTargetLive, uploadLocalPathsToRemoteCurrentDir]);
+
   const selectedLocalFileCount = useMemo(
     () =>
-      localListing?.entries.filter((e) => !e.is_dir && localSelected.has(e.path)).length ?? 0,
+      localListing?.entries.filter((e) => localSelected.has(e.path)).length ?? 0,
     [localListing, localSelected]
   );
 
   const selectedRemoteFileCount = useMemo(
     () =>
-      remoteListing?.entries.filter((e) => !e.is_dir && remoteSelected.has(e.path)).length ?? 0,
+      remoteListing?.entries.filter((e) => remoteSelected.has(e.path)).length ?? 0,
     [remoteListing, remoteSelected]
   );
 
@@ -1356,11 +1516,18 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             onQuickUploadClick={
               isTargetLive ? () => quickUploadInputRef.current?.click() : undefined
             }
+            onDropPeerPaths={
+              isTargetLive
+                ? (remotePaths) => void downloadRemotePathsToLocalCurrentDir(remotePaths)
+                : undefined
+            }
           />
 
           <FileBrowserPane
             t={t}
             side="remote"
+            paneDomRef={remotePaneDomRef}
+            nativeExternalDragOver={nativeExternalDragOverRemote}
             title={
               activeTarget
                 ? `${t("drawer.fmRemoteTitle")} · ${activeTarget.name}`
@@ -1425,6 +1592,11 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             onTransferSelected={() => void handleReceiveSelectedFromRemote()}
             onDropUploadFiles={
               isTargetLive ? (files) => void handleDropUploadBatch(files) : undefined
+            }
+            onDropPeerPaths={
+              isTargetLive
+                ? (localPaths) => void uploadLocalPathsToRemoteCurrentDir(localPaths)
+                : undefined
             }
           />
 

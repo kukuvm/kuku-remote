@@ -61,6 +61,14 @@ pub struct ClipboardBundle {
     pub seq: u64,
 }
 
+/// Active file/folder drag bundle inspected on a controlled desktop host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActiveFileDragBundle {
+    pub active: bool,
+    pub files: Vec<ClipboardFileItem>,
+    pub seq: u64,
+}
+
 fn infer_clipboard_kind(text: &str, files: &[ClipboardFileItem]) -> String {
     if !files.is_empty() && !text.is_empty() {
         "mixed".to_owned()
@@ -4213,11 +4221,11 @@ impl KrpRemoteClient {
         }
     }
 
-    /// Queries supported OS display modes `(current, original, modes)` for `target_id`.
+    /// Queries supported OS display modes and HiDPI scaling snapshot for `target_id`.
     pub async fn list_display_modes(
         &self,
         target_id: &str,
-    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+    ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
         match self
             .call_rpc(
                 KrpRpcRequest::ListDisplayModes {
@@ -4231,19 +4239,29 @@ impl KrpRemoteClient {
                 current,
                 original,
                 modes,
+                current_hi_dpi,
+                supports_hi_dpi,
                 ..
-            } => Ok((current, original, modes)),
+            } => Ok(kuku_proto::DisplayModesSnapshot {
+                current,
+                original,
+                modes,
+                current_hi_dpi,
+                supports_hi_dpi,
+            }),
             KrpRpcMessage::Error { message, .. } => Err(message),
             other => Err(format!("unexpected display modes reply: {other:?}")),
         }
     }
 
-    /// Switches the controlled host's physical/virtual display resolution (`0, 0` = restore original).
+    /// Switches the controlled host's physical/virtual display resolution (`0, 0` = restore original)
+    /// and optional HiDPI scaling mode (`hi_dpi`).
     pub async fn set_display_resolution(
         &self,
         target_id: &str,
         width: u32,
         height: u32,
+        hi_dpi: Option<bool>,
     ) -> Result<String, String> {
         match self
             .call_rpc(
@@ -4251,6 +4269,7 @@ impl KrpRemoteClient {
                     target_id: target_id.to_owned(),
                     width,
                     height,
+                    hi_dpi,
                 },
                 10,
             )
@@ -4986,6 +5005,64 @@ impl KrpRemoteClient {
             KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
             KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
             other => Err(format!("unexpected StageClipboardFiles reply: {other:?}")),
+        }
+    }
+
+    pub async fn resolve_drop_target(
+        &self,
+        target_id: &str,
+        norm_x: u16,
+        norm_y: u16,
+    ) -> Result<kuku_proto::ResolvedDropTarget, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::ResolveDropTarget {
+                    target_id: target_id.to_owned(),
+                    norm_x,
+                    norm_y,
+                },
+                4,
+            )
+            .await?
+        {
+            KrpRpcMessage::DropTargetResolved {
+                target_kind,
+                target_dir,
+                display_label,
+                prefer_clipboard_paste,
+                ..
+            } => Ok(kuku_proto::ResolvedDropTarget {
+                target_kind,
+                target_dir,
+                display_label,
+                prefer_clipboard_paste,
+            }),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected ResolveDropTarget reply: {other:?}")),
+        }
+    }
+
+    pub async fn inspect_active_file_drag(
+        &self,
+        target_id: &str,
+    ) -> Result<ActiveFileDragBundle, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::InspectActiveFileDrag {
+                    target_id: target_id.to_owned(),
+                },
+                3,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActiveFileDragData {
+                active,
+                files,
+                seq,
+                ..
+            } => Ok(ActiveFileDragBundle { active, files, seq }),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected InspectActiveFileDrag reply: {other:?}")),
         }
     }
 

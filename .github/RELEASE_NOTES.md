@@ -1,30 +1,24 @@
-# KuKu Remote `v0.1.8.0078` (2026-12-12)
+# KuKu Remote `v0.1.8.0079` (2026-12-12)
 
-**Automatic On-Demand Windows Virtual Display Driver Fetch & Zero-Reboot Silent Setup, Fix Controlled Host Disconnect Auto-Reconnect Loop & iOS Screen-Share Black Screen / Background Suspension, Stage-Exit Connection & Mobile Auto-PiP Settings + Mobile FAB & Add Button Polish & 2 More Updates**  
-*Windows 无线副屏虚拟显示驱动按需全自动拉取与免重启静默安装、修复被控端点击断开后自动重连无法断开及 iOS 跨设备远控黑屏与后台休眠断连、退出远控连接保留与切后台画中画设置、移动端底部加号及添加按钮优化等 5 项更新*
-
-### 🐛 Bug Fixes
-- **`ios`**: Fix controlled hosts (especially iOS 14/15) being immediately reconnected after tapping Disconnect: add session_kick_notify instant wakeup and 80ms encrypted control-frame flush window, forward SessionKicked immediately on the controller control-event bus, and enforce a 5-second post-kick auto-reconnect cooldown (blocking background reconnect loops and legacy controller retries while allowing manual user clicks to reconnect in 0ms); also stop ReplayKit capture cleanly on iOS emergency stop
-- **`ios`**: Fix 360x640 black screen and background E2EE handshake timeouts when connecting to iOS controlled hosts: embed group.com.kukuvm.remote App Group entitlements into both the iOS app and KukuReplayKitBroadcast.appex, parse remapped App Groups from embedded.mobileprovision, add a zero-entitlement 127.0.0.1:17589 loopback broadcast bridge fallback for Free Apple ID sideloads, stop streaming the 360x640 dark standby buffer before real frames arrive, and run a MixWithOthers silent audio keep-alive while iOS hosting is enabled
-- **`ui`**: Fix top clipping of the centered '+' Remote Assist button on the mobile bottom tab bar by isolating swipe-row stacking contexts, and streamline the mobile toolbar 'Password Connect' button to '+ Add'
+**Add Windows Controller System Shortcut Passthrough (Win / Alt+Tab / Win+D / Alt+F4) & Stage Toggle, Bidirectional Desktop Mouse File Drag-and-Drop & Keyboard Shortcut File/Folder Copy-Paste & Add Live HiDPI Scaling Toggle in Session Controls & Smart Default Auto-HiDPI**  
+*支持 Windows 主控端系统组合快捷键（Win / Alt+Tab / Win+D / Alt+F4）焦点直通与开关控制、主控端与被控端双向鼠标拖放文件拷贝及快捷键文件/文件夹复制粘贴与连接控制面板新增实时 HiDPI 高清缩放开关并默认按系统智能开启*
 
 ### ✨ Improvements & Architecture
-- **`windows`**: Windows hosts now automatically detect native OS architecture (x64 / ARM64), download the official Authenticode-signed Virtual Display Driver (~190 KB) with pinned SHA-256 verification, and silently install and hotplug it via SetupAPI on first Wireless Second Display launch—injecting custom device-matched resolutions dynamically and cleanly unplugging virtual monitors when closed.
-- **`ui`**: Add 'Keep Connection After Exiting Remote View' (excluding mobile OS backgrounding) and 'Auto Picture-in-Picture on Mobile Background' settings in both General Settings and the mobile in-session More drawer
-- **`network`**: Upgraded multi-NIC physical socket pinning, OS kernel ARP neighbor unicast probing, and exact CIDR subnet broadcast scanning; isolated HTTP/TUN proxy exit IPs, added stateful LAN UDP hole-punching across Windows Firewall, and enforced strict LAN -> P2P -> Relay 3-tier routing; added real-time localized LAN Direct status, UDP dual-channel badges, and LAN address display in Connection Info
-- **`macos`**: Add native macOS Intel (x86_64 / darwin-x64) KuKu Remote client (.dmg), headless daemon (kuku-remote-agent-darwin-x64), CLI (kuku-darwin-x64), and self-hosted relay (kuku-relay-darwin-x86_64) builds; wire dedicated darwin-x64 Split-OTA CorePatch slots with pre-swap Mach-O CPU architecture verification, add automatic Intel vs Apple Silicon download detection on the portal, and lower minimum macOS requirement to 12.3 Monterey
+- **`windows`**: Add Windows controller WH_KEYBOARD_LL low-level keyboard hook for system shortcut passthrough: while a remote desktop window (windowed or fullscreen) is focused, automatically intercept Win, Alt+Tab, Alt+Shift+Tab, Win+D, Win+E, Win+R, Alt+Esc, Alt+F4, Ctrl+Shift+Esc, and PrintScreen and forward them directly to the remote host without triggering the local Start Menu or task switcher (auto-disarming with zero idle overhead when unfocused or editing local inputs), with live toggles in the stage toolbar and Settings
+- **`desktop`**: Add bidirectional desktop mouse file/folder drag-and-drop and keyboard shortcut (Ctrl+C / Cmd+C & Ctrl+V / Cmd+V) recursive file/folder copy-paste between controller and controlled host: drop local files or folders directly into the remote Desktop, Finder, or File Explorer folder under the cursor with non-clobbering collision safety; drag remote files or folders out to the local PC via the stage drop dock or window edge with native OS outbound drag handles; and drag items directly between Local and Remote panes in File Transfer
+- **`remote-display`**: Added live 'Enable HiDPI Scaling' toggle and '(HiDPI)' mode badges inside Desktop Stage Control Center, Viewport Scale menu, '+' Virtual Extended Display menu, and Mobile Control Center Display settings; enabled RustDesk-style automatic Retina/HiDPI adaptation by default (auto-upgrading macOS & virtual displays to 2x Retina modes, live CGVirtualDisplay setHiDPI updates, Windows per-monitor CCD DPI scaling with disconnect restoration, and aligning stream resolution cap to physical Retina backing pixels)
 
 ### 📋 中文更新说明
-- **[优化 · `windows`]** Windows 被控端首次开启无线副屏（虚拟扩展屏）时支持全自动按原生架构（x64 / ARM64）拉取官方数字签名虚拟显示驱动（~190 KB）、强校验 SHA-256 摘要并经 SetupAPI 免重启静默安装，无需手动寻找安装驱动；动态注入平板/设备匹配分辨率，并在关闭无线副屏后自动归零拔出避免残留虚拟屏幕。
-- **[修复 · `ios`]** 修复被控端（尤其是低版本 iOS 14/15）点击「断开」后主控端瞬间自动重连导致无法断开的问题：新增 session_kick_notify 即时唤醒与 80ms 加密控制帧排空窗口，打通主控端 SessionKicked 实时事件转发，并引入 5 秒被踢冷却门禁（自动拦截后台重连与旧版主控轮询，用户手动点击重连可 0ms 立即放行）；同时在 iOS 点击「关闭被控」时同步终止 ReplayKit 屏幕采集
-- **[修复 · `ios`]** 修复 iOS 26/27 等主控端连接 iOS 被控设备时出现 360x640 黑屏及切回桌面后无法连接（E2EE 握手超时）的问题：为 iOS 主程序与 KukuReplayKitBroadcast.appex 嵌入 group.com.kukuvm.remote App Group 权限签名并支持动态解析 embedded.mobileprovision 重映射组名，新增无 App Group 权限（个人免费证书侧载）下的 127.0.0.1:17589 本地回环传输兜底，剔除 iOS 未采集时的 360x640 深色占位帧误推，并在开启 iOS 被控待命期间启用 MixWithOthers 零音量静音音频保活防止系统挂起
-- **[优化 · `ui`]** 新增「退出远控界面后保持后台连接」（不影响移动端切入系统后台）与「移动端切后台自动开启画中画」两项设置，支持在通用设置页及移动端远控更多设置抽屉中实时切换
-- **[修复 · `ui`]** 修复移动端底部导航栏居中「+ 远程协助」圆形按钮顶部被列表行层叠上下文遮挡截断的问题，并将设备工具栏「密码连接」精简为「+ 添加」以释放搜索框空间
-- **[优化 · `network`]** 升级全物理网卡绑定、系统内核ARP邻居表单播探测与精确CIDR子网广播扫描；隔离HTTP/TUN代理出口IP污染并新增局域网双向UDP打洞穿透Windows防火墙，严格执行“局域网直连优先→P2P打洞→中继兜底”三级连接时序；在顶栏胶囊与“连接信息”面板实时识别并多语言展示局域网直连状态、UDP双通道与局域网地址
-- **[优化 · `macos`]** 新增 KuKu 远程 macOS Intel (x86_64 / darwin-x64) 原生客户端 (.dmg)、无头守护端 (kuku-remote-agent-darwin-x64)、命令行工具 (kuku-darwin-x64) 与自建中继 (kuku-relay-darwin-x86_64) 构建与发版支持；打通 darwin-x64 独立三轨热更槽位与 CorePatch 替换前 Mach-O 架构头防呆校验，官网下载页支持自动识别 Intel / Apple Silicon 芯片推荐对应安装包，并将最低系统兼容版本下探至 macOS 12.3 Monterey
+- **[优化 · `windows`]** 新增 Windows 主控端 WH_KEYBOARD_LL 低级键盘钩子系统组合快捷键直通：当聚焦远控画面（窗口化或全屏）时，自动拦截 Win、Alt+Tab、Alt+Shift+Tab、Win+D、Win+E、Win+R、Alt+Esc、Alt+F4、Ctrl+Shift+Esc、PrintScreen 等系统快捷键并直通发送至被控端（避免触发本机开始菜单或切出本机窗口，切出焦点或进入本地输入框时零延迟自动释放），同时在远控顶栏「鼠标与操控 -> 系统组合键直通」及设置页提供实时开关
+- **[优化 · `desktop`]** 新增主控端与被控端双向鼠标拖放文件/文件夹拷贝及快捷键（Ctrl+C / Cmd+C 与 Ctrl+V / Cmd+V）跨机文件与目录树复制粘贴：支持从主控端直接拖放文件或文件夹至被控端光标所在的桌面、访达（Finder）或资源管理器（Explorer）当前打开目录（自动防重名覆盖），支持从被控端直接鼠标拖出文件/文件夹至主控端（提供窗口边缘拖出、顶部接收坞及原生拖入本地任意窗口句柄），并升级双栏文件管理器左右面板直接鼠标互拖传输
+- **[优化 · `remote-display`]** 在桌面端远控控制中心「画面与画质」、顶栏「画面缩放比例」菜单、「+ 添加虚拟扩展屏幕」以及移动端控制中心「显示与画质」中新增实时「开启 HiDPI 高清缩放」开关与分辨率 (HiDPI) 标识；对标 RustDesk 默认按系统环境自动开启并切换 Retina 2x HiDPI（含连接 macOS / 虚拟扩展屏自动优选 2x Retina 像素模式、CGVirtualDisplay 在线热切换 setHiDPI、Windows 单显示器 CCD DPI 动态缩放与断连自动还原，并修复切换 HiDPI 分辨率时推流高度上限误按 1x 逻辑分辨率截断的问题）
 
 ### 📦 Official Build Artifacts & Verification
 
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.8.0078-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.8.0078.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.8.0078-x64.dmg`, `KuKu-Remote-macos-x64-0.1.8.0078.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.8.0079-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.8.0079-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
+- **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

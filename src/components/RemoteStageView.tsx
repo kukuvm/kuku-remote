@@ -149,6 +149,8 @@ interface RemoteStageViewProps {
   onDisconnectSession?: () => void;
   smartMacWinMap?: boolean;
   onToggleSmartMacWinMap?: () => void;
+  captureSystemShortcuts?: boolean;
+  onToggleCaptureSystemShortcuts?: () => void;
   stickyModifiers?: number;
   onToggleStickyModifier?: (bit: number) => void;
   onSetStickyModifiers?: (mask: number) => void;
@@ -212,14 +214,24 @@ interface RemoteStageViewProps {
   onStageDragOverChange?: (over: boolean) => void;
   stageTransferProgress?: {
     active: boolean;
+    direction?: "upload" | "download";
     doneCount: number;
     totalCount: number;
     transferredBytes: number;
     totalBytes: number;
     activeFileName: string;
+    stagedLocalPaths?: string[];
     error?: string | null;
   } | null;
   onDismissTransferProgress?: () => void;
+  activeRemoteFileDrag?: {
+    files: Array<{ name: string; remotePath: string; sizeBytes: number; isDir: boolean }>;
+    hovered: boolean;
+  } | null;
+  onRemoteDragDockHoverChange?: (hovered: boolean) => void;
+  onDropRemoteFilesToLocal?: () => void;
+  onStartNativeFileDrag?: (paths: string[]) => void;
+  onRevealLocalPath?: (path: string) => void;
   pendingApkDropPrompt?: {
     files: Array<{ localPath: string; fileName: string; sizeBytes: number }>;
     isWebFiles?: File[];
@@ -605,6 +617,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onDisconnectSession,
     smartMacWinMap = true,
     onToggleSmartMacWinMap,
+    captureSystemShortcuts = true,
+    onToggleCaptureSystemShortcuts,
     stickyModifiers = 0,
     onToggleStickyModifier,
     onSetStickyModifiers,
@@ -656,6 +670,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onStageDragOverChange,
     stageTransferProgress = null,
     onDismissTransferProgress,
+    activeRemoteFileDrag = null,
+    onRemoteDragDockHoverChange,
+    onDropRemoteFilesToLocal,
+    onStartNativeFileDrag,
+    onRevealLocalPath,
     pendingApkDropPrompt = null,
     onResolveApkDropPrompt,
     pendingRemoteClipboardBanner = null,
@@ -973,10 +992,82 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     return () => window.clearTimeout(id);
   }, [autoHideToolbar, mobileKeyboardOpen, mobileActionsOpen, toolbarAutoHidden]);
 
-  const activeDesktopSessionKey =
-    !isMobile && isDesktopTarget && activeHost && activeTarget
+  const activeDesktopTargetKey =
+    isDesktopTarget && activeHost && activeTarget
       ? `${activeHost.host_id}::${activeTarget.id}`
       : "";
+  const activeDesktopSessionKey = !isMobile ? activeDesktopTargetKey : "";
+  const [hiDpiOverrideMap, setHiDpiOverrideMap] = useState<Record<string, boolean>>({});
+  const autoHiDpiProbedRef = useRef<Set<string>>(new Set());
+  const activeHiDpiOverride = activeDesktopTargetKey
+    ? hiDpiOverrideMap[activeDesktopTargetKey]
+    : undefined;
+  const handleChangeHiDpiOverride = (enabled: boolean) => {
+    if (!activeDesktopTargetKey) return;
+    setHiDpiOverrideMap((prev) => ({ ...prev, [activeDesktopTargetKey]: enabled }));
+  };
+
+  // RustDesk-style automatic Retina HiDPI upgrade on connect:
+  // When connecting to a macOS display (or any virtual display) currently operating in `1x` Low-DPI
+  // where a matching `2x` Retina HiDPI mode exists at the exact same logical workspace resolution,
+  // engage `2x` Retina HiDPI automatically without disturbing window layout (restored on disconnect).
+  useEffect(() => {
+    if (
+      !activeDesktopTargetKey ||
+      !activeHost?.connected ||
+      !activeTarget ||
+      !isTargetRunning ||
+      activeHiDpiOverride === false
+    ) {
+      return;
+    }
+    const isVirtualTarget = Boolean(activeTarget.capabilities.desktop?.is_virtual);
+    if (!isMacTarget && !isVirtualTarget) {
+      return;
+    }
+    if (autoHiDpiProbedRef.current.has(activeDesktopTargetKey)) {
+      return;
+    }
+    autoHiDpiProbedRef.current.add(activeDesktopTargetKey);
+    const hostId = activeHost.host_id;
+    const targetId = activeTarget.id;
+    let cancelled = false;
+    void remoteApi
+      .listRemoteDisplayModes(hostId, targetId)
+      .then((info) => {
+        if (cancelled) return;
+        if (info.current_hi_dpi || info.supports_hi_dpi === false) {
+          return;
+        }
+        const [cw, ch] = info.current;
+        const sameResHasHiDpi = info.modes.some(
+          (m) => m.width === cw && m.height === ch && m.has_hi_dpi
+        );
+        if (sameResHasHiDpi || isVirtualTarget) {
+          return remoteApi
+            .setRemoteDisplayResolution(hostId, targetId, cw, ch, true)
+            .then(() => {
+              if (cancelled) return;
+              void remoteApi.refreshHostTargets(hostId).catch(() => {});
+              void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+            });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeDesktopTargetKey,
+    activeHost?.host_id,
+    activeHost?.connected,
+    activeTarget?.id,
+    activeTarget?.capabilities.desktop?.is_virtual,
+    isTargetRunning,
+    isMacTarget,
+    activeHiDpiOverride,
+  ]);
+
   const fitWindowResolution = Boolean(
     activeDesktopSessionKey && fitWindowMap[activeDesktopSessionKey]
   );
@@ -1057,8 +1148,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       }
       lastFitReqRef.current = { key: activeDesktopSessionKey, w: reqW, h: reqH };
 
+      const fitHiDpiPref =
+        activeHiDpiOverride !== undefined
+          ? activeHiDpiOverride
+          : isMacTarget
+          ? true
+          : null;
       void remoteApi
-        .setRemoteDisplayResolution(hostId, targetId, reqW, reqH)
+        .setRemoteDisplayResolution(hostId, targetId, reqW, reqH, fitHiDpiPref)
         .then(() => {
           if (cancelled) return;
           void remoteApi.refreshHostTargets(hostId).catch(() => {});
@@ -1109,6 +1206,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   }, [
     fitWindowResolution,
     activeDesktopSessionKey,
+    activeHiDpiOverride,
     activeHost?.host_id,
     activeHost?.connected,
     activeTarget?.id,
@@ -1438,6 +1536,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleViewOnlyMode={onToggleViewOnlyMode}
           smartMacWinMap={smartMacWinMap}
           onToggleSmartMacWinMap={onToggleSmartMacWinMap}
+          captureSystemShortcuts={captureSystemShortcuts}
+          onToggleCaptureSystemShortcuts={onToggleCaptureSystemShortcuts}
           cssRotated90={cssRotated90}
           onToggleRotateScreen={onToggleRotateScreen}
           viewport={viewport}
@@ -1470,6 +1570,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleLockHostOnExit={onToggleLockHostOnExit}
           fitWindowResolution={fitWindowResolution}
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
+          hiDpiOverride={activeHiDpiOverride}
+          onChangeHiDpiOverride={handleChangeHiDpiOverride}
           hostCursorHidden={hostCursorHidden}
           onToggleHostCursorHidden={onToggleHostCursorHidden}
           onTrackVirtualDisplay={onTrackVirtualDisplay}
@@ -2761,22 +2863,59 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   </div>
                 )}
 
-                {/* Frosted Stage File Drop Zone Overlay */}
+                {/* Non-Occluding Stage File Drop Border & Top Pill */}
                 {stageDragOver && activeHost?.connected && (
                   <div className="kr-stage-drop-overlay" aria-live="polite">
                     <div className="kr-stage-drop-card">
-                      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#67e8f9" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                         <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                         <polyline points="17 8 12 3 7 8" />
                         <line x1="12" y1="3" x2="12" y2="15" />
                       </svg>
-                      <div className="kr-stage-drop-title">
-                        {t("stage.dropFilesTitle", { host: activeHost.host_name })}
+                      <div>
+                        <div className="kr-stage-drop-title">
+                          {t("stage.dropFilesTitle", { host: activeHost.host_name })}
+                        </div>
+                        <div className="kr-stage-drop-sub">
+                          {isDesktopTarget
+                            ? t("stage.dropFilesDesktopSub")
+                            : t("stage.dropFilesAndroidSub")}
+                        </div>
                       </div>
-                      <div className="kr-stage-drop-sub">
-                        {isDesktopTarget
-                          ? t("stage.dropFilesDesktopSub")
-                          : t("stage.dropFilesAndroidSub")}
+                    </div>
+                  </div>
+                )}
+
+                {/* Remote -> Local Mouse File Drag-Out Drop Dock */}
+                {activeRemoteFileDrag && activeRemoteFileDrag.files.length > 0 && activeHost?.connected && (
+                  <div
+                    className={`kr-stage-remote-dragout-dock kr-kuku-floating-ctl ${
+                      activeRemoteFileDrag.hovered ? "hovered" : ""
+                    }`}
+                    onPointerEnter={() => onRemoteDragDockHoverChange?.(true)}
+                    onPointerLeave={() => onRemoteDragDockHoverChange?.(false)}
+                    onPointerUp={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onDropRemoteFilesToLocal?.();
+                    }}
+                  >
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="kr-stage-drop-title">
+                        {t("stage.remoteDragOutZoneTitle")}
+                      </div>
+                      <div className="kr-stage-drop-sub" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {t("stage.remoteDragOutZoneSub", {
+                          summary:
+                            activeRemoteFileDrag.files.length === 1
+                              ? activeRemoteFileDrag.files[0].name
+                              : `${activeRemoteFileDrag.files[0].name} (+${activeRemoteFileDrag.files.length - 1})`,
+                        })}
                       </div>
                     </div>
                   </div>
@@ -2788,7 +2927,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     className="kr-stage-transfer-pill kr-kuku-floating-ctl"
                     onPointerDown={(e) => e.stopPropagation()}
                     onClick={() => {
-                      if (!stageTransferProgress.active) {
+                      if (
+                        !stageTransferProgress.active &&
+                        !(stageTransferProgress.stagedLocalPaths?.length)
+                      ) {
                         onDismissTransferProgress?.();
                       }
                     }}
@@ -2798,31 +2940,41 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         {stageTransferProgress.error
                           ? stageTransferProgress.error
                           : stageTransferProgress.active
-                          ? t("stage.sendingFilesProgress", {
-                              done: stageTransferProgress.doneCount,
-                              total: stageTransferProgress.totalCount,
-                              pct:
-                                stageTransferProgress.totalBytes > 0
-                                  ? Math.min(
-                                      100,
-                                      Math.round(
-                                        (stageTransferProgress.transferredBytes /
-                                          stageTransferProgress.totalBytes) *
-                                          100
+                          ? t(
+                              stageTransferProgress.direction === "download"
+                                ? "stage.receivingFilesProgress"
+                                : "stage.sendingFilesProgress",
+                              {
+                                done: stageTransferProgress.doneCount,
+                                total: stageTransferProgress.totalCount,
+                                pct:
+                                  stageTransferProgress.totalBytes > 0
+                                    ? Math.min(
+                                        100,
+                                        Math.round(
+                                          (stageTransferProgress.transferredBytes /
+                                            stageTransferProgress.totalBytes) *
+                                            100
+                                        )
                                       )
-                                    )
-                                  : Math.min(
-                                      100,
-                                      Math.round(
-                                        (stageTransferProgress.doneCount /
-                                          Math.max(1, stageTransferProgress.totalCount)) *
-                                          100
-                                      )
-                                    ),
-                            })
-                          : t("stage.sendingFilesDone", {
-                              total: stageTransferProgress.totalCount,
-                            })}
+                                    : Math.min(
+                                        100,
+                                        Math.round(
+                                          (stageTransferProgress.doneCount /
+                                            Math.max(1, stageTransferProgress.totalCount)) *
+                                            100
+                                        )
+                                      ),
+                              }
+                            )
+                          : t(
+                              stageTransferProgress.direction === "download"
+                                ? "stage.receivingFilesDone"
+                                : "stage.sendingFilesDone",
+                              {
+                                total: stageTransferProgress.totalCount,
+                              }
+                            )}
                       </span>
                       {!stageTransferProgress.active && (
                         <button
@@ -2843,6 +2995,40 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         {stageTransferProgress.activeFileName}
                       </div>
                     )}
+                    {!stageTransferProgress.active &&
+                      !stageTransferProgress.error &&
+                      stageTransferProgress.stagedLocalPaths &&
+                      stageTransferProgress.stagedLocalPaths.length > 0 && (
+                        <div className="kr-stage-transfer-actions">
+                          {onStartNativeFileDrag && (
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              className="kr-stage-drag-chip"
+                              onPointerDown={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onStartNativeFileDrag(stageTransferProgress.stagedLocalPaths!);
+                              }}
+                            >
+                              ⇄ {t("stage.dragOutToLocalHandle")}
+                            </span>
+                          )}
+                          {onRevealLocalPath && (
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ height: 25, minHeight: 25, fontSize: 11, padding: "0 8px" }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRevealLocalPath(stageTransferProgress.stagedLocalPaths![0]);
+                              }}
+                            >
+                              {t("stage.revealInFolderBtn")}
+                            </button>
+                          )}
+                        </div>
+                      )}
                   </div>
                 )}
 
@@ -3688,6 +3874,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onPasteLocalBundleToRemote={onPasteLocalBundleToRemote}
                     hostCursorHidden={hostCursorHidden}
                     onToggleHostCursorHidden={onToggleHostCursorHidden}
+                    hiDpiOverride={activeHiDpiOverride}
+                    onChangeHiDpiOverride={handleChangeHiDpiOverride}
                     onTrackVirtualDisplay={onTrackVirtualDisplay}
                     onUntrackVirtualDisplay={onUntrackVirtualDisplay}
                     onSendKeyCombo={onSendKeyCombo}

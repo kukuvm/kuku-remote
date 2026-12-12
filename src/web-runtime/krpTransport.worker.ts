@@ -1692,6 +1692,7 @@ async function dispatchWorkerRpc(
             target_id: String(params.targetId ?? ""),
             width: Number(params.width ?? 0),
             height: Number(params.height ?? 0),
+            ...(typeof params.hiDpi === "boolean" ? { hi_dpi: params.hiDpi } : {}),
           },
         },
         (ev) => ev === "action_ok" || ev === "targets_snapshot"
@@ -1713,7 +1714,7 @@ async function dispatchWorkerRpc(
             width: Number(params.width ?? 1920),
             height: Number(params.height ?? 1080),
             refresh_rate: Number(params.refreshRate ?? 60),
-            hi_dpi: Boolean(params.hiDpi),
+            hi_dpi: params.hiDpi !== undefined ? Boolean(params.hiDpi) : true,
             ...(params.name ? { name: String(params.name) } : {}),
           },
         },

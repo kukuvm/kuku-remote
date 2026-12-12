@@ -3027,7 +3027,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn list_display_modes(
         &self,
         target_id: &str,
-    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+    ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
         if self.is_desktop_host() {
             let mon = self
                 .resolve_desktop_monitor(target_id)
@@ -3040,15 +3040,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             .find(|t| t.id == target_id)
             .map(|t| t.resolution)
             .unwrap_or((1080, 2400));
-        Ok((
-            cur,
-            cur,
-            vec![kuku_proto::DisplayResolutionOption {
+        Ok(kuku_proto::DisplayModesSnapshot {
+            current: cur,
+            original: cur,
+            modes: vec![kuku_proto::DisplayResolutionOption {
                 width: cur.0,
                 height: cur.1,
                 is_native: true,
+                has_hi_dpi: false,
+                has_lo_dpi: true,
             }],
-        ))
+            current_hi_dpi: false,
+            supports_hi_dpi: false,
+        })
     }
 
     fn set_display_resolution(
@@ -3056,14 +3060,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         target_id: &str,
         width: u32,
         height: u32,
-    ) -> Result<(u32, u32), String> {
+        hi_dpi: Option<bool>,
+    ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
         if !self.is_desktop_host() {
             return Err("移动端被控设备不支持修改物理屏幕分辨率，请使用画质档位调节清晰度".into());
         }
         let mon = self
             .resolve_desktop_monitor(target_id)
             .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
-        let applied = desktop_host::set_monitor_display_resolution(&mon, width, height)?;
+        let applied = desktop_host::set_monitor_display_resolution(&mon, width, height, hi_dpi)?;
         // Force fresh capture pipeline re-sync at the newly applied resolution
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -3966,6 +3971,82 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         desktop_host::write_local_clipboard_files(&local_paths)?;
         Ok(())
+    }
+
+    fn resolve_drop_target(
+        &self,
+        target_id: &str,
+        norm_x: u16,
+        norm_y: u16,
+    ) -> Result<kuku_proto::ResolvedDropTarget, String> {
+        if self.is_shield_paused() {
+            return Err("agent_shield_paused".into());
+        }
+        if !self.is_desktop_host() {
+            return Ok(kuku_proto::ResolvedDropTarget {
+                target_kind: "fallback".into(),
+                target_dir: None,
+                display_label: String::new(),
+                prefer_clipboard_paste: false,
+            });
+        }
+        let Some(mon) = self.resolve_desktop_monitor(target_id) else {
+            return Ok(kuku_proto::ResolvedDropTarget {
+                target_kind: "fallback".into(),
+                target_dir: None,
+                display_label: String::new(),
+                prefer_clipboard_paste: false,
+            });
+        };
+        let hint = desktop_host::resolve_drop_target_at(&mon, norm_x, norm_y);
+        if let Some(ref raw_dir) = hint.target_dir
+            && let Ok((fs_path, display_dir, _)) = self.resolve_agent_file_path(Some(raw_dir))
+            && fs_path.is_dir()
+        {
+            return Ok(kuku_proto::ResolvedDropTarget {
+                target_kind: hint.target_kind,
+                target_dir: Some(display_dir),
+                display_label: hint.display_label,
+                prefer_clipboard_paste: hint.prefer_clipboard_paste,
+            });
+        }
+        Ok(kuku_proto::ResolvedDropTarget {
+            target_kind: hint.target_kind,
+            target_dir: None,
+            display_label: hint.display_label,
+            prefer_clipboard_paste: hint.prefer_clipboard_paste,
+        })
+    }
+
+    fn inspect_active_file_drag(
+        &self,
+        _target_id: &str,
+    ) -> Option<(Vec<kuku_proto::ClipboardFileItem>, u64)> {
+        if self.is_shield_paused() || !self.is_desktop_host() {
+            return None;
+        }
+        let bundle = desktop_host::inspect_active_file_drag();
+        if bundle.kind != "files" || bundle.files.is_empty() {
+            return None;
+        }
+        let mut items = Vec::with_capacity(bundle.files.len());
+        for f in bundle.files {
+            if let Ok((_fs_path, display_path, _)) =
+                self.resolve_agent_file_path(Some(&f.local_path))
+            {
+                items.push(kuku_proto::ClipboardFileItem {
+                    name: f.name,
+                    remote_path: display_path,
+                    size_bytes: f.size_bytes,
+                    is_dir: f.is_dir,
+                });
+            }
+        }
+        if items.is_empty() {
+            None
+        } else {
+            Some((items, bundle.seq))
+        }
     }
 
     fn latest_frame_seq(&self, target_id: &str) -> Option<u32> {

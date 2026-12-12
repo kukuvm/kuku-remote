@@ -133,13 +133,19 @@ export function buildEligibleSecondDisplayHosts(
   return out;
 }
 
-export function computeMatchedSecondDisplayResolution(): {
+export function shouldAutoEnableHiDpi(isMacHost = false): boolean {
+  if (isMacHost) return true;
+  if (typeof window === "undefined") return true;
+  return (window.devicePixelRatio || 1) >= 1.25;
+}
+
+export function computeMatchedSecondDisplayResolution(isMacHost = false): {
   width: number;
   height: number;
   hiDpi: boolean;
 } {
   if (typeof window === "undefined" || !window.screen) {
-    return { width: 1920, height: 1080, hiDpi: false };
+    return { width: 1920, height: 1080, hiDpi: shouldAutoEnableHiDpi(isMacHost) };
   }
   const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
   const rawW = Math.max(window.screen.width || 1280, window.screen.height || 720) * dpr;
@@ -153,7 +159,7 @@ export function computeMatchedSecondDisplayResolution(): {
   }
   const evenW = Math.max(1280, Math.min(2560, Math.round(w / 2) * 2));
   const evenH = Math.max(720, Math.min(1600, Math.round(h / 2) * 2));
-  return { width: evenW, height: evenH, hiDpi: dpr >= 1.5 };
+  return { width: evenW, height: evenH, hiDpi: shouldAutoEnableHiDpi(isMacHost) };
 }
 
 export interface WirelessSecondDisplayLaunchParams {
@@ -185,6 +191,7 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
   const [presetKey, setPresetKey] = useState<"match" | "1080p" | "1440p">("match");
   const [refreshRate, setRefreshRate] = useState<60 | 120>(60);
   const [hiDpi, setHiDpi] = useState<boolean>(matched.hiDpi);
+  const [hiDpiTouched, setHiDpiTouched] = useState<boolean>(false);
   const [touchMode, setTouchMode] = useState<DesktopTouchMode>(isMobile ? "touch" : "trackpad");
   const [hidePhysicalCursor, setHidePhysicalCursor] = useState<boolean>(false);
 
@@ -196,6 +203,15 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
       setSelectedHostId(options[0]?.id ?? "");
     }
   }, [open, initialHostId, options, selectedHostId]);
+
+  useEffect(() => {
+    if (!open || hiDpiTouched) return;
+    const opt = options.find((o) => o.id === selectedHostId) ?? options[0] ?? null;
+    const isMacOpt = Boolean(
+      opt && /mac|darwin/i.test(opt.osPlatform)
+    );
+    setHiDpi(shouldAutoEnableHiDpi(isMacOpt));
+  }, [open, hiDpiTouched, options, selectedHostId]);
 
   if (!open) return null;
 
@@ -451,7 +467,10 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
                 <input
                   type="checkbox"
                   checked={hiDpi}
-                  onChange={(e) => setHiDpi(e.target.checked)}
+                  onChange={(e) => {
+                    setHiDpiTouched(true);
+                    setHiDpi(e.target.checked);
+                  }}
                   style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
                 />
               </label>

@@ -27,6 +27,7 @@ import type {
   PrivateCloudStatusView,
   RelayLinkMode,
   PublicChangelogEntry,
+  RemoteActiveDragBundle,
   RemoteAppEntry,
   RemoteAppLaunchUri,
   RemoteClipboardBundle,
@@ -37,6 +38,7 @@ import type {
   RemoteSessionLiveMeta,
   RemoteShortcutRequest,
   RemoteTargetSummary,
+  ResolvedRemoteDropTarget,
   SavedHostBookmark,
   SelfHostedRelayNode,
   StreamQualityPreset,
@@ -583,6 +585,17 @@ export const remoteApi = {
       .catch(() => false);
   },
 
+  setNativeSystemKeyCapture(enabled: boolean): Promise<boolean> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("set_native_system_key_capture", {
+      enabled,
+    })
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
+  },
+
   setRemoteCursorCapture(
     hostId: string,
     targetId: string,
@@ -1074,7 +1087,7 @@ export const remoteApi = {
     width: number,
     height: number,
     refreshRate = 60,
-    hiDpi = false,
+    hiDpi = true,
     name?: string | null
   ): Promise<RemoteTargetSummary[]> {
     return invoke<RemoteTargetSummary[]>("create_remote_virtual_display", {
@@ -1368,13 +1381,15 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     width: number,
-    height: number
+    height: number,
+    hiDpi?: boolean | null
   ): Promise<string> {
     return invoke<string>("set_remote_display_resolution", {
       hostId,
       targetId,
       width: Math.max(0, Math.round(width)),
       height: Math.max(0, Math.round(height)),
+      hiDpi: hiDpi ?? null,
     });
   },
 
@@ -2110,6 +2125,8 @@ export const remoteApi = {
         fileName?: string;
         size_bytes?: number;
         sizeBytes?: number;
+        is_dir?: boolean;
+        isDir?: boolean;
       }>
     >("expand_local_drop_paths", { paths: clean });
     if (!Array.isArray(raw)) return [];
@@ -2120,12 +2137,13 @@ export const remoteApi = {
         const fileName = String(item.fileName ?? item.file_name ?? fallbackName);
         const relativePath = String(item.relativePath ?? item.relative_path ?? fileName);
         const sizeBytes = Number(item.sizeBytes ?? item.size_bytes ?? 0) || 0;
-        return { localPath, relativePath, fileName, sizeBytes };
+        const isDir = Boolean(item.isDir ?? item.is_dir);
+        return { localPath, relativePath, fileName, sizeBytes, isDir };
       })
       .filter((item) => Boolean(item.localPath));
   },
 
-  async readLocalClipboardBundle(): Promise<LocalClipboardBundle> {
+  async readLocalClipboardBundle(suppressEcho = false): Promise<LocalClipboardBundle> {
     if (!hasNativeRuntime()) {
       let text = "";
       try {
@@ -2150,7 +2168,7 @@ export const remoteApi = {
         isDir?: boolean;
       }>;
       seq?: number;
-    }>("read_local_clipboard_bundle");
+    }>("read_local_clipboard_bundle", { suppressEcho });
     const files = Array.isArray(raw?.files)
       ? raw.files
           .map((f) => ({
@@ -2268,6 +2286,150 @@ export const remoteApi = {
       totalBytes: Number(raw?.totalBytes ?? raw?.total_bytes ?? 0) || 0,
       seq: Number(raw?.seq ?? 0) || 0,
     };
+  },
+
+  async resolveRemoteDropTarget(
+    targetId: string | undefined,
+    normX: number,
+    normY: number
+  ): Promise<ResolvedRemoteDropTarget> {
+    if (!hasNativeRuntime()) {
+      return {
+        targetKind: "fallback",
+        targetDir: null,
+        displayLabel: "",
+        preferClipboardPaste: false,
+      };
+    }
+    try {
+      const raw = await invoke<{
+        target_kind?: string;
+        targetKind?: string;
+        target_dir?: string | null;
+        targetDir?: string | null;
+        display_label?: string;
+        displayLabel?: string;
+        prefer_clipboard_paste?: boolean;
+        preferClipboardPaste?: boolean;
+      }>("resolve_remote_drop_target", {
+        targetId: targetId ?? null,
+        normX: Math.max(0, Math.min(65535, Math.round(normX))),
+        normY: Math.max(0, Math.min(65535, Math.round(normY))),
+      });
+      const dir = raw?.targetDir ?? raw?.target_dir ?? null;
+      return {
+        targetKind: String(raw?.targetKind ?? raw?.target_kind ?? "fallback"),
+        targetDir: typeof dir === "string" && dir.trim() ? dir.trim() : null,
+        displayLabel: String(raw?.displayLabel ?? raw?.display_label ?? ""),
+        preferClipboardPaste: Boolean(raw?.preferClipboardPaste ?? raw?.prefer_clipboard_paste),
+      };
+    } catch {
+      return {
+        targetKind: "fallback",
+        targetDir: null,
+        displayLabel: "",
+        preferClipboardPaste: false,
+      };
+    }
+  },
+
+  async inspectRemoteActiveDrag(targetId?: string): Promise<RemoteActiveDragBundle> {
+    if (!hasNativeRuntime()) {
+      return { active: false, files: [], seq: 0 };
+    }
+    try {
+      const raw = await invoke<{
+        active?: boolean;
+        seq?: number;
+        files?: Array<{
+          name?: string;
+          remote_path?: string;
+          remotePath?: string;
+          size_bytes?: number;
+          sizeBytes?: number;
+          is_dir?: boolean;
+          isDir?: boolean;
+        }>;
+      }>("inspect_remote_active_drag", { targetId: targetId ?? null });
+      const files = Array.isArray(raw?.files)
+        ? raw.files
+            .map((f) => ({
+              name: String(f.name ?? ""),
+              remotePath: String(f.remotePath ?? f.remote_path ?? ""),
+              sizeBytes: Number(f.sizeBytes ?? f.size_bytes ?? 0) || 0,
+              isDir: Boolean(f.isDir ?? f.is_dir),
+            }))
+            .filter((f) => Boolean(f.remotePath))
+        : [];
+      return {
+        active: Boolean(raw?.active) && files.length > 0,
+        files,
+        seq: Number(raw?.seq ?? 0) || 0,
+      };
+    } catch {
+      return { active: false, files: [], seq: 0 };
+    }
+  },
+
+  async pullRemoteDragFilesToLocal(
+    targetId: string | undefined,
+    remotePaths: string[],
+    localDir?: string
+  ): Promise<RemoteClipboardSyncedFiles> {
+    if (!hasNativeRuntime() || remotePaths.length === 0) {
+      return { stagedPaths: [], totalBytes: 0, seq: 0 };
+    }
+    try {
+      const raw = await invoke<{
+        staged_paths?: string[];
+        stagedPaths?: string[];
+        total_bytes?: number;
+        totalBytes?: number;
+        seq?: number;
+      }>("pull_remote_drag_files_to_local", {
+        targetId: targetId ?? null,
+        remotePaths,
+        localDir: localDir ?? null,
+      });
+      const stagedPaths = Array.isArray(raw?.stagedPaths)
+        ? raw.stagedPaths
+        : Array.isArray(raw?.staged_paths)
+        ? raw.staged_paths
+        : [];
+      return {
+        stagedPaths,
+        totalBytes: Number(raw?.totalBytes ?? raw?.total_bytes ?? 0) || 0,
+        seq: Number(raw?.seq ?? 0) || 0,
+      };
+    } catch (err) {
+      const msg = String(err ?? "");
+      if (msg.includes("not found") || msg.includes("unknown")) {
+        return remoteApi.syncRemoteClipboardFilesToLocal(targetId, remotePaths);
+      }
+      throw err;
+    }
+  },
+
+  async startNativeFileDrag(localPaths: string[]): Promise<boolean> {
+    if (!hasNativeRuntime() || localPaths.length === 0) {
+      return false;
+    }
+    try {
+      return Boolean(await invoke<boolean>("start_native_file_drag", { localPaths }));
+    } catch {
+      return false;
+    }
+  },
+
+  async revealLocalPathInFolder(localPath: string): Promise<void> {
+    if (!hasNativeRuntime() || !localPath.trim()) {
+      return;
+    }
+    try {
+      await invoke("reveal_local_path_in_folder", { localPath: localPath.trim() });
+    } catch {
+      // ignore on unsupported shells
+    }
   },
 };
 

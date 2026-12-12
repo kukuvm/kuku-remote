@@ -263,6 +263,20 @@ export interface LocalDropExpandedFile {
   relativePath: string;
   fileName: string;
   sizeBytes: number;
+  isDir?: boolean;
+}
+
+export interface ResolvedRemoteDropTarget {
+  targetKind: string;
+  targetDir: string | null;
+  displayLabel: string;
+  preferClipboardPaste: boolean;
+}
+
+export interface RemoteActiveDragBundle {
+  active: boolean;
+  files: RemoteClipboardFileItem[];
+  seq: number;
 }
 
 export interface LocalClipboardFileItem {
@@ -533,6 +547,8 @@ export interface DisplayResolutionOption {
   width: number;
   height: number;
   is_native?: boolean;
+  has_hi_dpi?: boolean;
+  has_lo_dpi?: boolean;
 }
 
 export interface RemoteDisplayModesView {
@@ -540,6 +556,8 @@ export interface RemoteDisplayModesView {
   current: [number, number];
   original: [number, number];
   modes: DisplayResolutionOption[];
+  current_hi_dpi?: boolean;
+  supports_hi_dpi?: boolean;
 }
 
 export interface TouchSlotCommand {

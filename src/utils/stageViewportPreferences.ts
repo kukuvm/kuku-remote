@@ -14,6 +14,8 @@ export interface StageShortcutPreferences {
   keepConnectionOnStageExit: boolean;
   /** Automatically enter OS-level Picture-in-Picture when backgrounding the mobile app during a remote session. */
   mobileAutoPipOnBackground: boolean;
+  /** Intercept OS-level shortcuts (`Win`, `Alt+Tab`, `Win+D`, `Alt+F4`, `Ctrl+Shift+Esc`) while the remote desktop window is focused. */
+  captureSystemShortcuts: boolean;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -29,6 +31,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   showMinimapOnOverflow: true,
   keepConnectionOnStageExit: true,
   mobileAutoPipOnBackground: true,
+  captureSystemShortcuts: true,
 };
 
 function clampInterval(ms: unknown, fallback: number): number {
@@ -71,6 +74,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileAutoPipOnBackground === "boolean"
         ? parsed.mobileAutoPipOnBackground
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoPipOnBackground,
+    captureSystemShortcuts:
+      typeof parsed.captureSystemShortcuts === "boolean"
+        ? parsed.captureSystemShortcuts
+        : DEFAULT_STAGE_SHORTCUT_PREFS.captureSystemShortcuts,
   };
 }
 

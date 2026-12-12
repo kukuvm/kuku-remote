@@ -108,9 +108,9 @@ const DI_NORMAL: u32 = 0x0003;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 #[allow(clippy::upper_case_acronyms)]
-struct POINT {
-    x: i32,
-    y: i32,
+pub(crate) struct POINT {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
 }
 
 #[repr(C)]
@@ -310,6 +310,21 @@ unsafe extern "system" {
         mode_info_array: *const c_void,
         flags: u32,
     ) -> i32;
+    fn GetDisplayConfigBufferSizes(
+        flags: u32,
+        num_path_array_elements: *mut u32,
+        num_mode_info_array_elements: *mut u32,
+    ) -> i32;
+    fn QueryDisplayConfig(
+        flags: u32,
+        num_path_array_elements: *mut u32,
+        path_array: *mut c_void,
+        num_mode_info_array_elements: *mut u32,
+        mode_info_array: *mut c_void,
+        current_topology_id: *mut c_void,
+    ) -> i32;
+    fn DisplayConfigGetDeviceInfo(request_packet: *mut c_void) -> i32;
+    fn DisplayConfigSetDeviceInfo(set_packet: *const c_void) -> i32;
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
     fn CreateWindowExW(
         dw_ex_style: u32,
@@ -415,6 +430,10 @@ unsafe extern "system" {
         flags: u32,
     ) -> *mut c_void;
     fn UnregisterPowerSettingNotification(handle: *mut c_void) -> i32;
+    fn WindowFromPoint(point: POINT) -> *mut c_void;
+    fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
+    fn GetCursorPos(lp_point: *mut POINT) -> i32;
+    fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
 }
 
 type WinEventProc = unsafe extern "system" fn(
@@ -561,7 +580,55 @@ unsafe extern "system" {
         lpsz_file: *mut u16,
         cch: u32,
     ) -> u32;
+    fn SHGetKnownFolderPath(
+        rfid: *const windows::core::GUID,
+        dw_flags: u32,
+        h_token: *mut c_void,
+        ppsz_path: *mut *mut u16,
+    ) -> i32;
+    fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    fn SHParseDisplayName(
+        psz_name: *const u16,
+        pbc: *mut c_void,
+        ppidl: *mut *mut c_void,
+        sfgao_in: u32,
+        psfgao_out: *mut u32,
+    ) -> i32;
+    fn SHCreateDataObject(
+        pidl_folder: *const c_void,
+        cidl: u32,
+        apidl: *const *const c_void,
+        pdt_inner: *mut c_void,
+        riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+    fn SHDoDragDrop(
+        hwnd: *mut c_void,
+        pdata: *mut c_void,
+        pdsrc: *mut c_void,
+        dw_effect: u32,
+        pdw_effect: *mut u32,
+    ) -> i32;
+    fn ILFree(pidl: *mut c_void);
 }
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoCreateInstance(
+        rclsid: *const windows::core::GUID,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: u32,
+        riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+    fn CoUninitialize();
+    fn ReleaseStgMedium(pmedium: *mut WinStgMedium);
+}
+
+static WIN_DRAG_LEFT_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_DRAG_DOWN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static WIN_DRAG_DOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 static WIN_CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
 static WIN_LAST_INPUT_AT_MS: std::sync::atomic::AtomicU64 =
@@ -3532,7 +3599,7 @@ fn create_virtual_display_internal(
     width: u32,
     height: u32,
     refresh_rate: u32,
-    _hi_dpi: bool,
+    hi_dpi: bool,
     _name: Option<&str>,
     allow_auto_install: bool,
 ) -> Result<String, String> {
@@ -3631,6 +3698,15 @@ fn create_virtual_display_internal(
                     .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
                 if let Ok(mut g) = set.lock() {
                     g.insert(dev_name.clone());
+                }
+                if hi_dpi {
+                    let _ = apply_windows_monitor_hidpi_scale(
+                        &dev_name,
+                        target_w,
+                        target_h,
+                        true,
+                        false,
+                    );
                 }
                 WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
                 reset_win_capture_caches();
@@ -4017,22 +4093,298 @@ fn resolve_win_monitor_device(monitor: &DesktopMonitorInfo) -> Option<([u16; 32]
     None
 }
 
-#[allow(clippy::type_complexity)]
+const WIN_CCD_DPI_PERCENT_STEPS: [u32; 12] =
+    [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdPathSourceInfo {
+    adapter_low: u32,
+    adapter_high: i32,
+    id: u32,
+    mode_info_idx: u32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdPathTargetInfo {
+    adapter_low: u32,
+    adapter_high: i32,
+    id: u32,
+    mode_info_idx: u32,
+    output_technology: u32,
+    rotation: u32,
+    scaling: u32,
+    refresh_num: u32,
+    refresh_den: u32,
+    scan_line_ordering: u32,
+    target_available: i32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdPathInfo {
+    source_info: WinCcdPathSourceInfo,
+    target_info: WinCcdPathTargetInfo,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdModeInfo {
+    info_type: u32,
+    id: u32,
+    adapter_low: u32,
+    adapter_high: i32,
+    payload: [u64; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdDeviceInfoHeader {
+    info_type: i32,
+    size: u32,
+    adapter_low: u32,
+    adapter_high: i32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinCcdSourceDeviceName {
+    header: WinCcdDeviceInfoHeader,
+    view_gdi_device_name: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdDpiScaleGet {
+    header: WinCcdDeviceInfoHeader,
+    min_scale_rel: i32,
+    cur_scale_rel: i32,
+    max_scale_rel: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdDpiScaleSet {
+    header: WinCcdDeviceInfoHeader,
+    scale_rel: i32,
+}
+
+struct WinCcdMonitorDpiInfo {
+    cur_percent: u32,
+    min_rel: i32,
+    cur_rel: i32,
+    max_rel: i32,
+    adapter_low: u32,
+    adapter_high: i32,
+    source_id: u32,
+}
+
+static WIN_SAVED_DPI_SCALES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, i32>>,
+> = std::sync::OnceLock::new();
+
+fn query_windows_monitor_dpi_scale(dev_key: &str) -> Option<WinCcdMonitorDpiInfo> {
+    const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: i32 = 1;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
+
+    unsafe {
+        let mut num_paths = 0u32;
+        let mut num_modes = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) != 0
+            || num_paths == 0
+        {
+            return None;
+        }
+        let mut paths = vec![WinCcdPathInfo::default(); num_paths as usize];
+        let mut modes = vec![WinCcdModeInfo::default(); num_modes as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut num_paths,
+            paths.as_mut_ptr().cast(),
+            &mut num_modes,
+            modes.as_mut_ptr().cast(),
+            ptr::null_mut(),
+        ) != 0
+        {
+            return None;
+        }
+        paths.truncate(num_paths as usize);
+        for p in &paths {
+            let mut src_name = WinCcdSourceDeviceName {
+                header: WinCcdDeviceInfoHeader {
+                    info_type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<WinCcdSourceDeviceName>() as u32,
+                    adapter_low: p.source_info.adapter_low,
+                    adapter_high: p.source_info.adapter_high,
+                    id: p.source_info.id,
+                },
+                view_gdi_device_name: [0u16; 32],
+            };
+            if DisplayConfigGetDeviceInfo((&mut src_name as *mut WinCcdSourceDeviceName).cast()) != 0
+            {
+                continue;
+            }
+            let len = src_name
+                .view_gdi_device_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(src_name.view_gdi_device_name.len());
+            let name = String::from_utf16_lossy(&src_name.view_gdi_device_name[..len]);
+            if !name.eq_ignore_ascii_case(dev_key) {
+                continue;
+            }
+            let mut dpi_get = WinCcdDpiScaleGet {
+                header: WinCcdDeviceInfoHeader {
+                    info_type: DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE,
+                    size: size_of::<WinCcdDpiScaleGet>() as u32,
+                    adapter_low: p.source_info.adapter_low,
+                    adapter_high: p.source_info.adapter_high,
+                    id: p.source_info.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo((&mut dpi_get as *mut WinCcdDpiScaleGet).cast()) != 0 {
+                return None;
+            }
+            let rec_idx = (-dpi_get.min_scale_rel).clamp(0, 11) as usize;
+            let cur_idx = ((rec_idx as i32) + dpi_get.cur_scale_rel).clamp(0, 11) as usize;
+            return Some(WinCcdMonitorDpiInfo {
+                cur_percent: WIN_CCD_DPI_PERCENT_STEPS[cur_idx],
+                min_rel: dpi_get.min_scale_rel,
+                cur_rel: dpi_get.cur_scale_rel,
+                max_rel: dpi_get.max_scale_rel,
+                adapter_low: p.source_info.adapter_low,
+                adapter_high: p.source_info.adapter_high,
+                source_id: p.source_info.id,
+            });
+        }
+    }
+    None
+}
+
+fn set_windows_monitor_dpi_rel(info: &WinCcdMonitorDpiInfo, target_rel: i32) -> bool {
+    const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+    let clamped = target_rel.clamp(info.min_rel, info.max_rel);
+    let pkt = WinCcdDpiScaleSet {
+        header: WinCcdDeviceInfoHeader {
+            info_type: DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE,
+            size: size_of::<WinCcdDpiScaleSet>() as u32,
+            adapter_low: info.adapter_low,
+            adapter_high: info.adapter_high,
+            id: info.source_id,
+        },
+        scale_rel: clamped,
+    };
+    unsafe { DisplayConfigSetDeviceInfo((&pkt as *const WinCcdDpiScaleSet).cast()) == 0 }
+}
+
+fn apply_windows_monitor_hidpi_scale(
+    dev_key: &str,
+    width: u32,
+    height: u32,
+    enable_hi_dpi: bool,
+    save_for_restore: bool,
+) -> bool {
+    let Some(info) = query_windows_monitor_dpi_scale(dev_key) else {
+        return false;
+    };
+    if info.max_rel <= info.min_rel {
+        return info.cur_percent > 100;
+    }
+    if save_for_restore {
+        let lk = WIN_SAVED_DPI_SCALES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut g) = lk.lock() {
+            g.entry(dev_key.to_owned()).or_insert(info.cur_rel);
+        }
+    }
+    let desired_rel = if enable_hi_dpi {
+        let desired_pct: u32 = if width >= 3200 || height >= 1800 {
+            200
+        } else if width >= 1920 || height >= 1080 {
+            150
+        } else {
+            125
+        };
+        let target_idx = WIN_CCD_DPI_PERCENT_STEPS
+            .iter()
+            .position(|&p| p >= desired_pct)
+            .unwrap_or(2) as i32;
+        let rec_idx = (-info.min_rel).clamp(0, 11);
+        let candidate_rel = (target_idx - rec_idx).clamp(info.min_rel, info.max_rel);
+        if candidate_rel <= info.min_rel && info.max_rel > info.min_rel {
+            info.min_rel + 1
+        } else {
+            candidate_rel
+        }
+    } else {
+        info.min_rel
+    };
+    if desired_rel != info.cur_rel {
+        let _ = set_windows_monitor_dpi_rel(&info, desired_rel);
+    }
+    query_windows_monitor_dpi_scale(dev_key)
+        .map(|fresh| fresh.cur_percent > 100)
+        .unwrap_or(enable_hi_dpi)
+}
+
+fn restore_windows_monitor_dpi_scale(dev_key: &str) {
+    let saved_rel = WIN_SAVED_DPI_SCALES
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .and_then(|mut g| g.remove(dev_key));
+    if let Some(rel) = saved_rel
+        && let Some(info) = query_windows_monitor_dpi_scale(dev_key)
+    {
+        let _ = set_windows_monitor_dpi_rel(&info, rel);
+    }
+}
+
+fn restore_all_windows_dpi_scales() {
+    let drained: Vec<(String, i32)> = WIN_SAVED_DPI_SCALES
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .map(|mut g| g.drain().collect())
+        .unwrap_or_default();
+    for (dev_key, rel) in drained {
+        if let Some(info) = query_windows_monitor_dpi_scale(&dev_key) {
+            let _ = set_windows_monitor_dpi_rel(&info, rel);
+        }
+    }
+}
+
 pub fn list_monitor_display_modes(
     monitor: &DesktopMonitorInfo,
-) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+) -> Result<kuku_proto::DisplayModesSnapshot, String> {
     let Some((sz_dev, dev_key)) = resolve_win_monitor_device(monitor) else {
         let cur = (monitor.width, monitor.height);
-        return Ok((
-            cur,
-            cur,
-            vec![kuku_proto::DisplayResolutionOption {
+        return Ok(kuku_proto::DisplayModesSnapshot {
+            current: cur,
+            original: cur,
+            modes: vec![kuku_proto::DisplayResolutionOption {
                 width: cur.0,
                 height: cur.1,
                 is_native: true,
+                has_hi_dpi: false,
+                has_lo_dpi: true,
             }],
-        ));
+            current_hi_dpi: false,
+            supports_hi_dpi: false,
+        });
     };
+
+    let dpi_info = query_windows_monitor_dpi_scale(&dev_key);
+    let current_hi_dpi = dpi_info.as_ref().is_some_and(|d| d.cur_percent > 100);
+    let supports_hi_dpi = dpi_info
+        .as_ref()
+        .is_some_and(|d| d.max_rel > d.min_rel)
+        || current_hi_dpi;
 
     let mut cur = (monitor.width, monitor.height);
     unsafe {
@@ -4098,9 +4450,17 @@ pub fn list_monitor_display_modes(
             width: w,
             height: h,
             is_native: (w, h) == orig,
+            has_hi_dpi: supports_hi_dpi && w >= 1280 && h >= 720,
+            has_lo_dpi: true,
         })
         .collect();
-    Ok((cur, orig, modes))
+    Ok(kuku_proto::DisplayModesSnapshot {
+        current: cur,
+        original: orig,
+        modes,
+        current_hi_dpi,
+        supports_hi_dpi,
+    })
 }
 
 static WIN_USER_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -4228,7 +4588,8 @@ pub fn set_monitor_display_resolution(
     monitor: &DesktopMonitorInfo,
     width: u32,
     height: u32,
-) -> Result<(u32, u32), String> {
+    hi_dpi: Option<bool>,
+) -> Result<kuku_proto::AppliedDisplayResolution, String> {
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
@@ -4239,7 +4600,8 @@ pub fn set_monitor_display_resolution(
     let saved_lock =
         WIN_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-    if width == 0 || height == 0 {
+    if (width == 0 || height == 0) && hi_dpi.is_none() {
+        restore_windows_monitor_dpi_scale(&dev_key);
         let saved_opt = saved_lock.lock().ok().and_then(|mut g| {
             let removed = g.remove(&dev_key);
             sync_display_override_crash_marker(&g);
@@ -4249,7 +4611,13 @@ pub fn set_monitor_display_resolution(
             if let Some(saved) = saved_opt {
                 restore_single_saved_display_mode(&saved);
                 reset_win_capture_caches();
-                return Ok((saved.width, saved.height));
+                let hi_now = query_windows_monitor_dpi_scale(&dev_key)
+                    .is_some_and(|d| d.cur_percent > 100);
+                return Ok(kuku_proto::AppliedDisplayResolution {
+                    logical: (saved.width, saved.height),
+                    pixel: (saved.width, saved.height),
+                    hi_dpi: hi_now,
+                });
             }
             let _ = ChangeDisplaySettingsExW(
                 sz_dev.as_ptr(),
@@ -4260,7 +4628,50 @@ pub fn set_monitor_display_resolution(
             );
         }
         reset_win_capture_caches();
-        return Ok((monitor.width, monitor.height));
+        let hi_now =
+            query_windows_monitor_dpi_scale(&dev_key).is_some_and(|d| d.cur_percent > 100);
+        return Ok(kuku_proto::AppliedDisplayResolution {
+            logical: (monitor.width, monitor.height),
+            pixel: (monitor.width, monitor.height),
+            hi_dpi: hi_now,
+        });
+    }
+
+    // Pure live HiDPI DPI-scale toggle without changing pixel resolution:
+    let mut cur_pels = (monitor.width.max(800), monitor.height.max(600));
+    unsafe {
+        let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+            dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+            windows::core::PCWSTR(sz_dev.as_ptr()),
+            windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+            &mut dm,
+        )
+        .as_bool()
+            && dm.dmPelsWidth >= 320
+            && dm.dmPelsHeight >= 240
+        {
+            cur_pels = (dm.dmPelsWidth, dm.dmPelsHeight);
+        }
+    }
+    if ((width == 0 || height == 0) || (width == cur_pels.0 && height == cur_pels.1))
+        && let Some(explicit_hi) = hi_dpi
+    {
+        let hi_now = apply_windows_monitor_hidpi_scale(
+            &dev_key,
+            cur_pels.0,
+            cur_pels.1,
+            explicit_hi,
+            !monitor.is_virtual,
+        );
+        reset_win_capture_caches();
+        return Ok(kuku_proto::AppliedDisplayResolution {
+            logical: cur_pels,
+            pixel: cur_pels,
+            hi_dpi: hi_now,
+        });
     }
 
     // Save current native/registry baseline mode before first temporary resolution change
@@ -4407,12 +4818,28 @@ pub fn set_monitor_display_resolution(
             ));
         }
     }
+    let hi_now = if let Some(explicit_hi) = hi_dpi {
+        apply_windows_monitor_hidpi_scale(
+            &dev_key,
+            chosen_w,
+            chosen_h,
+            explicit_hi,
+            !monitor.is_virtual,
+        )
+    } else {
+        query_windows_monitor_dpi_scale(&dev_key).is_some_and(|d| d.cur_percent > 100)
+    };
     reset_win_capture_caches();
-    Ok((chosen_w, chosen_h))
+    Ok(kuku_proto::AppliedDisplayResolution {
+        logical: (chosen_w, chosen_h),
+        pixel: (chosen_w, chosen_h),
+        hi_dpi: hi_now,
+    })
 }
 
 pub fn restore_all_display_resolutions() {
     let _ = set_host_cursor_hidden("all", false);
+    restore_all_windows_dpi_scales();
     restore_auto_virtual_display_if_active();
     let _ = remove_virtual_display("all");
     let Some(lock) = WIN_SAVED_MODES.get() else {
@@ -7583,11 +8010,31 @@ pub fn dispatch_input(
             let changed = prev ^ cur;
             let mut btn_flags = 0u32;
             if (changed & 0x01) != 0 {
-                btn_flags |= if (cur & 0x01) != 0 {
-                    MOUSEEVENTF_LEFTDOWN
+                if (cur & 0x01) != 0 {
+                    btn_flags |= MOUSEEVENTF_LEFTDOWN;
+                    if !cfg!(test) {
+                        let down_pt = if !*relative {
+                            let (mx, my) =
+                                super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                            POINT {
+                                x: mx.round() as i32,
+                                y: my.round() as i32,
+                            }
+                        } else {
+                            let mut pt = POINT { x: 0, y: 0 };
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                            }
+                            pt
+                        };
+                        WIN_DRAG_DOWN_X.store(down_pt.x, Ordering::Relaxed);
+                        WIN_DRAG_DOWN_Y.store(down_pt.y, Ordering::Relaxed);
+                        WIN_DRAG_LEFT_HELD.store(true, Ordering::Relaxed);
+                    }
                 } else {
-                    MOUSEEVENTF_LEFTUP
-                };
+                    btn_flags |= MOUSEEVENTF_LEFTUP;
+                    WIN_DRAG_LEFT_HELD.store(false, Ordering::Relaxed);
+                }
             }
             if (changed & 0x02) != 0 {
                 btn_flags |= if (cur & 0x02) != 0 {
@@ -9183,14 +9630,15 @@ struct WNDCLASSEXW {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 #[allow(clippy::upper_case_acronyms)]
-struct WINMSG {
-    hwnd: *mut c_void,
-    message: u32,
-    w_param: usize,
-    l_param: isize,
-    time: u32,
-    pt: POINT,
+pub(crate) struct WINMSG {
+    pub(crate) hwnd: *mut c_void,
+    pub(crate) message: u32,
+    pub(crate) w_param: usize,
+    pub(crate) l_param: isize,
+    pub(crate) time: u32,
+    pub(crate) pt: POINT,
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -9472,6 +9920,753 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
         }
         CloseClipboard();
         Ok(u64::from(GetClipboardSequenceNumber()))
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinComVariant {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    l_val: i64,
+    pad: i64,
+}
+
+impl WinComVariant {
+    const fn empty() -> Self {
+        Self {
+            vt: 0, // VT_EMPTY
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            l_val: 0,
+            pad: 0,
+        }
+    }
+
+    const fn i4(v: i32) -> Self {
+        Self {
+            vt: 3, // VT_I4
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            l_val: v as i64,
+            pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct WinFormatEtc {
+    cf_format: u16,
+    ptd: *mut c_void,
+    dw_aspect: u32,
+    lindex: i32,
+    tymed: u32,
+}
+
+#[repr(C)]
+struct WinStgMedium {
+    tymed: u32,
+    u: *mut c_void,
+    p_unk_for_release: *mut c_void,
+}
+
+const CLSID_SHELL_WINDOWS: windows::core::GUID =
+    windows::core::GUID::from_u128(0x9BA05972_F6A8_11CF_A442_00A0C90A8F39);
+const IID_ISHELL_WINDOWS: windows::core::GUID =
+    windows::core::GUID::from_u128(0x85CB6900_4D95_11CF_960C_0080C7F4EE85);
+const IID_ISERVICE_PROVIDER: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6D5140C1_7436_11CE_8034_00AA006009FA);
+const SID_STOP_LEVEL_BROWSER: windows::core::GUID =
+    windows::core::GUID::from_u128(0x4C96BE40_915C_11CF_99D3_00AA004AE837);
+const IID_ISHELL_BROWSER: windows::core::GUID =
+    windows::core::GUID::from_u128(0x000214E2_0000_0000_C000_000000000046);
+const IID_IFOLDER_VIEW: windows::core::GUID =
+    windows::core::GUID::from_u128(0xCDE725B0_CCC9_4519_917E_325D72FAB4CE);
+const IID_IPERSIST_FOLDER2: windows::core::GUID =
+    windows::core::GUID::from_u128(0x1AC3D9F0_175C_11D1_95BE_00609797EA4F);
+const IID_IDATA_OBJECT: windows::core::GUID =
+    windows::core::GUID::from_u128(0x0000010E_0000_0000_C000_000000000046);
+const FOLDERID_DESKTOP_GUID: windows::core::GUID =
+    windows::core::GUID::from_u128(0xB4BFCC3A_DB2C_424C_B029_7FE99A87C641);
+
+unsafe fn com_release(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        unsafe {
+            let vtbl = *(ptr as *const *const usize);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            let _ = release(ptr);
+        }
+    }
+}
+
+unsafe fn com_query_interface(
+    ptr: *mut c_void,
+    riid: &windows::core::GUID,
+) -> Option<*mut c_void> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let vtbl = *(ptr as *const *const usize);
+        let qi: unsafe extern "system" fn(
+            *mut c_void,
+            *const windows::core::GUID,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(*vtbl);
+        let mut out: *mut c_void = ptr::null_mut();
+        if qi(ptr, riid, &mut out) >= 0 && !out.is_null() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+fn win_hwnd_class_name(hwnd: *mut c_void) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn resolve_windows_desktop_dir() -> Option<String> {
+    unsafe {
+        let mut psz: *mut u16 = ptr::null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_DESKTOP_GUID, 0, ptr::null_mut(), &mut psz) >= 0
+            && !psz.is_null()
+        {
+            let mut len = 0usize;
+            while len < 4096 && *psz.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(psz, len));
+            windows::Win32::System::Com::CoTaskMemFree(Some(psz.cast()));
+            if !s.is_empty() && std::path::Path::new(&s).is_dir() {
+                return Some(s);
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Desktop"))
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+unsafe fn shell_browser_from_dispatch(p_disp: *mut c_void) -> Option<*mut c_void> {
+    unsafe {
+        let p_sp = com_query_interface(p_disp, &IID_ISERVICE_PROVIDER)?;
+        let vtbl = *(p_sp as *const *const usize);
+        let query_service: unsafe extern "system" fn(
+            *mut c_void,
+            *const windows::core::GUID,
+            *const windows::core::GUID,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(*vtbl.add(3));
+        let mut p_sb: *mut c_void = ptr::null_mut();
+        let hr = query_service(p_sp, &SID_STOP_LEVEL_BROWSER, &IID_ISHELL_BROWSER, &mut p_sb);
+        com_release(p_sp);
+        if hr >= 0 && !p_sb.is_null() {
+            Some(p_sb)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn active_shell_view_for_explorer_root(
+    p_sw: *mut c_void,
+    target_root_hwnd: usize,
+) -> Option<*mut c_void> {
+    const GA_ROOT: u32 = 2;
+    unsafe {
+        let sw_vtbl = *(p_sw as *const *const usize);
+        let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(*sw_vtbl.add(7));
+        let item_fn: unsafe extern "system" fn(
+            *mut c_void,
+            WinComVariant,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(*sw_vtbl.add(8));
+
+        let mut count: i32 = 0;
+        if get_count(p_sw, &mut count) < 0 || count <= 0 {
+            return None;
+        }
+        let mut fallback_sb: *mut c_void = ptr::null_mut();
+        let mut active_sb: *mut c_void = ptr::null_mut();
+        for idx in 0..count.min(64) {
+            let mut p_disp: *mut c_void = ptr::null_mut();
+            if item_fn(p_sw, WinComVariant::i4(idx), &mut p_disp) < 0 || p_disp.is_null() {
+                continue;
+            }
+            let Some(p_sb) = shell_browser_from_dispatch(p_disp) else {
+                com_release(p_disp);
+                continue;
+            };
+            com_release(p_disp);
+
+            let sb_vtbl = *(p_sb as *const *const usize);
+            let get_window: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*sb_vtbl.add(3));
+            let mut tab_hwnd: *mut c_void = ptr::null_mut();
+            if get_window(p_sb, &mut tab_hwnd) < 0 || tab_hwnd.is_null() {
+                com_release(p_sb);
+                continue;
+            }
+            let root = GetAncestor(tab_hwnd, GA_ROOT);
+            let matches_root = (root as usize == target_root_hwnd)
+                || (tab_hwnd as usize == target_root_hwnd);
+            if !matches_root {
+                com_release(p_sb);
+                continue;
+            }
+            if IsWindowVisible(tab_hwnd) != 0 {
+                if !fallback_sb.is_null() {
+                    com_release(fallback_sb);
+                }
+                active_sb = p_sb;
+                break;
+            }
+            if fallback_sb.is_null() {
+                fallback_sb = p_sb;
+            } else {
+                com_release(p_sb);
+            }
+        }
+
+        let chosen_sb = if !active_sb.is_null() {
+            active_sb
+        } else {
+            fallback_sb
+        };
+        if chosen_sb.is_null() {
+            return None;
+        }
+        let sb_vtbl = *(chosen_sb as *const *const usize);
+        let query_active_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*sb_vtbl.add(15));
+        let mut p_sv: *mut c_void = ptr::null_mut();
+        let hr = query_active_view(chosen_sb, &mut p_sv);
+        com_release(chosen_sb);
+        if hr >= 0 && !p_sv.is_null() {
+            Some(p_sv)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn desktop_shell_view(p_sw: *mut c_void) -> Option<*mut c_void> {
+    const SWC_DESKTOP: i32 = 8;
+    const SWFO_NEEDDISPATCH: i32 = 1;
+    unsafe {
+        let sw_vtbl = *(p_sw as *const *const usize);
+        let find_window_sw: unsafe extern "system" fn(
+            *mut c_void,
+            *const WinComVariant,
+            *const WinComVariant,
+            i32,
+            *mut i32,
+            i32,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(*sw_vtbl.add(15));
+        let empty = WinComVariant::empty();
+        let mut desk_hwnd: i32 = 0;
+        let mut p_disp: *mut c_void = ptr::null_mut();
+        if find_window_sw(
+            p_sw,
+            &empty,
+            &empty,
+            SWC_DESKTOP,
+            &mut desk_hwnd,
+            SWFO_NEEDDISPATCH,
+            &mut p_disp,
+        ) < 0
+            || p_disp.is_null()
+        {
+            return None;
+        }
+        let p_sb = shell_browser_from_dispatch(p_disp);
+        com_release(p_disp);
+        let p_sb = p_sb?;
+        let sb_vtbl = *(p_sb as *const *const usize);
+        let query_active_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*sb_vtbl.add(15));
+        let mut p_sv: *mut c_void = ptr::null_mut();
+        let hr = query_active_view(p_sb, &mut p_sv);
+        com_release(p_sb);
+        if hr >= 0 && !p_sv.is_null() {
+            Some(p_sv)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn extract_folder_path_from_shell_view(p_sv: *mut c_void) -> Option<String> {
+    unsafe {
+        let p_fv = com_query_interface(p_sv, &IID_IFOLDER_VIEW)?;
+        let fv_vtbl = *(p_fv as *const *const usize);
+        let get_folder: unsafe extern "system" fn(
+            *mut c_void,
+            *const windows::core::GUID,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(*fv_vtbl.add(5));
+        let mut p_pf2: *mut c_void = ptr::null_mut();
+        let hr_pf = get_folder(p_fv, &IID_IPERSIST_FOLDER2, &mut p_pf2);
+        com_release(p_fv);
+        if hr_pf < 0 || p_pf2.is_null() {
+            return None;
+        }
+        let pf_vtbl = *(p_pf2 as *const *const usize);
+        let get_cur_folder: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*pf_vtbl.add(5));
+        let mut pidl: *mut c_void = ptr::null_mut();
+        let hr_pidl = get_cur_folder(p_pf2, &mut pidl);
+        com_release(p_pf2);
+        if hr_pidl < 0 || pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = [0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+        windows::Win32::System::Com::CoTaskMemFree(Some(pidl));
+        if ok == 0 {
+            return None;
+        }
+        let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if len == 0 {
+            return None;
+        }
+        let dir = String::from_utf16_lossy(&path_buf[..len]);
+        if std::path::Path::new(&dir).is_dir() {
+            Some(dir)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn extract_selected_paths_from_shell_view(p_sv: *mut c_void) -> Vec<String> {
+    const SVGIO_SELECTION: u32 = 0x0000_0001;
+    const DVASPECT_CONTENT: u32 = 1;
+    const TYMED_HGLOBAL: u32 = 1;
+    let mut out = Vec::new();
+    unsafe {
+        let sv_vtbl = *(p_sv as *const *const usize);
+        let get_item_obj: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const windows::core::GUID,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(*sv_vtbl.add(15));
+        let mut p_do: *mut c_void = ptr::null_mut();
+        if get_item_obj(p_sv, SVGIO_SELECTION, &IID_IDATA_OBJECT, &mut p_do) < 0 || p_do.is_null() {
+            return out;
+        }
+        let do_vtbl = *(p_do as *const *const usize);
+        let get_data: unsafe extern "system" fn(
+            *mut c_void,
+            *const WinFormatEtc,
+            *mut WinStgMedium,
+        ) -> i32 = std::mem::transmute(*do_vtbl.add(3));
+        let fmt = WinFormatEtc {
+            cf_format: CF_HDROP as u16,
+            ptd: ptr::null_mut(),
+            dw_aspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL,
+        };
+        let mut stg = WinStgMedium {
+            tymed: 0,
+            u: ptr::null_mut(),
+            p_unk_for_release: ptr::null_mut(),
+        };
+        if get_data(p_do, &fmt, &mut stg) >= 0 && !stg.u.is_null() {
+            let count = DragQueryFileW(stg.u, 0xFFFF_FFFF, ptr::null_mut(), 0).min(64);
+            for i in 0..count {
+                let req_len = DragQueryFileW(stg.u, i, ptr::null_mut(), 0);
+                if req_len > 0 && req_len <= 32_768 {
+                    let mut buf = vec![0u16; (req_len as usize) + 1];
+                    let copied = DragQueryFileW(stg.u, i, buf.as_mut_ptr(), req_len + 1);
+                    if copied > 0 {
+                        out.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                    }
+                }
+            }
+            ReleaseStgMedium(&mut stg);
+        }
+        com_release(p_do);
+    }
+    out
+}
+
+fn run_on_sta_shell_windows<T, F>(f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(*mut c_void) -> Option<T> + Send + 'static,
+{
+    const CLSCTX_ALL_SHELL: u32 = 0x1 | 0x4; // CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("kuku-win-shell-sta".into())
+        .spawn(move || unsafe {
+            let hr = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let should_uninit = hr.is_ok();
+            let mut p_sw: *mut c_void = ptr::null_mut();
+            let res = if CoCreateInstance(
+                &CLSID_SHELL_WINDOWS,
+                ptr::null_mut(),
+                CLSCTX_ALL_SHELL,
+                &IID_ISHELL_WINDOWS,
+                &mut p_sw,
+            ) >= 0
+                && !p_sw.is_null()
+            {
+                let r = f(p_sw);
+                com_release(p_sw);
+                r
+            } else {
+                None
+            };
+            if should_uninit {
+                CoUninitialize();
+            }
+            let _ = tx.send(res);
+        });
+    rx.recv_timeout(std::time::Duration::from_millis(320))
+        .ok()
+        .flatten()
+}
+
+pub fn resolve_drop_target_at(
+    monitor: &DesktopMonitorInfo,
+    norm_x: u16,
+    norm_y: u16,
+) -> super::LocalDropTargetHint {
+    if cfg!(test) {
+        return super::LocalDropTargetHint {
+            target_kind: "desktop".into(),
+            target_dir: Some("@desktop".into()),
+            display_label: "Desktop".into(),
+            prefer_clipboard_paste: false,
+        };
+    }
+    const GA_ROOT: u32 = 2;
+    let (mx, my) = super::map_pointer_to_monitor(monitor, i32::from(norm_x), i32::from(norm_y));
+    let pt = POINT {
+        x: mx.round() as i32,
+        y: my.round() as i32,
+    };
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.is_null() {
+        if let Some(desk) = resolve_windows_desktop_dir() {
+            return super::LocalDropTargetHint {
+                target_kind: "desktop".into(),
+                target_dir: Some(desk),
+                display_label: "Desktop".into(),
+                prefer_clipboard_paste: false,
+            };
+        }
+        return super::LocalDropTargetHint {
+            target_kind: "fallback".into(),
+            target_dir: None,
+            display_label: String::new(),
+            prefer_clipboard_paste: false,
+        };
+    }
+    let child_cls = win_hwnd_class_name(hwnd);
+    let root_hwnd = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let eff_root = if root_hwnd.is_null() { hwnd } else { root_hwnd };
+    let root_cls = win_hwnd_class_name(eff_root);
+
+    if (matches!(root_cls.as_str(), "Progman" | "WorkerW")
+        || matches!(child_cls.as_str(), "Progman" | "WorkerW"))
+        && let Some(desk) = resolve_windows_desktop_dir()
+    {
+        return super::LocalDropTargetHint {
+            target_kind: "desktop".into(),
+            target_dir: Some(desk),
+            display_label: "Desktop".into(),
+            prefer_clipboard_paste: false,
+        };
+    }
+
+    if matches!(root_cls.as_str(), "CabinetWClass" | "ExploreWClass") {
+        let root_addr = eff_root as usize;
+        if let Some(folder_dir) = run_on_sta_shell_windows(move |p_sw| unsafe {
+            let p_sv = active_shell_view_for_explorer_root(p_sw, root_addr)?;
+            let dir = extract_folder_path_from_shell_view(p_sv);
+            com_release(p_sv);
+            dir
+        }) {
+            let label = std::path::Path::new(&folder_dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&folder_dir)
+                .to_owned();
+            return super::LocalDropTargetHint {
+                target_kind: "explorer".into(),
+                target_dir: Some(folder_dir),
+                display_label: label,
+                prefer_clipboard_paste: false,
+            };
+        }
+        return super::LocalDropTargetHint {
+            target_kind: "explorer".into(),
+            target_dir: None,
+            display_label: "Explorer".into(),
+            prefer_clipboard_paste: true,
+        };
+    }
+
+    super::LocalDropTargetHint {
+        target_kind: "app_window".into(),
+        target_dir: None,
+        display_label: root_cls,
+        prefer_clipboard_paste: true,
+    }
+}
+
+pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
+    if cfg!(test) {
+        return super::LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 0,
+        };
+    }
+    const VK_LBUTTON: i32 = 0x01;
+    const GA_ROOT: u32 = 2;
+    const GUI_INMOVESIZE: u32 = 0x0000_0002;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const HTCAPTION: usize = 2;
+
+    let remote_held = WIN_DRAG_LEFT_HELD.load(Ordering::Relaxed);
+    let hw_held = (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0;
+    if !remote_held && !hw_held {
+        return super::LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 0,
+        };
+    }
+
+    let mut cur_pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cur_pt) } == 0 {
+        return super::LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 0,
+        };
+    }
+    let down_x = WIN_DRAG_DOWN_X.load(Ordering::Relaxed);
+    let down_y = WIN_DRAG_DOWN_Y.load(Ordering::Relaxed);
+    if remote_held {
+        let dx = (cur_pt.x - down_x) as f64;
+        let dy = (cur_pt.y - down_y) as f64;
+        if dx.hypot(dy) < 12.0 {
+            return super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq: 0,
+            };
+        }
+    }
+
+    let origin_pt = if remote_held {
+        POINT {
+            x: down_x,
+            y: down_y,
+        }
+    } else {
+        cur_pt
+    };
+    let down_hwnd = unsafe { WindowFromPoint(origin_pt) };
+    if down_hwnd.is_null() {
+        return super::LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 0,
+        };
+    }
+
+    let tid = unsafe { GetWindowThreadProcessId(down_hwnd, ptr::null_mut()) };
+    if tid != 0 {
+        let mut gti: GUITHREADINFO = unsafe { zeroed() };
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        if unsafe { GetGUIThreadInfo(tid, &mut gti) } != 0 && (gti.flags & GUI_INMOVESIZE) != 0 {
+            return super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq: 0,
+            };
+        }
+    }
+
+    let child_cls = win_hwnd_class_name(down_hwnd);
+    let root_hwnd = unsafe { GetAncestor(down_hwnd, GA_ROOT) };
+    let eff_root = if root_hwnd.is_null() {
+        down_hwnd
+    } else {
+        root_hwnd
+    };
+    let root_cls = win_hwnd_class_name(eff_root);
+
+    let is_desktop = matches!(root_cls.as_str(), "Progman" | "WorkerW")
+        || matches!(child_cls.as_str(), "Progman" | "WorkerW");
+    let is_explorer_file_canvas = matches!(root_cls.as_str(), "CabinetWClass" | "ExploreWClass")
+        && matches!(
+            child_cls.as_str(),
+            "DirectUIHWND" | "SysListView32" | "SHELLDLL_DefView"
+        );
+
+    if !is_desktop && !is_explorer_file_canvas {
+        return super::LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 0,
+        };
+    }
+
+    if !is_desktop {
+        let mut hit: usize = 0;
+        let lparam = ((origin_pt.y as i16 as u16 as usize) << 16)
+            | (origin_pt.x as i16 as u16 as usize);
+        if unsafe {
+            SendMessageTimeoutW(
+                eff_root,
+                WM_NCHITTEST,
+                0,
+                lparam as isize,
+                SMTO_ABORTIFHUNG,
+                50,
+                &mut hit,
+            )
+        } != 0
+            && (hit == HTCAPTION || (10..=17).contains(&hit))
+        {
+            return super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq: 0,
+            };
+        }
+    }
+
+    let root_addr = eff_root as usize;
+    let raw_paths = run_on_sta_shell_windows(move |p_sw| unsafe {
+        let p_sv = if is_desktop {
+            desktop_shell_view(p_sw)?
+        } else {
+            active_shell_view_for_explorer_root(p_sw, root_addr)?
+        };
+        let paths = extract_selected_paths_from_shell_view(p_sv);
+        com_release(p_sv);
+        Some(paths)
+    })
+    .unwrap_or_default();
+
+    let files = super::build_clipboard_file_entries(&raw_paths, 64);
+    if files.is_empty() {
+        return super::LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 0,
+        };
+    }
+    let fp = files
+        .iter()
+        .map(|f| f.local_path.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let seq = super::fast_hash_frame_u64(fp.as_bytes()).max(1);
+    super::LocalClipboardBundle {
+        kind: "files".into(),
+        text: String::new(),
+        files,
+        seq,
+    }
+}
+
+pub fn start_native_outbound_file_drag(
+    hwnd_raw: usize,
+    paths: &[String],
+) -> Result<bool, String> {
+    if cfg!(test) {
+        return Ok(false);
+    }
+    const DROPEFFECT_COPY: u32 = 1;
+    let entries = super::build_clipboard_file_entries(paths, 64);
+    if entries.is_empty() {
+        return Err("NO_VALID_DRAG_FILES: no existing local files to drag".into());
+    }
+    unsafe {
+        let mut pidls: Vec<*mut c_void> = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let wide = wide_z(&entry.local_path);
+            let mut pidl: *mut c_void = ptr::null_mut();
+            if SHParseDisplayName(wide.as_ptr(), ptr::null_mut(), &mut pidl, 0, ptr::null_mut())
+                >= 0
+                && !pidl.is_null()
+            {
+                pidls.push(pidl);
+            }
+        }
+        if pidls.is_empty() {
+            return Err("WIN_OUTBOUND_DRAG_PIDL_FAILED: could not parse file PIDLs".into());
+        }
+        let const_pidls: Vec<*const c_void> = pidls.iter().map(|&p| p as *const c_void).collect();
+        let mut p_do: *mut c_void = ptr::null_mut();
+        let hr_do = SHCreateDataObject(
+            ptr::null(),
+            const_pidls.len() as u32,
+            const_pidls.as_ptr(),
+            ptr::null_mut(),
+            &IID_IDATA_OBJECT,
+            &mut p_do,
+        );
+        for pidl in pidls {
+            ILFree(pidl);
+        }
+        if hr_do < 0 || p_do.is_null() {
+            return Err(format!("SHCreateDataObject failed (hr=0x{hr_do:08x})"));
+        }
+        let mut effect: u32 = 0;
+        let hr_drag = SHDoDragDrop(
+            hwnd_raw as *mut c_void,
+            p_do,
+            ptr::null_mut(),
+            DROPEFFECT_COPY,
+            &mut effect,
+        );
+        com_release(p_do);
+        Ok(hr_drag >= 0)
     }
 }
 

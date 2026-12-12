@@ -5921,6 +5921,50 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
     }
 }
 
+pub fn resolve_drop_target_at(
+    monitor: &DesktopMonitorInfo,
+    norm_x: u16,
+    norm_y: u16,
+) -> super::LocalDropTargetHint {
+    let _ = (monitor, norm_x, norm_y);
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let desk = home.join("Desktop");
+            if desk.is_dir() {
+                return super::LocalDropTargetHint {
+                    target_kind: "desktop".into(),
+                    target_dir: Some(desk.to_string_lossy().into_owned()),
+                    display_label: "Desktop".into(),
+                    prefer_clipboard_paste: false,
+                };
+            }
+        }
+    }
+    super::LocalDropTargetHint {
+        target_kind: "fallback".into(),
+        target_dir: None,
+        display_label: String::new(),
+        prefer_clipboard_paste: false,
+    }
+}
+
+pub fn inspect_active_file_drag() -> super::LocalClipboardBundle {
+    super::LocalClipboardBundle {
+        kind: "empty".into(),
+        text: String::new(),
+        files: Vec::new(),
+        seq: 0,
+    }
+}
+
+pub fn start_native_outbound_file_drag(
+    _window_ptr: usize,
+    _paths: &[String],
+) -> Result<bool, String> {
+    Ok(false)
+}
+
 // ============================================================================
 // 7. Display Modes, Virtual Display, Lock State & Privacy Blackout
 // ============================================================================
@@ -6021,23 +6065,26 @@ fn query_xrandr_output_modes(monitor: &DesktopMonitorInfo) -> Option<XrandrOutpu
     })
 }
 
-#[allow(clippy::type_complexity)]
 pub fn list_monitor_display_modes(
     monitor: &DesktopMonitorInfo,
-) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+) -> Result<kuku_proto::DisplayModesSnapshot, String> {
     #[cfg(target_os = "linux")]
     {
         let Some(info) = query_xrandr_output_modes(monitor) else {
             let cur = (monitor.width, monitor.height);
-            return Ok((
-                cur,
-                cur,
-                vec![kuku_proto::DisplayResolutionOption {
+            return Ok(kuku_proto::DisplayModesSnapshot {
+                current: cur,
+                original: cur,
+                modes: vec![kuku_proto::DisplayResolutionOption {
                     width: cur.0,
                     height: cur.1,
                     is_native: true,
+                    has_hi_dpi: false,
+                    has_lo_dpi: true,
                 }],
-            ));
+                current_hi_dpi: false,
+                supports_hi_dpi: false,
+            });
         };
         let mut unique = info.modes;
         let cur = info.active;
@@ -6061,22 +6108,34 @@ pub fn list_monitor_display_modes(
                 width: w,
                 height: h,
                 is_native: (w, h) == orig,
+                has_hi_dpi: false,
+                has_lo_dpi: true,
             })
             .collect();
-        Ok((cur, orig, modes))
+        Ok(kuku_proto::DisplayModesSnapshot {
+            current: cur,
+            original: orig,
+            modes,
+            current_hi_dpi: false,
+            supports_hi_dpi: false,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
         let cur = (monitor.width, monitor.height);
-        Ok((
-            cur,
-            cur,
-            vec![kuku_proto::DisplayResolutionOption {
+        Ok(kuku_proto::DisplayModesSnapshot {
+            current: cur,
+            original: cur,
+            modes: vec![kuku_proto::DisplayResolutionOption {
                 width: cur.0,
                 height: cur.1,
                 is_native: true,
+                has_hi_dpi: false,
+                has_lo_dpi: true,
             }],
-        ))
+            current_hi_dpi: false,
+            supports_hi_dpi: false,
+        })
     }
 }
 
@@ -6084,9 +6143,11 @@ pub fn set_monitor_display_resolution(
     monitor: &DesktopMonitorInfo,
     width: u32,
     height: u32,
-) -> Result<(u32, u32), String> {
+    hi_dpi: Option<bool>,
+) -> Result<kuku_proto::AppliedDisplayResolution, String> {
     #[cfg(target_os = "linux")]
     {
+        let _ = hi_dpi;
         let Some(info) = query_xrandr_output_modes(monitor) else {
             return Err("当前系统暂不支持远程切换物理屏幕分辨率".into());
         };
@@ -6110,7 +6171,11 @@ pub fn set_monitor_display_resolution(
                 return Err(format!("xrandr 恢复分辨率 {mode_arg} 失败"));
             }
             invalidate_monitor_cache();
-            return Ok(saved);
+            return Ok(kuku_proto::AppliedDisplayResolution {
+                logical: saved,
+                pixel: saved,
+                hi_dpi: false,
+            });
         }
 
         if let Ok(mut g) = saved_lock.lock() {
@@ -6138,11 +6203,15 @@ pub fn set_monitor_display_resolution(
             return Err(format!("xrandr 不支持切换至 {chosen_w}×{chosen_h}"));
         }
         invalidate_monitor_cache();
-        Ok((chosen_w, chosen_h))
+        Ok(kuku_proto::AppliedDisplayResolution {
+            logical: (chosen_w, chosen_h),
+            pixel: (chosen_w, chosen_h),
+            hi_dpi: false,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (monitor, width, height);
+        let _ = (monitor, width, height, hi_dpi);
         Err("当前系统暂不支持远程切换物理屏幕分辨率".into())
     }
 }

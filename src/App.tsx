@@ -29,6 +29,8 @@ import {
   adaptHidForTargetDesktop,
   HID_LOCK_CAPS_ON,
   HID_LOCK_CAPS_SYNC,
+  HID_LOCK_NUM_ON,
+  HID_LOCK_NUM_SYNC,
   keyboardEventLockFlags,
   keyboardEventModifiersMask,
   resolveKeyboardEventHid,
@@ -833,14 +835,40 @@ export default function App() {
   const [stageDragOver, setStageDragOver] = useState(false);
   const [stageTransferProgress, setStageTransferProgress] = useState<{
     active: boolean;
+    direction?: "upload" | "download";
     doneCount: number;
     totalCount: number;
     transferredBytes: number;
     totalBytes: number;
     activeFileName: string;
+    stagedLocalPaths?: string[];
     error?: string | null;
   } | null>(null);
   const stageTransferHideTimerRef = useRef<number | null>(null);
+  const [activeRemoteFileDrag, setActiveRemoteFileDrag] = useState<{
+    files: RemoteClipboardFileItem[];
+    hovered: boolean;
+  } | null>(null);
+  const activeRemoteFileDragRef = useRef<{
+    files: RemoteClipboardFileItem[];
+    hovered: boolean;
+  } | null>(null);
+  activeRemoteFileDragRef.current = activeRemoteFileDrag;
+  const remoteDragProbeRef = useRef<{
+    active: boolean;
+    downAt: number;
+    startX: number;
+    startY: number;
+    probedCount: number;
+    probeInFlight: boolean;
+  }>({
+    active: false,
+    downAt: 0,
+    startX: 0,
+    startY: 0,
+    probedCount: 0,
+    probeInFlight: false,
+  });
   const [pendingApkDropPrompt, setPendingApkDropPrompt] = useState<{
     files: Array<{ localPath: string; fileName: string; sizeBytes: number }>;
     isWebFiles?: File[];
@@ -851,6 +879,10 @@ export default function App() {
     targetId?: string;
   } | null>(null);
   const lastSyncedRemoteClipSeqRef = useRef<number>(0);
+  const lastSyncedLocalClipSeqRef = useRef<number>(0);
+  const remoteClipboardOwnedRef = useRef<boolean>(false);
+  const lastLocalSeqAtRemoteCopyRef = useRef<number>(0);
+  const lastNativeDragHoverForwardAtRef = useRef<number>(0);
   const lastLocalClipboardTextRef = useRef<string>("");
   const pasteSyncInFlightRef = useRef<boolean>(false);
   const autoClipboardRef = useRef<boolean>(autoClipboard);
@@ -3082,30 +3114,88 @@ export default function App() {
     async (
       host: ConnectedHostView,
       target: RemoteTargetSummary,
-      items: Array<{ localPath: string; fileName: string; relativePath: string; sizeBytes: number }>,
-      baseDirOverride?: string
-    ): Promise<string[]> => {
-      if (items.length === 0) return [];
+      items: Array<{
+        localPath: string;
+        fileName: string;
+        relativePath: string;
+        sizeBytes: number;
+        isDir?: boolean;
+      }>,
+      baseDirOverride?: string,
+      avoidTopLevelOverwrite = false
+    ): Promise<{ uploadedPaths: string[]; topLevelRemotePaths: string[] }> => {
+      if (items.length === 0) return { uploadedPaths: [], topLevelRemotePaths: [] };
       const isDesktopTg = Boolean(
         target.capabilities.desktop ||
           target.capabilities.node_kind === "windows_desktop" ||
           target.capabilities.node_kind === "mac_os_desktop" ||
           target.capabilities.node_kind === "linux_desktop"
       );
-      const baseDir =
+      const baseDir = (
         baseDirOverride ??
-        (isDesktopTg ? "@downloads/KukuShare" : "/sdcard/Download/KukuShare");
+        (isDesktopTg ? "@downloads/KukuShare" : "/sdcard/Download/KukuShare")
+      ).replace(/\/+$/, "");
+
+      const topRenameMap = new Map<string, string>();
+      if (avoidTopLevelOverwrite) {
+        try {
+          const existing = await remoteApi.listRemoteFiles(host.host_id, target.id, baseDir);
+          const taken = new Set(existing.entries.map((e) => e.name.toLowerCase()));
+          const seenTop = new Set<string>();
+          for (const it of items) {
+            const normRel = it.relativePath.replace(/\\/g, "/");
+            const topSeg = normRel.split("/").filter(Boolean)[0] || it.fileName;
+            if (seenTop.has(topSeg)) continue;
+            seenTop.add(topSeg);
+            if (!taken.has(topSeg.toLowerCase())) {
+              taken.add(topSeg.toLowerCase());
+              topRenameMap.set(topSeg, topSeg);
+            } else {
+              const dotIdx = !it.isDir && !normRel.includes("/") ? topSeg.lastIndexOf(".") : -1;
+              const stem = dotIdx > 0 ? topSeg.slice(0, dotIdx) : topSeg;
+              const ext = dotIdx > 0 ? topSeg.slice(dotIdx) : "";
+              let n = 1;
+              let cand = `${stem} (${n})${ext}`;
+              while (taken.has(cand.toLowerCase())) {
+                n += 1;
+                cand = `${stem} (${n})${ext}`;
+              }
+              taken.add(cand.toLowerCase());
+              topRenameMap.set(topSeg, cand);
+            }
+          }
+        } catch {
+          // Directory may not exist yet; proceed with original names
+        }
+      }
+
+      const remapRelative = (rel: string, fallbackName: string): string => {
+        const norm = rel.replace(/\\/g, "/");
+        const parts = norm.split("/").filter((s) => Boolean(s) && s !== "." && s !== "..");
+        if (parts.length === 0) return fallbackName;
+        const mappedTop = topRenameMap.get(parts[0]);
+        if (mappedTop) {
+          parts[0] = mappedTop;
+        }
+        return parts.join("/");
+      };
+
       const totalBytes = items.reduce((acc, it) => acc + Math.max(0, it.sizeBytes), 0);
       let transferredBytes = 0;
       const uploadedPaths: string[] = [];
+      const topLevelSet = new Set<string>();
       if (stageTransferHideTimerRef.current) {
         window.clearTimeout(stageTransferHideTimerRef.current);
         stageTransferHideTimerRef.current = null;
       }
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
+        const effRel = remapRelative(item.relativePath, item.fileName);
+        const topSeg = effRel.split("/")[0] || item.fileName;
+        topLevelSet.add(`${baseDir}/${topSeg}`);
         setStageTransferProgress({
           active: true,
+          direction: "upload",
           doneCount: i,
           totalCount: items.length,
           transferredBytes,
@@ -3113,14 +3203,30 @@ export default function App() {
           activeFileName: item.fileName,
           error: null,
         });
-        const subDir = sanitizeSubpathParts(item.relativePath);
-        const destDir = subDir ? `${baseDir}/${subDir}` : baseDir;
-        await remoteApi.pushLocalFileToRemote(host.host_id, target.id, item.localPath, destDir);
-        transferredBytes += Math.max(0, item.sizeBytes);
-        uploadedPaths.push(`${destDir}/${item.fileName}`);
+        if (item.isDir) {
+          await remoteApi.createRemoteDir(host.host_id, target.id, `${baseDir}/${effRel}`);
+          uploadedPaths.push(`${baseDir}/${effRel}`);
+        } else {
+          const subDir = sanitizeSubpathParts(effRel);
+          const destDir = subDir ? `${baseDir}/${subDir}` : baseDir;
+          const leafName = effRel.split("/").pop() || item.fileName;
+          if (leafName !== item.fileName) {
+            // Top-level collision rename: create clean subfolder or stage renamed copy via push
+            const renamedSubDir = `${baseDir}/${topSeg.replace(/\.[^.]+$/, "")}_copy`;
+            await remoteApi.pushLocalFileToRemote(host.host_id, target.id, item.localPath, renamedSubDir);
+            topLevelSet.delete(`${baseDir}/${topSeg}`);
+            topLevelSet.add(`${renamedSubDir}/${item.fileName}`);
+            uploadedPaths.push(`${renamedSubDir}/${item.fileName}`);
+          } else {
+            await remoteApi.pushLocalFileToRemote(host.host_id, target.id, item.localPath, destDir);
+            uploadedPaths.push(`${destDir}/${item.fileName}`);
+          }
+          transferredBytes += Math.max(0, item.sizeBytes);
+        }
       }
       setStageTransferProgress({
         active: false,
+        direction: "upload",
         doneCount: items.length,
         totalCount: items.length,
         transferredBytes: totalBytes,
@@ -3129,13 +3235,28 @@ export default function App() {
         error: null,
       });
       scheduleTransferProgressDismiss();
-      return uploadedPaths;
+      return { uploadedPaths, topLevelRemotePaths: Array.from(topLevelSet) };
     },
     [scheduleTransferProgressDismiss]
   );
 
+  const sendTargetPasteCombo = useCallback(
+    async (host: ConnectedHostView, target: RemoteTargetSummary) => {
+      const isMacTarget = target.capabilities.node_kind === "mac_os_desktop";
+      const combo = isMacTarget ? "cmd+v" : "ctrl+v";
+      try {
+        await remoteApi.sendRemoteKeyCombo(host.host_id, target.id, combo);
+      } catch {
+        const mod = isMacTarget ? 0x08 : 0x01;
+        await remoteApi.sendRemoteHidKey(host.host_id, 0x19, true, mod, 0).catch(() => {});
+        await remoteApi.sendRemoteHidKey(host.host_id, 0x19, false, mod, 0).catch(() => {});
+      }
+    },
+    []
+  );
+
   const handleDroppedNativePaths = useCallback(
-    async (rawPaths: string[]) => {
+    async (rawPaths: string[], dropNormPos?: { x: number; y: number } | null) => {
       const host = activeHostObjRef.current;
       const target = activeTargetObjRef.current;
       if (!host?.connected || !target || rawPaths.length === 0) return;
@@ -3145,7 +3266,7 @@ export default function App() {
         const isAndroidTg =
           target.capabilities.node_kind === "android_device" ||
           Boolean(target.capabilities.android);
-        const allApk = expanded.every((f) => f.fileName.toLowerCase().endsWith(".apk"));
+        const allApk = expanded.every((f) => !f.isDir && f.fileName.toLowerCase().endsWith(".apk"));
         if (isAndroidTg && allApk) {
           setPendingApkDropPrompt({
             files: expanded.map((f) => ({
@@ -3156,11 +3277,82 @@ export default function App() {
           });
           return;
         }
+
+        const isDesktopTg = Boolean(
+          target.capabilities.desktop ||
+            target.capabilities.node_kind === "windows_desktop" ||
+            target.capabilities.node_kind === "mac_os_desktop" ||
+            target.capabilities.node_kind === "linux_desktop"
+        );
+        if (isDesktopTg) {
+          const dropPt = dropNormPos ?? lastDesktopPosRef.current;
+          void remoteApi.sendRemotePointer(host.host_id, false, 0, dropPt.x, dropPt.y);
+          const resolved = await remoteApi.resolveRemoteDropTarget(
+            target.id,
+            dropPt.x,
+            dropPt.y
+          );
+          if (resolved.targetDir) {
+            const { topLevelRemotePaths } = await uploadBatchToRemote(
+              host,
+              target,
+              expanded,
+              resolved.targetDir,
+              true
+            );
+            if (topLevelRemotePaths.length > 0) {
+              void remoteApi.stageRemoteClipboardFiles(target.id, topLevelRemotePaths).catch(() => {});
+            }
+            showToast(
+              tFuncRef.current("stage.dropToFolderDone", {
+                count: rawPaths.length,
+                dest: resolved.displayLabel || resolved.targetDir,
+              })
+            );
+            return;
+          }
+          if (resolved.preferClipboardPaste) {
+            const batchDir = `@downloads/KuKuClipboard/drop-${Date.now()}`;
+            const { topLevelRemotePaths } = await uploadBatchToRemote(
+              host,
+              target,
+              expanded,
+              batchDir,
+              false
+            );
+            if (topLevelRemotePaths.length > 0) {
+              await remoteApi.stageRemoteClipboardFiles(target.id, topLevelRemotePaths);
+              if (resolved.targetKind === "finder" || resolved.targetKind === "explorer") {
+                await sendTargetPasteCombo(host, target);
+                showToast(
+                  tFuncRef.current("stage.dropToFolderDone", {
+                    count: rawPaths.length,
+                    dest: resolved.displayLabel || "Folder",
+                  })
+                );
+              } else {
+                showToast(
+                  tFuncRef.current("stage.dropStagedForPaste", {
+                    count: rawPaths.length,
+                  })
+                );
+              }
+              return;
+            }
+          }
+          const { topLevelRemotePaths } = await uploadBatchToRemote(host, target, expanded);
+          if (topLevelRemotePaths.length > 0) {
+            void remoteApi.stageRemoteClipboardFiles(target.id, topLevelRemotePaths).catch(() => {});
+          }
+          return;
+        }
+
         await uploadBatchToRemote(host, target, expanded);
       } catch (err) {
         const msg = localizeRemoteError(err, tFuncRef.current);
         setStageTransferProgress({
           active: false,
+          direction: "upload",
           doneCount: 0,
           totalCount: rawPaths.length,
           transferredBytes: 0,
@@ -3172,7 +3364,7 @@ export default function App() {
         showToast(msg);
       }
     },
-    [scheduleTransferProgressDismiss, showToast, uploadBatchToRemote]
+    [scheduleTransferProgressDismiss, sendTargetPasteCombo, showToast, uploadBatchToRemote]
   );
 
   const handleStageHtml5Drop = useCallback(
@@ -3305,35 +3497,55 @@ export default function App() {
     async (
       host: ConnectedHostView,
       target: RemoteTargetSummary,
-      rawModifiers: number,
+      _rawModifiers: number,
       sendPasteChord: boolean
     ) => {
       if (pasteSyncInFlightRef.current) return;
       pasteSyncInFlightRef.current = true;
+      let syncedFileCount = 0;
       try {
-        const bundle = await remoteApi.readLocalClipboardBundle();
-        if (bundle.kind === "files" && bundle.files.length > 0) {
-          const fileItems = bundle.files
-            .filter((f) => !f.isDir && Boolean(f.localPath))
-            .map((f) => ({
-              localPath: f.localPath,
-              fileName: f.name,
-              relativePath: f.name,
-              sizeBytes: f.sizeBytes,
-            }));
-          if (fileItems.length > 0) {
+        const bundle = await remoteApi.readLocalClipboardBundle(true);
+        const hasFreshLocalCopy =
+          bundle.seq > 0
+            ? bundle.seq !== lastSyncedLocalClipSeqRef.current &&
+              !(
+                remoteClipboardOwnedRef.current &&
+                bundle.seq === lastLocalSeqAtRemoteCopyRef.current
+              )
+            : bundle.kind === "text" &&
+              Boolean(bundle.text) &&
+              bundle.text !== lastLocalClipboardTextRef.current;
+
+        if (hasFreshLocalCopy && bundle.kind === "files" && bundle.files.length > 0) {
+          const rawLocalPaths = bundle.files.map((f) => f.localPath).filter(Boolean);
+          const expanded = await remoteApi.expandLocalDropPaths(rawLocalPaths);
+          if (expanded.length > 0) {
             const batchDir = `@downloads/KuKuClipboard/batch-${bundle.seq || Date.now()}`;
-            const uploadedRemotePaths = await uploadBatchToRemote(host, target, fileItems, batchDir);
-            if (uploadedRemotePaths.length > 0) {
-              await remoteApi.stageRemoteClipboardFiles(target.id, uploadedRemotePaths);
+            const { topLevelRemotePaths } = await uploadBatchToRemote(
+              host,
+              target,
+              expanded,
+              batchDir,
+              false
+            );
+            if (topLevelRemotePaths.length > 0) {
+              await remoteApi.stageRemoteClipboardFiles(target.id, topLevelRemotePaths);
+              lastSyncedLocalClipSeqRef.current = bundle.seq;
+              remoteClipboardOwnedRef.current = false;
+              syncedFileCount = topLevelRemotePaths.length;
             }
           }
         } else if (
+          hasFreshLocalCopy &&
           bundle.kind === "text" &&
           bundle.text &&
           bundle.text !== lastLocalClipboardTextRef.current
         ) {
           lastLocalClipboardTextRef.current = bundle.text;
+          if (bundle.seq > 0) {
+            lastSyncedLocalClipSeqRef.current = bundle.seq;
+          }
+          remoteClipboardOwnedRef.current = false;
           await remoteApi.setRemoteClipboard(host.host_id, target.id, bundle.text);
         }
       } catch {
@@ -3342,21 +3554,136 @@ export default function App() {
         pasteSyncInFlightRef.current = false;
       }
       if (sendPasteChord) {
-        const adapted = adaptHidForTargetDesktop(
-          0x19,
-          rawModifiers,
-          target.capabilities.node_kind,
-          smartMacWinMapRef.current
-        );
-        void remoteApi
-          .sendRemoteHidKey(host.host_id, adapted.usage, true, adapted.modifiers, 0)
-          .then(() =>
-            remoteApi.sendRemoteHidKey(host.host_id, adapted.usage, false, adapted.modifiers, 0)
-          )
-          .catch(() => {});
+        await sendTargetPasteCombo(host, target);
+        if (syncedFileCount > 0) {
+          showToast(tFuncRef.current("stage.shortcutCopiedToRemoteToast", { count: syncedFileCount }));
+        }
       }
     },
-    [uploadBatchToRemote]
+    [sendTargetPasteCombo, showToast, uploadBatchToRemote]
+  );
+
+  const triggerRemoteClipboardPollAfterCopy = useCallback(
+    (host: ConnectedHostView, target: RemoteTargetSummary) => {
+      remoteClipboardOwnedRef.current = true;
+      void remoteApi
+        .readLocalClipboardBundle(false)
+        .then((b) => {
+          lastLocalSeqAtRemoteCopyRef.current = b.seq;
+        })
+        .catch(() => {});
+
+      const pollOnce = async (isRetry: boolean) => {
+        try {
+          if (activeHostIdRef.current !== host.host_id) return;
+          const rb = await remoteApi.getRemoteClipboardBundle(target.id);
+          if (rb.seq > 0 && rb.seq <= lastSyncedRemoteClipSeqRef.current) {
+            if (!isRetry) {
+              window.setTimeout(() => void pollOnce(true), 360);
+            }
+            return;
+          }
+          if (rb.seq > 0) {
+            lastSyncedRemoteClipSeqRef.current = rb.seq;
+          }
+          if (rb.files.length > 0) {
+            const totalBytes = rb.files.reduce((acc, f) => acc + Math.max(0, f.sizeBytes), 0);
+            if (!isMobileClient() && totalBytes <= 100 * 1024 * 1024) {
+              const res = await remoteApi.syncRemoteClipboardFilesToLocal(
+                target.id,
+                rb.files.map((f) => f.remotePath)
+              );
+              if (res.seq > 0) {
+                lastSyncedLocalClipSeqRef.current = res.seq;
+                lastLocalSeqAtRemoteCopyRef.current = res.seq;
+              }
+              const cnt = res.stagedPaths.length || rb.files.length;
+              showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count: cnt }));
+            } else {
+              setPendingRemoteClipboardBanner({
+                files: rb.files,
+                totalBytes,
+                targetId: target.id,
+              });
+            }
+          } else if (rb.text && autoClipboardRef.current) {
+            lastLocalClipboardTextRef.current = rb.text;
+            await remoteApi.writeLocalClipboardText(rb.text).catch(() => {});
+          }
+        } catch {
+          // ignore transient clipboard poll error
+        }
+      };
+      window.setTimeout(() => void pollOnce(false), 160);
+    },
+    [showToast]
+  );
+
+  const completeRemoteFileDragToLocal = useCallback(
+    async (
+      _host: ConnectedHostView,
+      target: RemoteTargetSummary,
+      draggedFiles: RemoteClipboardFileItem[]
+    ) => {
+      if (draggedFiles.length === 0) return;
+      if (stageTransferHideTimerRef.current) {
+        window.clearTimeout(stageTransferHideTimerRef.current);
+        stageTransferHideTimerRef.current = null;
+      }
+      const totalBytesHint = draggedFiles.reduce((acc, f) => acc + Math.max(0, f.sizeBytes), 0);
+      setStageTransferProgress({
+        active: true,
+        direction: "download",
+        doneCount: 0,
+        totalCount: draggedFiles.length,
+        transferredBytes: 0,
+        totalBytes: totalBytesHint,
+        activeFileName: draggedFiles[0]?.name ?? "",
+        error: null,
+      });
+      try {
+        const res = await remoteApi.pullRemoteDragFilesToLocal(
+          target.id,
+          draggedFiles.map((f) => f.remotePath)
+        );
+        if (res.seq > 0) {
+          lastSyncedLocalClipSeqRef.current = res.seq;
+          lastLocalSeqAtRemoteCopyRef.current = res.seq;
+        }
+        const count = res.stagedPaths.length || draggedFiles.length;
+        setStageTransferProgress({
+          active: false,
+          direction: "download",
+          doneCount: count,
+          totalCount: count,
+          transferredBytes: res.totalBytes || totalBytesHint,
+          totalBytes: res.totalBytes || totalBytesHint,
+          activeFileName: "",
+          stagedLocalPaths: res.stagedPaths,
+          error: null,
+        });
+        stageTransferHideTimerRef.current = window.setTimeout(() => {
+          stageTransferHideTimerRef.current = null;
+          setStageTransferProgress((prev) => (prev && !prev.active ? null : prev));
+        }, 12000);
+        showToast(tFuncRef.current("stage.receivingFilesDone", { total: count }));
+      } catch (err) {
+        const msg = localizeRemoteError(err, tFuncRef.current);
+        setStageTransferProgress({
+          active: false,
+          direction: "download",
+          doneCount: 0,
+          totalCount: draggedFiles.length,
+          transferredBytes: 0,
+          totalBytes: totalBytesHint,
+          activeFileName: "",
+          error: msg,
+        });
+        scheduleTransferProgressDismiss();
+        showToast(msg);
+      }
+    },
+    [scheduleTransferProgressDismiss, showToast]
   );
 
   const handleConfirmSyncRemoteClipboard = useCallback(async () => {
@@ -3366,6 +3693,10 @@ export default function App() {
     try {
       const paths = banner.files.map((f) => f.remotePath).filter(Boolean);
       const res = await remoteApi.syncRemoteClipboardFilesToLocal(banner.targetId, paths);
+      if (res.seq > 0) {
+        lastSyncedLocalClipSeqRef.current = res.seq;
+        lastLocalSeqAtRemoteCopyRef.current = res.seq;
+      }
       const count = res.stagedPaths.length || paths.length;
       showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count }));
     } catch (err) {
@@ -4130,19 +4461,41 @@ export default function App() {
 
       const resolvedKey = resolveKeyboardEventHid(e);
       const effCode = resolvedKey?.code ?? e.code;
-      const isPasteChord =
-        activeIsDesktop &&
-        !e.repeat &&
+      const chordMods = keyboardEventModifiersMask(e) | stickyModifiersRef.current;
+      const adaptedChordProbe = activeIsDesktop
+        ? adaptHidForTargetDesktop(
+            resolvedKey?.usage ?? 0,
+            chordMods,
+            targetNow.capabilities.node_kind,
+            smartMacWinMap
+          )
+        : null;
+      const targetPrimaryModMask =
+        targetNow.capabilities.node_kind === "mac_os_desktop" ? 0x88 : 0x11;
+      const isPrimaryClipboardMod =
         !e.altKey &&
         !e.shiftKey &&
-        effCode === "KeyV" &&
-        ((isLocalMacClient() && e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey));
+        (((isLocalMacClient() && e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey)) ||
+          Boolean(
+            adaptedChordProbe &&
+              (adaptedChordProbe.modifiers & targetPrimaryModMask) !== 0 &&
+              (adaptedChordProbe.modifiers & ~targetPrimaryModMask) === 0
+          ));
+      const isPasteChord =
+        activeIsDesktop && !e.repeat && effCode === "KeyV" && isPrimaryClipboardMod;
       if (isPasteChord) {
         e.preventDefault();
         lastStageUserInputAtRef.current = performance.now();
-        const pasteMods = keyboardEventModifiersMask(e) | stickyModifiersRef.current;
-        void syncLocalClipboardBeforePaste(hostNow, targetNow, pasteMods, true);
+        void syncLocalClipboardBeforePaste(hostNow, targetNow, chordMods, true);
         return;
+      }
+      const isCopyOrCutChord =
+        activeIsDesktop &&
+        !e.repeat &&
+        (effCode === "KeyC" || effCode === "KeyX") &&
+        isPrimaryClipboardMod;
+      if (isCopyOrCutChord) {
+        triggerRemoteClipboardPollAfterCopy(hostNow, targetNow);
       }
 
       const rawUsage = fullHidKeyboard
@@ -4300,16 +4653,57 @@ export default function App() {
         shift: boolean,
         alt: boolean,
         meta: boolean,
-        capsLock: boolean
+        capsLock: boolean,
+        numLock?: boolean
       ) => void;
+    };
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el) return false;
+      const htmlEl = el as HTMLElement;
+      const tag = htmlEl.tagName?.toLowerCase();
+      return (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(htmlEl.isContentEditable)
+      );
     };
     const shouldCaptureNativeHwKeys = Boolean(
       activeHostId &&
         activeTargetId &&
+        !viewOnlyMode &&
         (windowView.kind === "vm" || hasStandaloneReq || activeSection === "stage")
     );
+    const syncDesktopSystemKeyCapture = () => {
+      const allowDesktopGrab = Boolean(
+        !isMobileClient() &&
+          shouldCaptureNativeHwKeys &&
+          activeIsDesktop &&
+          stageShortcutPrefs.captureSystemShortcuts &&
+          !isEditableElement(document.activeElement)
+      );
+      void remoteApi.setNativeSystemKeyCapture(allowDesktopGrab);
+    };
     winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(shouldCaptureNativeHwKeys);
-    winAny.__kukuOnNativeHardwareKey = (code, down, repeat, ctrl, shift, alt, meta, capsLock) => {
+    syncDesktopSystemKeyCapture();
+
+    const onFocusChangeForGrab = () => {
+      syncDesktopSystemKeyCapture();
+    };
+    document.addEventListener("focusin", onFocusChangeForGrab);
+    document.addEventListener("focusout", onFocusChangeForGrab);
+
+    winAny.__kukuOnNativeHardwareKey = (
+      code,
+      down,
+      repeat,
+      ctrl,
+      shift,
+      alt,
+      meta,
+      capsLock,
+      numLock
+    ) => {
       const activeEl = document.activeElement as HTMLElement | null;
       const activeTag = activeEl?.tagName?.toLowerCase();
       if (
@@ -4327,6 +4721,26 @@ export default function App() {
       const hostNow = activeHostObjRef.current;
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
+      if (
+        down &&
+        !repeat &&
+        activeIsDesktop &&
+        ctrl &&
+        alt &&
+        !meta &&
+        !shift &&
+        code === "KeyM" &&
+        hostNow.targets.length > 1
+      ) {
+        releaseAllHeldKeys(true);
+        const curIdx = hostNow.targets.findIndex((tg) => tg.id === targetNow.id);
+        const nextTg =
+          hostNow.targets[(curIdx >= 0 ? curIdx + 1 : 0) % hostNow.targets.length];
+        if (nextTg) {
+          handleSelectStageTargetRef.current?.(hostNow, nextTg);
+        }
+        return;
+      }
       const resolved = resolveKeyboardEventHid({ code });
       const rawUsage = fullHidKeyboard ? resolved?.usage : ANDROID_HID_MAP[code];
       if (rawUsage === undefined) return;
@@ -4335,9 +4749,13 @@ export default function App() {
       if (shift) rawMods |= 0x02;
       if (alt) rawMods |= 0x04;
       if (meta) rawMods |= 0x08;
-      const lockFlags = activeIsDesktop
-        ? HID_LOCK_CAPS_SYNC | (capsLock ? HID_LOCK_CAPS_ON : 0)
-        : 0;
+      let lockFlags = 0;
+      if (activeIsDesktop) {
+        lockFlags = HID_LOCK_CAPS_SYNC | (capsLock ? HID_LOCK_CAPS_ON : 0);
+        if (typeof numLock === "boolean") {
+          lockFlags |= HID_LOCK_NUM_SYNC | (numLock ? HID_LOCK_NUM_ON : 0);
+        }
+      }
       const adapted = activeIsDesktop
         ? adaptHidForTargetDesktop(
             rawUsage,
@@ -4375,12 +4793,56 @@ export default function App() {
       }
     };
 
+    const myWinLabel = getCurrentWindowLabel();
+    let unlistenNativeSystemKey: (() => void) | undefined;
+    let effectDisposed = false;
+    void listen<{
+      windowLabel?: string;
+      code: string;
+      down: boolean;
+      repeat: boolean;
+      ctrl: boolean;
+      shift: boolean;
+      alt: boolean;
+      meta: boolean;
+      capsLock: boolean;
+      numLock?: boolean;
+    }>("native-system-key-event", (ev) => {
+      const p = ev.payload;
+      if (!p || !p.code) return;
+      if (myWinLabel && p.windowLabel && p.windowLabel !== myWinLabel) {
+        return;
+      }
+      winAny.__kukuOnNativeHardwareKey?.(
+        p.code,
+        Boolean(p.down),
+        Boolean(p.repeat),
+        Boolean(p.ctrl),
+        Boolean(p.shift),
+        Boolean(p.alt),
+        Boolean(p.meta),
+        Boolean(p.capsLock),
+        typeof p.numLock === "boolean" ? p.numLock : undefined
+      );
+    }).then((fn) => {
+      if (effectDisposed) {
+        fn();
+      } else {
+        unlistenNativeSystemKey = fn;
+      }
+    });
+
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      effectDisposed = true;
+      unlistenNativeSystemKey?.();
+      document.removeEventListener("focusin", onFocusChangeForGrab);
+      document.removeEventListener("focusout", onFocusChangeForGrab);
       winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(false);
+      void remoteApi.setNativeSystemKeyCapture(false);
       delete winAny.__kukuOnNativeHardwareKey;
       quickExitRef.current.reset();
       releaseAllHeldKeys();
@@ -4396,6 +4858,8 @@ export default function App() {
     activeTargetNodeKind,
     activeIsDesktop,
     smartMacWinMap,
+    viewOnlyMode,
+    stageShortcutPrefs.captureSystemShortcuts,
     windowView.kind,
     hasStandaloneReq,
     activeSection,
@@ -6257,11 +6721,74 @@ export default function App() {
           flushPendingMouseMove();
           const buttons = mouseButtonMask(e, true);
           heldMouseButtonsRef.current = buttons;
+          if ((buttons & 0x01) !== 0 && !isMobileClient()) {
+            remoteDragProbeRef.current = {
+              active: true,
+              downAt: nowMs,
+              startX: e.clientX,
+              startY: e.clientY,
+              probedCount: 0,
+              probeInFlight: false,
+            };
+            if (activeRemoteFileDragRef.current) {
+              setActiveRemoteFileDrag(null);
+            }
+          }
           void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
         } else if (phase === "move") {
           const buttons = isExternalTrackpadTouchClick
             ? heldMouseButtonsRef.current || 0x01
             : e.buttons & 0x1f;
+          if ((buttons & 0x01) === 0) {
+            remoteDragProbeRef.current.active = false;
+            if (activeRemoteFileDragRef.current) {
+              setActiveRemoteFileDrag(null);
+            }
+          } else if (!isMobileClient()) {
+            const probe = remoteDragProbeRef.current;
+            const curDrag = activeRemoteFileDragRef.current;
+            if (
+              probe.active &&
+              !curDrag &&
+              !probe.probeInFlight &&
+              probe.probedCount < 2 &&
+              Math.hypot(e.clientX - probe.startX, e.clientY - probe.startY) >= 18 &&
+              nowMs - probe.downAt >= (probe.probedCount === 0 ? 150 : 480)
+            ) {
+              probe.probeInFlight = true;
+              probe.probedCount += 1;
+              const targetIdSnap = activeTarget.id;
+              void remoteApi
+                .inspectRemoteActiveDrag(targetIdSnap)
+                .then((res) => {
+                  probe.probeInFlight = false;
+                  if (
+                    remoteDragProbeRef.current.active &&
+                    res.active &&
+                    res.files.length > 0 &&
+                    activeTargetObjRef.current?.id === targetIdSnap
+                  ) {
+                    setActiveRemoteFileDrag({ files: res.files, hovered: false });
+                  }
+                })
+                .catch(() => {
+                  probe.probeInFlight = false;
+                });
+            } else if (curDrag) {
+              const dockEl = document.querySelector(".kr-stage-remote-dragout-dock");
+              const dockRect = dockEl?.getBoundingClientRect();
+              const isInsideDock = Boolean(
+                dockRect &&
+                  e.clientX >= dockRect.left &&
+                  e.clientX <= dockRect.right &&
+                  e.clientY >= dockRect.top &&
+                  e.clientY <= dockRect.bottom
+              );
+              if (curDrag.hovered !== isInsideDock) {
+                setActiveRemoteFileDrag({ ...curDrag, hovered: isInsideDock });
+              }
+            }
+          }
           if (pendingMouseHoverRef.current && pendingMouseHoverRef.current.buttons !== buttons) {
             flushPendingMouseMove();
           }
@@ -6288,6 +6815,25 @@ export default function App() {
           flushPendingMouseMove();
           const buttons = isExternalTrackpadTouchClick ? 0 : e.buttons & 0x1f;
           heldMouseButtonsRef.current = buttons;
+          remoteDragProbeRef.current.active = false;
+          const curDrag = activeRemoteFileDragRef.current;
+          if (curDrag && curDrag.files.length > 0) {
+            const winW = window.innerWidth || 0;
+            const winH = window.innerHeight || 0;
+            const droppedOutsideWindow =
+              winW > 0 &&
+              winH > 0 &&
+              (e.clientX <= 3 || e.clientY <= 3 || e.clientX >= winW - 3 || e.clientY >= winH - 3);
+            setActiveRemoteFileDrag(null);
+            if (curDrag.hovered || droppedOutsideWindow) {
+              void remoteApi
+                .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, "escape")
+                .catch(() => {});
+              void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
+              void completeRemoteFileDragToLocal(activeHost, activeTarget, curDrag.files);
+              return;
+            }
+          }
           void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
         }
         return;
@@ -7836,38 +8382,144 @@ export default function App() {
     ]
   );
 
-  // Native drag-drop + remote file clipboard listeners while connected on stage
+  // Native drag-drop + remote file clipboard listeners while connected
   useEffect(() => {
+    const isConnected = Boolean(activeHost?.connected);
     const inStage =
-      (activeSection === "stage" || windowView.kind === "vm") && Boolean(activeHost?.connected);
+      (activeSection === "stage" || windowView.kind === "vm") && isConnected;
+    const inTransferPane =
+      (activeSection === "transfer" || activeSection === "apps") && isConnected;
     if (!inStage) {
       setStageDragOver(false);
+      setActiveRemoteFileDrag(null);
+    }
+    if (!isConnected) {
       return;
     }
     let unlistenDrop: (() => void) | undefined;
     let unlistenClip: (() => void) | undefined;
+    let unlistenDragDlProgress: (() => void) | undefined;
+
+    const mapNativeDropCoordsToRemoteNorm = (
+      physX?: number,
+      physY?: number
+    ): { normX: number; normY: number; clientX: number; clientY: number } | null => {
+      if (typeof physX !== "number" || typeof physY !== "number") return null;
+      const dpr = window.devicePixelRatio || 1;
+      const clientX = physX / dpr;
+      const clientY = physY / dpr;
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        return { normX: lastDesktopPosRef.current.x, normY: lastDesktopPosRef.current.y, clientX, clientY };
+      }
+      const metrics = !isMobileClient() ? stageMetricsRef.current : null;
+      const wrapEl = stageWrapRef.current ?? stageBoxRef.current ?? canvas;
+      const wrapRect = wrapEl.getBoundingClientRect();
+      if (metrics && wrapRect.width > 0 && wrapRect.height > 0) {
+        const { nx, ny } = projectClientToStageNorm({
+          clientX,
+          clientY,
+          viewportClientLeft: wrapRect.left,
+          viewportClientTop: wrapRect.top,
+          viewportClientWidth: wrapRect.width,
+          viewportClientHeight: wrapRect.height,
+          metrics,
+          cssRotated90: false,
+        });
+        return {
+          normX: Math.round(Math.min(1, Math.max(0, nx)) * 65535),
+          normY: Math.round(Math.min(1, Math.max(0, ny)) * 65535),
+          clientX,
+          clientY,
+        };
+      }
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return { normX: lastDesktopPosRef.current.x, normY: lastDesktopPosRef.current.y, clientX, clientY };
+      }
+      const nx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const ny = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+      return { normX: Math.round(nx * 65535), normY: Math.round(ny * 65535), clientX, clientY };
+    };
 
     void listen<{
       kind?: string;
       paths?: string[];
       filePaths?: string[];
+      x?: number;
+      y?: number;
     }>("kuku://native-drag-drop", (ev) => {
       const p = ev.payload;
       if (!p) return;
       const kind = String(p.kind ?? "");
+      const mapped = mapNativeDropCoordsToRemoteNorm(p.x, p.y);
+      if (inTransferPane) {
+        window.dispatchEvent(
+          new CustomEvent("kuku:transfer-native-drop", {
+            detail: {
+              kind,
+              paths: p.paths ?? p.filePaths ?? [],
+              clientX: mapped?.clientX ?? 0,
+              clientY: mapped?.clientY ?? 0,
+            },
+          })
+        );
+        return;
+      }
+      if (!inStage) return;
       if (kind === "enter" || kind === "over") {
         setStageDragOver(true);
+        if (mapped && activeHostObjRef.current && !viewOnlyModeRef.current) {
+          lastDesktopPosRef.current = { x: mapped.normX, y: mapped.normY };
+          const now = performance.now();
+          if (now - lastNativeDragHoverForwardAtRef.current >= 32) {
+            lastNativeDragHoverForwardAtRef.current = now;
+            void remoteApi.sendRemotePointer(
+              activeHostObjRef.current.host_id,
+              false,
+              0,
+              mapped.normX,
+              mapped.normY
+            );
+          }
+        }
       } else if (kind === "leave" || kind === "cancel") {
         setStageDragOver(false);
       } else if (kind === "drop" || (!kind && (p.paths?.length || p.filePaths?.length))) {
         setStageDragOver(false);
         const paths = p.paths ?? p.filePaths ?? [];
         if (paths.length > 0) {
-          void handleDroppedNativePaths(paths);
+          const dropPos = mapped ? { x: mapped.normX, y: mapped.normY } : null;
+          void handleDroppedNativePaths(paths, dropPos);
         }
       }
     }).then((fn) => {
       unlistenDrop = fn;
+    });
+
+    void listen<{
+      active?: boolean;
+      done_count?: number;
+      total_count?: number;
+      transferred_bytes?: number;
+      total_bytes?: number;
+      active_file_name?: string;
+    }>("remote-drag-download-progress", (ev) => {
+      const p = ev.payload;
+      if (!p || !p.active) return;
+      setStageTransferProgress((prev) => ({
+        active: true,
+        direction: "download",
+        doneCount: Number(p.done_count ?? 0) || 0,
+        totalCount: Math.max(1, Number(p.total_count ?? 1) || 1),
+        transferredBytes: Number(p.transferred_bytes ?? 0) || 0,
+        totalBytes: Number(p.total_bytes ?? 0) || 0,
+        activeFileName: String(p.active_file_name ?? ""),
+        stagedLocalPaths: prev?.stagedLocalPaths,
+        error: null,
+      }));
+    }).then((fn) => {
+      unlistenDragDlProgress = fn;
     });
 
     void listen<{
@@ -7909,9 +8561,7 @@ export default function App() {
         : [];
       const targetId = p.targetId ?? p.target_id ?? activeTargetIdRef.current ?? undefined;
       if (files.length > 0) {
-        const totalBytes = files
-          .filter((f) => !f.isDir)
-          .reduce((acc, f) => acc + f.sizeBytes, 0);
+        const totalBytes = files.reduce((acc, f) => acc + Math.max(0, f.sizeBytes), 0);
         if (autoClipboardRef.current && !isMobileUi && totalBytes <= 100 * 1024 * 1024) {
           void remoteApi
             .syncRemoteClipboardFilesToLocal(
@@ -7919,6 +8569,10 @@ export default function App() {
               files.map((f) => f.remotePath)
             )
             .then((res) => {
+              if (res.seq > 0) {
+                lastSyncedLocalClipSeqRef.current = res.seq;
+                lastLocalSeqAtRemoteCopyRef.current = res.seq;
+              }
               const cnt = res.stagedPaths.length || files.length;
               showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count: cnt }));
             })
@@ -7936,6 +8590,7 @@ export default function App() {
     return () => {
       unlistenDrop?.();
       unlistenClip?.();
+      unlistenDragDlProgress?.();
     };
   }, [activeHost?.connected, activeSection, handleDroppedNativePaths, isMobileUi, showToast, windowView.kind]);
 
@@ -8265,6 +8920,14 @@ export default function App() {
       }}
       smartMacWinMap={smartMacWinMap}
       onToggleSmartMacWinMap={() => setSmartMacWinMap((v) => !v)}
+      captureSystemShortcuts={stageShortcutPrefs.captureSystemShortcuts}
+      onToggleCaptureSystemShortcuts={() => {
+        const nextPrefs = saveStageShortcutPreferences({
+          ...stageShortcutPrefs,
+          captureSystemShortcuts: !stageShortcutPrefs.captureSystemShortcuts,
+        });
+        setStageShortcutPrefs(nextPrefs);
+      }}
       stickyModifiers={stickyModifiers}
       onToggleStickyModifier={handleToggleStickyModifier}
       onSetStickyModifiers={handleSetStickyModifiers}
@@ -8496,6 +9159,25 @@ export default function App() {
       onStageDragOverChange={setStageDragOver}
       stageTransferProgress={stageTransferProgress}
       onDismissTransferProgress={() => setStageTransferProgress(null)}
+      activeRemoteFileDrag={activeRemoteFileDrag}
+      onRemoteDragDockHoverChange={(hovered) => {
+        setActiveRemoteFileDrag((prev) => (prev ? { ...prev, hovered } : null));
+      }}
+      onDropRemoteFilesToLocal={() => {
+        if (!activeHost || !activeTarget || !activeRemoteFileDrag) return;
+        const filesSnap = activeRemoteFileDrag.files;
+        setActiveRemoteFileDrag(null);
+        void remoteApi
+          .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, "escape")
+          .catch(() => {});
+        void completeRemoteFileDragToLocal(activeHost, activeTarget, filesSnap);
+      }}
+      onStartNativeFileDrag={(paths) => {
+        void remoteApi.startNativeFileDrag(paths);
+      }}
+      onRevealLocalPath={(path) => {
+        void remoteApi.revealLocalPathInFolder(path);
+      }}
       pendingApkDropPrompt={pendingApkDropPrompt}
       onResolveApkDropPrompt={(action) => {
         void handleResolveApkDropPrompt(action);

@@ -13,7 +13,10 @@ import type {
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { formatCleanPeerAddr, isHostOnLan } from "../utils/lanTransport";
-import { computeMatchedSecondDisplayResolution } from "./WirelessSecondDisplayModal";
+import {
+  computeMatchedSecondDisplayResolution,
+  shouldAutoEnableHiDpi,
+} from "./WirelessSecondDisplayModal";
 import {
   formatRemoteHostOtaBytes,
   getRemoteHostOtaStageLabel,
@@ -121,6 +124,8 @@ interface MobileControlCenterProps {
   onPasteLocalBundleToRemote?: () => void;
   hostCursorHidden?: boolean;
   onToggleHostCursorHidden?: () => void;
+  hiDpiOverride?: boolean;
+  onChangeHiDpiOverride?: (enabled: boolean) => void;
   onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onSendKeyCombo?: (combo: string) => void;
@@ -395,6 +400,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onPasteLocalBundleToRemote,
     hostCursorHidden = false,
     onToggleHostCursorHidden,
+    hiDpiOverride,
+    onChangeHiDpiOverride,
     onTrackVirtualDisplay,
     onUntrackVirtualDisplay,
     onSendKeyCombo,
@@ -419,6 +426,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
   const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
+  const [virtualDispHiDpi, setVirtualDispHiDpi] = useState<boolean>(() =>
+    shouldAutoEnableHiDpi(isMacTarget)
+  );
+  const [virtualDispHiDpiTouched, setVirtualDispHiDpiTouched] = useState(false);
   const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
     loadStageShortcutPreferences()
   );
@@ -437,6 +448,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       window.removeEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
     };
   }, []);
+
+  useEffect(() => {
+    if (!virtualDispHiDpiTouched) {
+      setVirtualDispHiDpi(shouldAutoEnableHiDpi(isMacTarget));
+    }
+  }, [isMacTarget, virtualDispHiDpiTouched]);
 
   useEffect(() => {
     if (!open || page !== "display" || !isDesktopTarget || !activeHost?.connected || !activeTarget) {
@@ -897,79 +914,167 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
           <>
             {renderBackHeader(t("kuku.menuDisplay"))}
 
-            {isDesktopTarget && activeTarget && (
-              <>
-                <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
-                  {t("stage.proHostDisplayResLabel")}
-                </div>
-                <div className="kr-kuku-card-group" style={{ padding: "8px 10px" }}>
-                  <select
-                    aria-label="mobile-host-display-resolution"
-                    className="kr-input"
-                    disabled={switchingDisplayRes}
-                    value={(() => {
-                      const cur = displayModesInfo?.current ?? activeTarget.resolution;
-                      const orig = displayModesInfo?.original ?? activeTarget.resolution;
-                      if (cur[0] === orig[0] && cur[1] === orig[1]) return "restore";
-                      return `${cur[0]}x${cur[1]}`;
-                    })()}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      let w = 0;
-                      let h = 0;
-                      if (raw !== "restore") {
-                        const parts = raw.split("x").map(Number);
-                        if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
-                          w = parts[0];
-                          h = parts[1];
-                        } else {
-                          return;
+            {isDesktopTarget && activeTarget && (() => {
+              const effectiveHiDpiOn =
+                displayModesInfo?.current_hi_dpi !== undefined
+                  ? Boolean(displayModesInfo.current_hi_dpi)
+                  : hiDpiOverride ?? shouldAutoEnableHiDpi(isMacTarget);
+              const canToggleHostHiDpi =
+                displayModesInfo == null ||
+                displayModesInfo.supports_hi_dpi !== false ||
+                isMacTarget ||
+                Boolean(activeTarget.capabilities.desktop?.is_virtual);
+              return (
+                <>
+                  <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+                    {t("stage.proHostDisplayResLabel")}
+                  </div>
+                  <div className="kr-kuku-card-group" style={{ padding: "8px 10px", gap: 10 }}>
+                    <select
+                      aria-label="mobile-host-display-resolution"
+                      className="kr-input"
+                      disabled={switchingDisplayRes}
+                      value={(() => {
+                        const cur = displayModesInfo?.current ?? activeTarget.resolution;
+                        const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                        if (cur[0] === orig[0] && cur[1] === orig[1]) return "restore";
+                        return `${cur[0]}x${cur[1]}`;
+                      })()}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        let w = 0;
+                        let h = 0;
+                        if (raw !== "restore") {
+                          const parts = raw.split("x").map(Number);
+                          if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+                            w = parts[0];
+                            h = parts[1];
+                          } else {
+                            return;
+                          }
                         }
-                      }
-                      setSwitchingDisplayRes(true);
-                      void remoteApi
-                        .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, w, h)
-                        .then(() =>
-                          remoteApi
-                            .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
-                            .catch(() => null)
-                        )
-                        .then((fresh) => {
-                          if (fresh) setDisplayModesInfo(fresh);
-                          void remoteApi.refreshHostTargets(activeHost.host_id).catch(() => {});
-                        })
-                        .catch(() => {})
-                        .finally(() => setSwitchingDisplayRes(false));
-                    }}
-                    style={{ width: "100%", height: 34, fontSize: 12.5 }}
-                  >
-                    {(() => {
-                      const orig = displayModesInfo?.original ?? activeTarget.resolution;
-                      const modes = displayModesInfo?.modes ?? [
-                        { width: orig[0], height: orig[1], is_native: true },
-                      ];
-                      return (
-                        <>
-                          <option value="restore">
-                            {t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] })}
-                          </option>
-                          {modes
-                            .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
-                            .map((m) => (
-                              <option
-                                key={`${m.width}x${m.height}`}
-                                value={`${m.width}x${m.height}`}
-                              >
-                                {m.width}×{m.height}
-                              </option>
-                            ))}
-                        </>
-                      );
-                    })()}
-                  </select>
-                </div>
-              </>
-            )}
+                        const reqHiDpi =
+                          raw === "restore"
+                            ? null
+                            : hiDpiOverride ?? (effectiveHiDpiOn ? true : null);
+                        setSwitchingDisplayRes(true);
+                        void remoteApi
+                          .setRemoteDisplayResolution(
+                            activeHost.host_id,
+                            activeTarget.id,
+                            w,
+                            h,
+                            reqHiDpi
+                          )
+                          .then(() =>
+                            remoteApi
+                              .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+                              .catch(() => null)
+                          )
+                          .then((fresh) => {
+                            if (fresh) setDisplayModesInfo(fresh);
+                            void remoteApi.refreshHostTargets(activeHost.host_id).catch(() => {});
+                          })
+                          .catch(() => {})
+                          .finally(() => setSwitchingDisplayRes(false));
+                      }}
+                      style={{ width: "100%", height: 34, fontSize: 12.5 }}
+                    >
+                      {(() => {
+                        const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                        const modes = displayModesInfo?.modes ?? [
+                          { width: orig[0], height: orig[1], is_native: true },
+                        ];
+                        return (
+                          <>
+                            <option value="restore">
+                              {t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] })}
+                            </option>
+                            {modes
+                              .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
+                              .map((m) => (
+                                <option
+                                  key={`${m.width}x${m.height}`}
+                                  value={`${m.width}x${m.height}`}
+                                >
+                                  {m.width}×{m.height}
+                                  {m.has_hi_dpi && (effectiveHiDpiOn || !m.has_lo_dpi)
+                                    ? " (HiDPI)"
+                                    : ""}
+                                </option>
+                              ))}
+                          </>
+                        );
+                      })()}
+                    </select>
+
+                    {canToggleHostHiDpi && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          paddingTop: 2,
+                        }}
+                      >
+                        <span style={{ fontSize: 13, color: "#f4f4f5" }}>
+                          {t("stage.hiDpiToggleLabel")}
+                        </span>
+                        <ToggleSwitch
+                          checked={effectiveHiDpiOn}
+                          onChange={() => {
+                            if (switchingDisplayRes) return;
+                            const nextHiDpi = !effectiveHiDpiOn;
+                            onChangeHiDpiOverride?.(nextHiDpi);
+                            if (!virtualDispHiDpiTouched) {
+                              setVirtualDispHiDpi(nextHiDpi);
+                            }
+                            const cur = displayModesInfo?.current ?? activeTarget.resolution;
+                            const reqW = cur[0] || activeTarget.resolution[0] || 1920;
+                            const reqH = cur[1] || activeTarget.resolution[1] || 1080;
+                            setSwitchingDisplayRes(true);
+                            void remoteApi
+                              .setRemoteDisplayResolution(
+                                activeHost.host_id,
+                                activeTarget.id,
+                                reqW,
+                                reqH,
+                                nextHiDpi
+                              )
+                              .then(() =>
+                                remoteApi
+                                  .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+                                  .catch(() => null)
+                              )
+                              .then((fresh) => {
+                                if (fresh) setDisplayModesInfo(fresh);
+                                const applied = fresh?.current ?? [reqW, reqH];
+                                onShowToast?.(
+                                  t(
+                                    nextHiDpi
+                                      ? "stage.hiDpiEnabledToast"
+                                      : "stage.hiDpiDisabledToast",
+                                    { res: `${applied[0]}×${applied[1]}` }
+                                  )
+                                );
+                                void remoteApi
+                                  .refreshHostTargets(activeHost.host_id)
+                                  .catch(() => {});
+                                void remoteApi
+                                  .requestRemoteKeyframe(activeHost.host_id)
+                                  .catch(() => {});
+                              })
+                              .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                              .finally(() => setSwitchingDisplayRes(false));
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
 
             <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblFps")}</div>
             <div className="kr-kuku-card-group" style={{ padding: 10 }}>
@@ -1235,8 +1340,29 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     borderTop: "1px solid rgba(255,255,255,0.08)",
                   }}
                 >
-                  <div style={{ fontSize: 12, color: "rgba(212,212,216,0.8)" }}>
-                    {t("stage.virtualDisplaySectionTitle")}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: "rgba(212,212,216,0.8)" }}>
+                      {t("stage.virtualDisplaySectionTitle")}
+                    </span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontSize: 11.5, color: "rgba(212,212,216,0.85)" }}>
+                        {t("stage.virtualDisplayHiDpiToggle")}
+                      </span>
+                      <ToggleSwitch
+                        checked={virtualDispHiDpi}
+                        onChange={() => {
+                          setVirtualDispHiDpiTouched(true);
+                          setVirtualDispHiDpi((v) => !v);
+                        }}
+                      />
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -1261,7 +1387,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           .finally(() => setVirtualDispBusy(false));
                         return;
                       }
-                      const matched = computeMatchedSecondDisplayResolution();
+                      const matched = computeMatchedSecondDisplayResolution(isMacTarget);
                       const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
                       void remoteApi
                         .createRemoteVirtualDisplay(
@@ -1269,7 +1395,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           matched.width,
                           matched.height,
                           60,
-                          matched.hiDpi,
+                          virtualDispHiDpi,
                           null
                         )
                         .then(async (updated) => {
@@ -1320,7 +1446,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                               preset.w,
                               preset.h,
                               preset.hz,
-                              false,
+                              virtualDispHiDpi,
                               null
                             )
                             .then(async (updated) => {
