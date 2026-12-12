@@ -1130,10 +1130,12 @@ unsafe fn read_d3d11_mapped_to_rgba(
 
                 if is_rgb10 {
                     for (src_px, dst_px) in raw_buf
-                        .chunks_exact(4)
-                        .zip(out_rgba_row.chunks_exact_mut(4))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(out_rgba_row.as_chunks_mut::<4>().0.iter_mut())
                     {
-                        let px = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
+                        let px = u32::from_le_bytes(*src_px);
                         dst_px[0] = ((px & 0x3ff) >> 2) as u8;
                         dst_px[1] = (((px >> 10) & 0x3ff) >> 2) as u8;
                         dst_px[2] = (((px >> 20) & 0x3ff) >> 2) as u8;
@@ -1141,8 +1143,10 @@ unsafe fn read_d3d11_mapped_to_rgba(
                     }
                 } else if let Some(table) = lut {
                     for (src_px, dst_px) in raw_buf
-                        .chunks_exact(8)
-                        .zip(out_rgba_row.chunks_exact_mut(4))
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(out_rgba_row.as_chunks_mut::<4>().0.iter_mut())
                     {
                         let r16 = u16::from_le_bytes([src_px[0], src_px[1]]) as usize;
                         let g16 = u16::from_le_bytes([src_px[2], src_px[3]]) as usize;
@@ -12219,12 +12223,12 @@ mod win_unit_tests {
             .expect("read_d3d11_mapped_to_rgba must succeed");
             assert_eq!((out_w, out_h), (exp_w, exp_h));
             for row in rgba.chunks_exact((out_w as usize) * 4) {
-                let row_max = row.chunks_exact(4).map(|px| px[0]).max().unwrap_or(0);
+                let row_max = row.as_chunks::<4>().0.iter().map(|px| px[0]).max().unwrap_or(0);
                 assert!(row_max >= 64, "1px vertical stroke dropped out at max_h={max_h}");
             }
             let best_h = rgba
                 .chunks_exact((out_w as usize) * 4)
-                .map(|row| row.chunks_exact(4).map(|px| px[0]).min().unwrap_or(0))
+                .map(|row| row.as_chunks::<4>().0.iter().map(|px| px[0]).min().unwrap_or(0))
                 .max()
                 .unwrap_or(0);
             assert!(best_h >= 64, "1px horizontal stroke dropped out at max_h={max_h}");

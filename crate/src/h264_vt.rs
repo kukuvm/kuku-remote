@@ -112,7 +112,9 @@ fn blend_rgba_bilinear_scanline(
 ) {
     if wy == 0 {
         for (((out_px, &s0_px), &s1_px), &w_x) in dst_row
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(sx0.iter())
             .zip(sx1.iter())
             .zip(wx.iter())
@@ -132,7 +134,9 @@ fn blend_rgba_bilinear_scanline(
 
     let inv_wy = 256 - wy;
     for (((out_px, &s0_px), &s1_px), &w_x) in dst_row
-        .chunks_exact_mut(4)
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
         .zip(sx0.iter())
         .zip(sx1.iter())
         .zip(wx.iter())
@@ -3979,7 +3983,7 @@ mod cross_platform_h264_tests {
                         out_row.fill(255);
                     } else {
                         out_row.fill(0);
-                        for px in out_row.chunks_exact_mut(4) {
+                        for px in out_row.as_chunks_mut::<4>().0 {
                             px[3] = 255;
                         }
                         let v_off = line_x * 4;
@@ -3997,7 +4001,7 @@ mod cross_platform_h264_tests {
                 // 1) Every output row `dy` MUST retain the 1px vertical white line (`max_r > 0`)
                 for dy in 0..(dst_h as usize) {
                     let row = &dst[dy * (dst_w as usize) * 4..(dy + 1) * (dst_w as usize) * 4];
-                    let max_v = row.chunks_exact(4).map(|px| px[0]).max().unwrap_or(0);
+                    let max_v = row.as_chunks::<4>().0.iter().map(|px| px[0]).max().unwrap_or(0);
                     assert!(
                         max_v >= 64,
                         "1px vertical line at x={line_x} dropped out on row dy={dy} ({SRC_W}x{SRC_H} -> {dst_w}x{dst_h}): max_v={max_v}"
@@ -4008,7 +4012,7 @@ mod cross_platform_h264_tests {
                 let mut best_row_min = 0u8;
                 for dy in 0..(dst_h as usize) {
                     let row = &dst[dy * (dst_w as usize) * 4..(dy + 1) * (dst_w as usize) * 4];
-                    let row_min = row.chunks_exact(4).map(|px| px[0]).min().unwrap_or(0);
+                    let row_min = row.as_chunks::<4>().0.iter().map(|px| px[0]).min().unwrap_or(0);
                     best_row_min = best_row_min.max(row_min);
                 }
                 assert!(
