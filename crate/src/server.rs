@@ -888,6 +888,19 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
         Err("当前被控设备暂不支持远程切换系统屏幕分辨率".into())
     }
+    /// Switches the controlled host's display resolution with explicit persistence scope:
+    /// when `permanent` is `true`, commits the mode to OS display configuration without
+    /// session-exit rollback.
+    fn set_display_resolution_with_scope(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        _permanent: bool,
+    ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
+        self.set_display_resolution(target_id, width, height, hi_dpi)
+    }
     /// Creates a dynamic extended virtual display on desktop hosts (`macOS CGVirtualDisplay` / Windows IDD / Linux X11).
     fn create_virtual_display(
         &self,
@@ -8402,21 +8415,23 @@ async fn handle_rpc_text(
             width,
             height,
             hi_dpi,
+            permanent,
         } => {
+            let scope_tag = if permanent { ":permanent" } else { "" };
             let act_detail = if width == 0 || height == 0 {
-                "restore_native".to_owned()
+                format!("restore_native{scope_tag}")
             } else {
                 match hi_dpi {
-                    Some(true) => format!("{width}x{height}@hidpi"),
-                    Some(false) => format!("{width}x{height}@1x"),
-                    None => format!("{width}x{height}"),
+                    Some(true) => format!("{width}x{height}@hidpi{scope_tag}"),
+                    Some(false) => format!("{width}x{height}@1x{scope_tag}"),
+                    None => format!("{width}x{height}{scope_tag}"),
                 }
             };
             backend.on_controller_activity(session_id, "display_resolution", Some(&act_detail));
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             match tokio::task::spawn_blocking(move || {
-                b.set_display_resolution(&tid, width, height, hi_dpi)
+                b.set_display_resolution_with_scope(&tid, width, height, hi_dpi, permanent)
             })
             .await
             {
@@ -8438,13 +8453,17 @@ async fn handle_rpc_text(
                     }
                     backend.request_h264_keyframe(&target_id);
                     let suffix = if applied.hi_dpi { " (HiDPI)" } else { "" };
+                    let perm_suffix = if permanent { " [permanent]" } else { "" };
                     vec![
-                        KrpRpcMessage::TargetsSnapshot {
-                            targets: backend.list_targets(),
-                        },
                         KrpRpcMessage::ActionOk {
                             action: "set_display_resolution".into(),
-                            detail: format!("{}x{}{suffix}", applied.logical.0, applied.logical.1),
+                            detail: format!(
+                                "{}x{}{suffix}{perm_suffix}",
+                                applied.logical.0, applied.logical.1
+                            ),
+                        },
+                        KrpRpcMessage::TargetsSnapshot {
+                            targets: backend.list_targets(),
                         },
                     ]
                 }

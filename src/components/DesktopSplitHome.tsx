@@ -24,7 +24,10 @@ import {
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
 import { GroupFolderIcon, KukuLogo, SearchIcon, WirelessSecondDisplayIcon } from "./Icons";
-import { isHostOnLan } from "../utils/lanTransport";
+import {
+  resolveHostTransportSummary,
+  resolveIncomingControllerTransport,
+} from "../utils/lanTransport";
 import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
 import {
   BentoDeviceHomeView,
@@ -1163,6 +1166,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               ? `${t("proHome.statusOffline")} · ${offlineAgo}`
                               : t("proHome.statusOffline")}
                           </span>
+                          {item.kind === "connected" && (() => {
+                            const chip = resolveHostTransportSummary(t, item.host, {
+                              compact: true,
+                            });
+                            return (
+                              <span
+                                className={`kr-pro-transport-chip ${chip.tone}`}
+                                style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+                              >
+                                {chip.shortLabel}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
                     </button>
@@ -1226,6 +1242,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                 ? t("proHome.statusOnline")
                                 : t("proHome.statusOffline")}
                             </span>
+                            {item.kind === "connected" && (() => {
+                              const chip = resolveHostTransportSummary(t, item.host, {
+                                compact: true,
+                              });
+                              return (
+                                <span
+                                  className={`kr-pro-transport-chip ${chip.tone}`}
+                                  style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+                                >
+                                  {chip.shortLabel}
+                                </span>
+                              );
+                            })()}
                           </div>
                         </div>
                       </button>
@@ -1912,7 +1941,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
                       <div className="kr-pro-controlling-card" style={{ maxWidth: 1340, margin: "0 auto", width: "100%" }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                             <span className="kr-pro-state-dot controlled" />
                             <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
                               {t("proHome.controllingBadge")} ·{" "}
@@ -1920,6 +1949,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                 count: agentHostStatus!.active_controllers!.length,
                               })}
                             </span>
+                            {(() => {
+                              const primaryCtrl = agentHostStatus!.active_controllers![0];
+                              if (!primaryCtrl) return null;
+                              const chip = resolveIncomingControllerTransport(t, primaryCtrl);
+                              return (
+                                <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                                  {chip.label}
+                                </span>
+                              );
+                            })()}
                           </div>
                           <button
                             type="button"
@@ -1997,23 +2036,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             <span>
                               {resTuple[0]}×{resTuple[1]} · {fpsVal}Hz
                             </span>
-                            {selectedItem.kind === "connected" && (
-                              <>
-                                <span>·</span>
-                                <span>
-                                  {selectedItem.host.transport_kind === "direct_p2p"
-                                    ? isHostOnLan(selectedItem.host)
-                                      ? t("hosts.pathLanDirect")
-                                      : t("hosts.pathDirectP2p")
-                                    : selectedItem.host.transport_kind === "self_hosted_relay"
-                                    ? t("hosts.pathSelfHosted")
-                                    : t("hosts.pathOfficialRelay")}
-                                  {selectedItem.host.rtt_ms > 0
-                                    ? ` (${selectedItem.host.rtt_ms}ms)`
-                                    : ""}
-                                </span>
-                              </>
-                            )}
+                            {selectedItem.kind === "connected" && (() => {
+                              const chip = resolveHostTransportSummary(t, selectedItem.host, {
+                                compact: false,
+                                includeRtt: true,
+                              });
+                              return (
+                                <>
+                                  <span>·</span>
+                                  <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                                    {chip.label}
+                                  </span>
+                                </>
+                              );
+                            })()}
                           </div>
                         </div>
                       </div>
@@ -2485,22 +2521,28 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       </div>
 
                       <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
-                        {agentHostStatus!.active_controllers!.map((ctrl) => (
-                          <div key={ctrl.session_id} className="kr-pro-ctrl-row">
-                            <span style={{ fontWeight: 600, color: "var(--text-strong)" }}>
-                              {ctrl.client_name} ({ctrl.client_platform})
-                            </span>
-                            <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                              {account?.signed_in
-                                ? t("proHome.controllingSameAccount")
-                                : t("proHome.controllingExternal")}
-                              {" · "}
-                              {t("proHome.controllingDuration", {
-                                time: formatDurationShort(ctrl.connected_at_ms, nowTickMs),
-                              })}
-                            </span>
-                          </div>
-                        ))}
+                        {agentHostStatus!.active_controllers!.map((ctrl) => {
+                          const ctrlChip = resolveIncomingControllerTransport(t, ctrl);
+                          return (
+                            <div key={ctrl.session_id} className="kr-pro-ctrl-row">
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--text-strong)" }}>
+                                <span>{ctrl.client_name} ({ctrl.client_platform})</span>
+                                <span className={`kr-pro-transport-chip ${ctrlChip.tone}`}>
+                                  {ctrlChip.label}
+                                </span>
+                              </span>
+                              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                {account?.signed_in
+                                  ? t("proHome.controllingSameAccount")
+                                  : t("proHome.controllingExternal")}
+                                {" · "}
+                                {t("proHome.controllingDuration", {
+                                  time: formatDurationShort(ctrl.connected_at_ms, nowTickMs),
+                                })}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}

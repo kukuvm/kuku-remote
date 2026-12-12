@@ -244,6 +244,34 @@ describe("touchVirtualMouseEngine - cursor tip projection (1x, 3x, and cssRotate
     assertApprox(norm3.nx, 0.5 + (0.25 - 0.5) / 3 - 0.12);
     assertApprox(norm3.ny, 0.5 + (0.8 - 0.5) / 3 + 0.08);
   });
+
+  it("projects cursor tip identically under cssRotated90 = -90 counter-clockwise stage rotation", () => {
+    // Physical portrait screen 390x844 rotated -90deg CCW so local stageWrap is 844x390.
+    // Under rotate(-90deg), localX maps along screen -Y from wrapRect.bottom (844),
+    // and localY maps along screen +X from wrapRect.left (0).
+    // Local stageBox 692x390 centered horizontally in local 844x390 (localStageLeft = 76, localStageTop = 0):
+    // stageRect.bottom = wrapRect.bottom - 76 = 768, stageRect.top = 768 - 692 = 76,
+    // stageRect.left = 0, stageRect.width = 390, stageRect.height = 692.
+    const wrapRect = makeRect(0, 0, 390, 844);
+    const stageRect = makeRect(0, 76, 390, 692);
+
+    const bodyLeft = 249 - CURSOR_TIP_OFFSET_X_PX;
+    const bodyTop = 312 - CURSOR_TIP_OFFSET_Y_PX;
+
+    const tipClient = resolveCursorTipClientPoint(bodyLeft, bodyTop, wrapRect, -90);
+    assertApprox(tipClient.clientX, 312);
+    assertApprox(tipClient.clientY, 844 - 249);
+
+    const vp1: ViewportTransform = { zoom: 1, panX: 0, panY: 0 };
+    const norm1 = resolveCursorTipRemoteNorm(bodyLeft, bodyTop, wrapRect, stageRect, vp1, -90);
+    assertApprox(norm1.nx, 0.25);
+    assertApprox(norm1.ny, 0.8);
+
+    const vp3: ViewportTransform = { zoom: 3, panX: 0.12, panY: -0.08 };
+    const norm3 = resolveCursorTipRemoteNorm(bodyLeft, bodyTop, wrapRect, stageRect, vp3, -90);
+    assertApprox(norm3.nx, 0.5 + (0.25 - 0.5) / 3 - 0.12);
+    assertApprox(norm3.ny, 0.5 + (0.8 - 0.5) / 3 + 0.08);
+  });
 });
 
 describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via computeVirtualMouseEdgePan", () => {
@@ -252,7 +280,7 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
     wrapRect: VirtualMouseRect,
     stageRect: VirtualMouseRect,
     initialZoom: number,
-    cssRotated90: boolean
+    cssRotated90: boolean | 0 | 90 | -90
   ): void {
     const targets: Array<{ label: string; tx: 0 | 1; ty: 0 | 1; pushX: number; pushY: number }> = [
       { label: "top-left (0,0)", tx: 0, ty: 0, pushX: -4800, pushY: -4800 },
@@ -363,6 +391,8 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
     const rotatedStage = makeRect(0, 76, 390, 692);
     verifyAllFourCornersReachable(rotatedBounds, rotatedWrap, rotatedStage, 1.0, true);
     verifyAllFourCornersReachable(rotatedBounds, rotatedWrap, rotatedStage, 3.0, true);
+    verifyAllFourCornersReachable(rotatedBounds, rotatedWrap, rotatedStage, 1.0, -90);
+    verifyAllFourCornersReachable(rotatedBounds, rotatedWrap, rotatedStage, 3.0, -90);
   });
 
   it("resets zoom=1 edge pan upon collapsing while preserving user pinch-zoom > 1.005", () => {
@@ -380,6 +410,7 @@ describe("touchVirtualMouseEngine - movement curves", () => {
   it("keeps computeToggleMoveDelta strictly 1:1 and computePalmQuickDragDelta 1:1 slow vs accelerated brisk", () => {
     assert.deepEqual(computeToggleMoveDelta(14, -9, false), { dx: 14, dy: -9 });
     assert.deepEqual(computeToggleMoveDelta(14, -9, true), { dx: -9, dy: -14 });
+    assert.deepEqual(computeToggleMoveDelta(14, -9, -90), { dx: 9, dy: 14 });
 
     // Micro slow drag (speed = 1.0 <= 1.5px) stays exact 1:1 at pointerSpeed = 1.0
     const micro = computePalmQuickDragDelta(0.6, 0.8, 1.0, false);
@@ -448,11 +479,17 @@ describe("touchVirtualMouseEngine - 4-way scroll cross D-pad physics", () => {
     assert.ok(diag.wheelDy > 0);
     assert.ok(Math.hypot(diag.puckX, diag.puckY) <= CROSS_PUCK_MAX_RADIUS_PX + 1e-6);
 
-    // Rotated 90deg: raw screen +X maps to local -Y (UP -> wheelDy > 0)
+    // Rotated +90deg: raw screen +X maps to local -Y (UP -> wheelDy > 0)
     const rotatedUp = computeWheelCrossVector(30, 0, true);
     assert.equal(rotatedUp.activeDir, "up");
     assert.ok(rotatedUp.wheelDy > 0);
     assert.equal(rotatedUp.wheelDx, 0);
+
+    // Rotated -90deg: raw screen -X maps to local -Y (UP -> wheelDy > 0)
+    const rotatedNeg90Up = computeWheelCrossVector(-30, 0, -90);
+    assert.equal(rotatedNeg90Up.activeDir, "up");
+    assert.ok(rotatedNeg90Up.wheelDy > 0);
+    assert.equal(rotatedNeg90Up.wheelDx, 0);
   });
 });
 
@@ -923,8 +960,8 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
     }
   });
 
-  it("evaluates resolveDesiredMobileStageOrientation across desktop, vertical monitor, mobile game, and launch overrides", () => {
-    // Explicit modes override all target kinds, dimensions, and launch hints
+  it("evaluates resolveDesiredMobileStageOrientation without locking out OS Auto-Rotate (+90/-90/0 deg)", () => {
+    // Explicit always_landscape locks to sensor landscape (+90/-90), while keep_portrait uses unlocked "auto"
     assert.equal(
       resolveDesiredMobileStageOrientation({
         mode: "always_landscape",
@@ -943,10 +980,10 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameHeight: 1080,
         launchOrientation: "landscape",
       }),
-      "portrait"
+      "auto"
     );
 
-    // Smart auto_landscape honors explicit launchOrientation first
+    // Smart auto_landscape honors explicit launchOrientation first, using auto_landscape (sensor-unlockable) or auto
     assert.equal(
       resolveDesiredMobileStageOrientation({
         mode: "auto_landscape",
@@ -955,7 +992,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameHeight: 1920,
         launchOrientation: "landscape",
       }),
-      "landscape"
+      "auto_landscape"
     );
     assert.equal(
       resolveDesiredMobileStageOrientation({
@@ -965,7 +1002,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameHeight: 1080,
         launchOrientation: "portrait",
       }),
-      "portrait"
+      "auto"
     );
 
     // Smart auto_landscape inspects frame aspect ratio when dimensions are known (> 0)
@@ -976,7 +1013,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameWidth: 1920,
         frameHeight: 1080,
       }),
-      "landscape"
+      "auto_landscape"
     );
     assert.equal(
       resolveDesiredMobileStageOrientation({
@@ -985,7 +1022,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameWidth: 2400,
         frameHeight: 1080,
       }),
-      "landscape"
+      "auto_landscape"
     );
     assert.equal(
       resolveDesiredMobileStageOrientation({
@@ -994,9 +1031,9 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameWidth: 1080,
         frameHeight: 1080,
       }),
-      "landscape"
+      "auto_landscape"
     );
-    // Vertical 1080x1920 desktop monitor stays upright portrait!
+    // Vertical 1080x1920 desktop monitor & portrait phone stay unlocked "auto" so physical +90/-90 rotation works!
     assert.equal(
       resolveDesiredMobileStageOrientation({
         mode: "auto_landscape",
@@ -1004,9 +1041,8 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameWidth: 1080,
         frameHeight: 1920,
       }),
-      "portrait"
+      "auto"
     );
-    // Portrait phone stays upright portrait!
     assert.equal(
       resolveDesiredMobileStageOrientation({
         mode: "auto_landscape",
@@ -1014,10 +1050,10 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameWidth: 1080,
         frameHeight: 2340,
       }),
-      "portrait"
+      "auto"
     );
 
-    // 0x0 pre-frame fallback falls back to isDesktopTarget
+    // 0x0 pre-frame fallback falls back to isDesktopTarget without hard-locking portrait
     assert.equal(
       resolveDesiredMobileStageOrientation({
         mode: "auto_landscape",
@@ -1025,7 +1061,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameWidth: 0,
         frameHeight: 0,
       }),
-      "landscape"
+      "auto_landscape"
     );
     assert.equal(
       resolveDesiredMobileStageOrientation({
@@ -1034,7 +1070,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         frameWidth: 0,
         frameHeight: 0,
       }),
-      "portrait"
+      "auto"
     );
   });
 });

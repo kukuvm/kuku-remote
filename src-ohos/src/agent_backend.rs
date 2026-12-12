@@ -1545,7 +1545,7 @@ impl RemoteHostBackend for OhosAgentHostBackend {
         is_relay: bool,
     ) {
         let now = now_epoch_ms();
-        let is_lan = !is_relay && kuku_remote::is_lan_or_private_peer_desc(peer_desc);
+        let is_lan = kuku_remote::is_endpoint_on_local_lan(peer_desc, is_relay);
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|c| c.session_id != session_id);
             list.push(ActiveControllerSessionView {

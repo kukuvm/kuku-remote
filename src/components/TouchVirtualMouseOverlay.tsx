@@ -48,7 +48,7 @@ export interface TouchVirtualMouseOverlayProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   visible: boolean;
   isLandscapeStage: boolean;
-  cssRotated90: boolean;
+  cssRotated90: boolean | 0 | 90 | -90;
   pointerSpeed: number;
   bottomObstaclePx?: number;
   stageWrapRef: RefObject<HTMLDivElement | null>;
@@ -357,6 +357,7 @@ export function TouchVirtualMouseOverlay({
   const orientKey = isLandscapeStage ? "landscape" : "portrait";
 
   const readContainerBounds = useCallback((): VirtualMouseContainerBounds => {
+    const isCssRot = cssRotated90 === 90 || cssRotated90 === -90 || cssRotated90 === true;
     const wrapEl = stageWrapRef.current;
     let wrapWidth = 390;
     let wrapHeight = 844;
@@ -366,12 +367,12 @@ export function TouchVirtualMouseOverlay({
         wrapHeight = wrapEl.clientHeight;
       } else {
         const r = wrapEl.getBoundingClientRect();
-        wrapWidth = Math.max(1, cssRotated90 ? r.height : r.width);
-        wrapHeight = Math.max(1, cssRotated90 ? r.width : r.height);
+        wrapWidth = Math.max(1, isCssRot ? r.height : r.width);
+        wrapHeight = Math.max(1, isCssRot ? r.width : r.height);
       }
     } else if (typeof window !== "undefined") {
-      wrapWidth = Math.max(1, cssRotated90 ? window.innerHeight : window.innerWidth);
-      wrapHeight = Math.max(1, cssRotated90 ? window.innerWidth : window.innerHeight);
+      wrapWidth = Math.max(1, isCssRot ? window.innerHeight : window.innerWidth);
+      wrapHeight = Math.max(1, isCssRot ? window.innerWidth : window.innerHeight);
     }
 
     let safeTop = 0;
@@ -1364,9 +1365,14 @@ export function TouchVirtualMouseOverlay({
     let localOffY = 0;
     if (padEl) {
       const r = padEl.getBoundingClientRect();
-      if (cssRotated90) {
+      const rotDeg =
+        cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
+      if (rotDeg === 90) {
         localOffX = e.clientY - (r.top + r.height / 2);
         localOffY = r.right - r.width / 2 - e.clientX;
+      } else if (rotDeg === -90) {
+        localOffX = r.top + r.height / 2 - e.clientY;
+        localOffY = e.clientX - (r.left + r.width / 2);
       } else {
         localOffX = e.clientX - (r.left + r.width / 2);
         localOffY = e.clientY - (r.top + r.height / 2);
@@ -1512,8 +1518,12 @@ export function TouchVirtualMouseOverlay({
       const pillEl = wheelPillDomRef.current;
       if (pillEl) {
         const r = pillEl.getBoundingClientRect();
-        if (cssRotated90) {
+        const rotDeg =
+          cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
+        if (rotDeg === 90) {
           isTopHalf = r.right - e.clientX <= r.width / 2;
+        } else if (rotDeg === -90) {
+          isTopHalf = e.clientX - r.left <= r.width / 2;
         } else {
           isTopHalf = e.clientY - r.top <= r.height / 2;
         }

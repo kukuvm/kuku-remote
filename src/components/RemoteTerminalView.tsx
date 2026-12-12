@@ -16,6 +16,7 @@ import type {
   TerminalEnvironmentView,
 } from "../types/remote";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import { resolveHostTransportSummary } from "../utils/lanTransport";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
 
 export interface RemoteTerminalViewProps {
@@ -1696,6 +1697,17 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           <span style={{ fontWeight: 700, fontSize: 13.5, color: "#f8fafc" }}>
             {host.host_name}
           </span>
+          {(() => {
+            const chip = resolveHostTransportSummary(t, host, {
+              compact: false,
+              includeRtt: false,
+            });
+            return (
+              <span className={`kr-pro-transport-chip on-dark ${chip.tone}`}>
+                {chip.label}
+              </span>
+            );
+          })()}
           <span
             style={{
               padding: "2px 7px",

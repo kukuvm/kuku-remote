@@ -197,6 +197,66 @@ pub fn classify_nat_from_observed_endpoints(observed: &[SocketAddr]) -> LocalNat
     }
 }
 
+fn bind_physical_or_any_v4_udp_socket(local_port: u16) -> Option<tokio::net::UdpSocket> {
+    let s = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .ok()?;
+    let sref = socket2::SockRef::from(&s);
+    crate::discovery::disable_windows_udp_connreset_raw(&sref);
+    let _ = s.set_reuse_address(true);
+
+    let mut bound = false;
+    if let Some((local_ip, if_idx)) = crate::discovery::find_primary_physical_egress_v4_if_tun_active() {
+        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+        if local_port > 0 {
+            let exact: SocketAddr = (local_ip, local_port).into();
+            if s.bind(&exact.into()).is_ok() {
+                bound = true;
+            }
+        }
+        if !bound {
+            let ephem: SocketAddr = (local_ip, 0).into();
+            if s.bind(&ephem.into()).is_ok() {
+                bound = true;
+            }
+        }
+        if !bound {
+            crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
+        }
+    }
+    if !bound && local_port > 0 {
+        let any_port: SocketAddr = ([0, 0, 0, 0], local_port).into();
+        if s.bind(&any_port.into()).is_ok() {
+            bound = true;
+        }
+    }
+    if !bound {
+        let any_ephem: SocketAddr = ([0, 0, 0, 0], 0).into();
+        s.bind(&any_ephem.into()).ok()?;
+    }
+    let std_s: std::net::UdpSocket = s.into();
+    std_s.set_nonblocking(true).ok()?;
+    tokio::net::UdpSocket::from_std(std_s).ok()
+}
+
+fn extract_ws_host_only(endpoint: &str) -> Option<&str> {
+    let trimmed = endpoint
+        .trim()
+        .strip_prefix("wss://")
+        .or_else(|| endpoint.trim().strip_prefix("ws://"))
+        .or_else(|| endpoint.trim().strip_prefix("udp://"))
+        .unwrap_or(endpoint.trim());
+    let auth = trimmed.split(['/', '?']).next()?.trim();
+    if auth.is_empty() || auth.starts_with('[') {
+        return None;
+    }
+    let host = auth.rsplit_once(':').map(|(h, _)| h).unwrap_or(auth);
+    (!host.is_empty() && !host.contains(':')).then_some(host)
+}
+
 /// Probes real end-to-end UDP datagram reachability, RTT (`ms`), and NAT port-mapping behavior
 /// across up to 5 `kuku-relay` candidate URLs concurrently on a single shared UDP socket.
 ///
@@ -209,10 +269,10 @@ pub async fn probe_multi_edge_udp_and_nat(
     if ws_urls.is_empty() || !execute_udp_preflight().allows_wan_punch() {
         return (Vec::new(), LocalNatKind::Blocked);
     }
-    let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+    let Some(sock) = bind_physical_or_any_v4_udp_socket(0) else {
         return (Vec::new(), LocalNatKind::Blocked);
     };
-    crate::discovery::disable_windows_udp_connreset_tokio(&sock);
+    let phys_bind = crate::discovery::find_primary_physical_egress_v4_if_tun_active();
     let t0 = Instant::now();
     let mut pending: Vec<(u64, String, SocketAddr, Instant)> = Vec::new();
     for (idx, url) in ws_urls.iter().take(16).enumerate() {
@@ -222,10 +282,30 @@ pub async fn probe_multi_edge_udp_and_nat(
         ))
         .map(|(_, p, _)| p)
         .unwrap_or(kuku_proto::RELAY_DEFAULT_NODE_PORT);
-        let Some(addr) = crate::udp_fast::resolve_udp_endpoint_addr(url, port) else {
+        let mut addr_opt = crate::udp_fast::resolve_udp_endpoint_addr(url, port)
+            .filter(|sa| !crate::ws::is_fake_tun_ipv4(sa.ip()));
+        if (addr_opt.is_none() || phys_bind.is_some())
+            && let Some(host_only) = extract_ws_host_only(url)
+            && crate::ws::is_domain_hostname(host_only)
+        {
+            let pb = phys_bind.unwrap_or((Ipv4Addr::UNSPECIFIED, None));
+            if let Some(real_sa) = crate::ws::resolve_real_ipv4_via_physical_dns(
+                host_only,
+                port,
+                pb,
+                Duration::from_millis(90),
+            )
+            .await
+            .into_iter()
+            .next()
+            {
+                addr_opt = Some(real_sa);
+            }
+        }
+        let Some(addr) = addr_opt else {
             continue;
         };
-        if !addr.is_ipv4() {
+        if !addr.is_ipv4() || crate::ws::is_fake_tun_ipv4(addr.ip()) {
             continue;
         }
         let nonce = 0x4B55_4543_484F_0000u64 ^ ((idx as u64) + 1) ^ (t0.elapsed().as_nanos() as u64);
@@ -457,7 +537,98 @@ pub fn cached_stun_public_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
-async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
+const STUN_FALLBACK_PUBLIC_V4_LITERALS: [([u8; 4], u16); 2] = [
+    ([162, 159, 207, 0], 3478),  // Cloudflare Anycast STUN (`stun.cloudflare.com`)
+    ([74, 125, 250, 129], 19302), // Google Public STUN (`stun.l.google.com`)
+];
+
+/// Returns true iff `addr` is a publicly routable unicast IPv4 STUN endpoint, strictly rejecting
+/// Fake-IP TUN (`198.18.0.0/15`), RFC1918 private LAN, CGNAT (`100.64.0.0/10`), loopback, and link-local.
+#[inline]
+pub(crate) fn is_valid_public_stun_server_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            addr.port() > 0
+                && !crate::ws::is_fake_tun_ipv4(IpAddr::V4(v4))
+                && crate::ws::is_public_unicast_ipv4(v4)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+pub(crate) fn filter_public_stun_dns_addrs<I>(candidates: I) -> Vec<SocketAddr>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
+    let mut out = Vec::new();
+    for sa in candidates {
+        if is_valid_public_stun_server_addr(sa)
+            && !out.iter().any(|existing: &SocketAddr| existing.ip() == sa.ip())
+        {
+            out.push(sa);
+        }
+    }
+    out
+}
+
+/// Resolves an optional explicit self-hosted `kuku-relay` STUN `host:port` endpoint, permitting
+/// loopback (`127.0.0.1`) and intranet literals while bypassing Fake-IP TUN (`198.18.0.0/15`) DNS.
+pub(crate) async fn resolve_extra_stun_server_addr(ext: &str) -> Option<SocketAddr> {
+    let clean = ext.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = clean.parse::<SocketAddr>() {
+        return (sa.is_ipv4() && sa.port() > 0 && !crate::ws::is_fake_tun_ipv4(sa.ip()))
+            .then_some(sa);
+    }
+    let phys_bind = crate::discovery::find_primary_physical_egress_v4_if_tun_active();
+    if let Some((h_only, p_str)) = clean.rsplit_once(':')
+        && let Ok(port) = p_str.parse::<u16>()
+        && port > 0
+        && crate::ws::is_domain_hostname(h_only)
+        && let Some(pb) = phys_bind
+        && let Some(real_sa) = crate::ws::resolve_real_ipv4_via_physical_dns(
+            h_only,
+            port,
+            pb,
+            Duration::from_millis(100),
+        )
+        .await
+        .into_iter()
+        .next()
+    {
+        return Some(real_sa);
+    }
+    let os_resolved = tokio::time::timeout(Duration::from_millis(65), tokio::net::lookup_host(clean))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .and_then(|mut it| {
+            it.find(|a| a.is_ipv4() && a.port() > 0 && !crate::ws::is_fake_tun_ipv4(a.ip()))
+        });
+    if os_resolved.is_some() {
+        return os_resolved;
+    }
+    if let Some((h_only, p_str)) = clean.rsplit_once(':')
+        && let Ok(port) = p_str.parse::<u16>()
+        && port > 0
+        && crate::ws::is_domain_hostname(h_only)
+    {
+        return crate::ws::resolve_real_ipv4_via_physical_dns(
+            h_only,
+            port,
+            phys_bind.unwrap_or((Ipv4Addr::UNSPECIFIED, None)),
+            Duration::from_millis(110),
+        )
+        .await
+        .into_iter()
+        .next();
+    }
+    None
+}
+
+pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
     let key: Vec<String> = stun_servers.iter().take(5).cloned().collect();
     if key.is_empty() {
         return Vec::new();
@@ -468,29 +639,78 @@ async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
         && *cached_key == key
         && ts.elapsed() < STUN_DNS_CACHE_TTL
         && !addrs.is_empty()
+        && addrs.iter().all(|a| !crate::ws::is_fake_tun_ipv4(a.ip()))
     {
         return addrs.clone();
     }
 
+    let phys_bind = crate::discovery::find_primary_physical_egress_v4_if_tun_active();
     let mut resolved = Vec::with_capacity(key.len());
     let mut dns_set = tokio::task::JoinSet::new();
     for host in &key {
         if let Ok(sa) = host.parse::<SocketAddr>() {
-            if sa.is_ipv4() && !resolved.iter().any(|a: &SocketAddr| a.ip() == sa.ip()) {
+            if sa.is_ipv4()
+                && sa.port() > 0
+                && !crate::ws::is_fake_tun_ipv4(sa.ip())
+                && !resolved.iter().any(|a: &SocketAddr| a.ip() == sa.ip())
+            {
                 resolved.push(sa);
             }
             continue;
         }
         let host_str = host.clone();
         dns_set.spawn(async move {
-            tokio::time::timeout(
-                Duration::from_millis(70),
+            let parsed_hp = host_str
+                .rsplit_once(':')
+                .and_then(|(h, p)| p.parse::<u16>().ok().filter(|&n| n > 0).map(|n| (h, n)));
+            // When `tun_active == true`, query domestic physical DNS (`223.5.5.5` / `119.29.29.29`)
+            // directly on the hardware NIC FIRST so `stun.qq.com` / `stun.miwifi.com` / `stun.chat.bilibili.com`
+            // never get hijacked by `198.18.0.0/15` Fake-IP DNS or overseas split-horizon resolvers.
+            if let (Some(pb), Some((h_only, port))) = (phys_bind, parsed_hp)
+                && crate::ws::is_domain_hostname(h_only)
+                && let Some(real_sa) = filter_public_stun_dns_addrs(
+                    crate::ws::resolve_real_ipv4_via_physical_dns(
+                        h_only,
+                        port,
+                        pb,
+                        Duration::from_millis(115),
+                    )
+                    .await,
+                )
+                .into_iter()
+                .next()
+            {
+                return Some(real_sa);
+            }
+            let os_cand = tokio::time::timeout(
+                Duration::from_millis(75),
                 tokio::net::lookup_host(host_str.as_str()),
             )
             .await
             .ok()
             .and_then(|r| r.ok())
-            .and_then(|mut it| it.find(|a| a.is_ipv4()))
+            .and_then(|it| filter_public_stun_dns_addrs(it).into_iter().next());
+            if os_cand.is_some() {
+                return os_cand;
+            }
+            // Router-level or unrecognized Fake-IP DNS intercepted `lookup_host`: bypass via direct UDP DNS.
+            if phys_bind.is_none()
+                && let Some((h_only, port)) = parsed_hp
+                && crate::ws::is_domain_hostname(h_only)
+            {
+                return filter_public_stun_dns_addrs(
+                    crate::ws::resolve_real_ipv4_via_physical_dns(
+                        h_only,
+                        port,
+                        (Ipv4Addr::UNSPECIFIED, None),
+                        Duration::from_millis(115),
+                    )
+                    .await,
+                )
+                .into_iter()
+                .next();
+            }
+            None
         });
     }
     while let Some(res) = dns_set.join_next().await {
@@ -500,12 +720,16 @@ async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
             resolved.push(addr);
         }
     }
-    if !resolved.is_empty()
-        && let Ok(mut guard) = cache.write()
-    {
-        *guard = Some((key, resolved.clone(), Instant::now()));
+    if !resolved.is_empty() {
+        if let Ok(mut guard) = cache.write() {
+            *guard = Some((key, resolved.clone(), Instant::now()));
+        }
+        return resolved;
     }
-    resolved
+    STUN_FALLBACK_PUBLIC_V4_LITERALS
+        .into_iter()
+        .map(|(oct, p)| SocketAddr::from((oct, p)))
+        .collect()
 }
 
 struct StunSingleflightGuard {
@@ -654,14 +878,7 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
 
     let mut extra_resolved: Option<SocketAddr> = None;
     if let Some(ext) = extra_stun_server.map(str::trim).filter(|s| !s.is_empty()) {
-        extra_resolved = match ext.parse::<SocketAddr>() {
-            Ok(sa) if sa.is_ipv4() => Some(sa),
-            _ => tokio::time::timeout(Duration::from_millis(65), tokio::net::lookup_host(ext))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .and_then(|mut it| it.find(|a| a.is_ipv4())),
-        };
+        extra_resolved = resolve_extra_stun_server_addr(ext).await;
     }
 
     let allow_loopback = extra_resolved.is_some_and(|sa| sa.ip().is_loopback());
@@ -786,28 +1003,7 @@ async fn run_stun_probe_once(
     stun_servers: Arc<[String]>,
     eff_timeout: Duration,
 ) -> Option<SocketAddr> {
-    let std_sock = (|| -> Option<std::net::UdpSocket> {
-        if local_port > 0
-            && let Ok(s) = socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )
-        {
-            let _ = s.set_reuse_address(true);
-            let target: SocketAddr = ([0, 0, 0, 0], local_port).into();
-            if s.bind(&target.into()).is_ok() {
-                let std_s: std::net::UdpSocket = s.into();
-                let _ = std_s.set_nonblocking(true);
-                return Some(std_s);
-            }
-        }
-        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-        let _ = s.set_nonblocking(true);
-        Some(s)
-    })()?;
-    let sock = tokio::net::UdpSocket::from_std(std_sock).ok()?;
-    crate::discovery::disable_windows_udp_connreset_tokio(&sock);
+    let sock = bind_physical_or_any_v4_udp_socket(local_port)?;
 
     let stun_targets = resolve_stun_server_addrs(&stun_servers).await;
     if stun_targets.is_empty() {
@@ -846,6 +1042,7 @@ async fn run_stun_probe_once(
         if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid)
             && !mapped.ip().is_unspecified()
             && !mapped.ip().is_loopback()
+            && !crate::ws::is_fake_tun_ipv4(mapped.ip())
             && mapped.port() > 0
         {
             return Some(mapped);
@@ -1014,5 +1211,31 @@ mod tests {
         .await;
         assert_eq!(cached_hit, Some(expected));
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stun_dns_filter_rejects_fake_ip_rfc1918_cgnat_and_preserves_public_unicast() {
+        let raw_dns = vec![
+            "198.18.0.45:3478".parse::<SocketAddr>().unwrap(),
+            "198.19.255.12:3478".parse::<SocketAddr>().unwrap(),
+            "192.168.31.1:3478".parse::<SocketAddr>().unwrap(),
+            "10.0.0.53:3478".parse::<SocketAddr>().unwrap(),
+            "100.64.12.8:3478".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:3478".parse::<SocketAddr>().unwrap(),
+            "169.254.1.1:3478".parse::<SocketAddr>().unwrap(),
+            "[2408:8220::1]:3478".parse::<SocketAddr>().unwrap(),
+            "162.159.207.0:3478".parse::<SocketAddr>().unwrap(),
+            "162.159.207.0:19302".parse::<SocketAddr>().unwrap(), // duplicate IP deduplicated
+            "119.29.29.29:3478".parse::<SocketAddr>().unwrap(),
+        ];
+        let filtered = filter_public_stun_dns_addrs(raw_dns);
+        assert_eq!(
+            filtered,
+            vec![
+                "162.159.207.0:3478".parse::<SocketAddr>().unwrap(),
+                "119.29.29.29:3478".parse::<SocketAddr>().unwrap(),
+            ],
+            "Fake-IP 198.18.0.0/15, RFC1918, CGNAT, and loopback must never enter STUN_DNS_CACHE"
+        );
     }
 }

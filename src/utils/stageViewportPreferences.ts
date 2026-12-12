@@ -7,6 +7,24 @@ export type MobileImeShortcutBarMode = "always" | "landscape_auto" | "never";
 
 export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
 
+export type MobileNativeOrientationCommand =
+  | "auto"
+  | "auto_landscape"
+  | "manual_landscape"
+  | "manual_portrait"
+  | "landscape"
+  | "portrait";
+
+export type CssStageRotationDeg = 0 | 90 | -90;
+
+export function normalizeCssRotationDeg(
+  val: boolean | number | null | undefined
+): CssStageRotationDeg {
+  if (val === -90) return -90;
+  if (val === 90 || val === true) return 90;
+  return 0;
+}
+
 export interface StageShortcutPreferences {
   doubleTapCtrlUnlock: boolean;
   doubleTapEscExit: boolean;
@@ -100,24 +118,31 @@ export function normalizeMobileStageOrientationMode(
   return fallback;
 }
 
+/**
+ * Resolves the desired mobile stage orientation command without disabling OS Auto-Rotate:
+ * - `"always_landscape"` -> `"landscape"` (`+90°` & `-90°` sensor landscape)
+ * - `"keep_portrait"` -> `"auto"` (starts without forcing landscape jump and follows OS Auto-Rotate `0°` / `+90°` / `-90°`)
+ * - `"auto_landscape"` -> `"auto_landscape"` for wide/desktop streams (initial landscape nudge that unlocks to full
+ *   `0°` / `+90°` / `-90°` OS Auto-Rotate on physical phone rotation), or `"auto"` for portrait streams.
+ */
 export function resolveDesiredMobileStageOrientation(params: {
   mode: MobileStageOrientationMode;
   isDesktopTarget: boolean;
   frameWidth: number;
   frameHeight: number;
   launchOrientation?: string | null;
-}): "landscape" | "portrait" {
+}): "auto" | "auto_landscape" | "landscape" {
   if (params.mode === "always_landscape") return "landscape";
-  if (params.mode === "keep_portrait") return "portrait";
+  if (params.mode === "keep_portrait") return "auto";
 
   const launch = params.launchOrientation?.trim().toLowerCase();
-  if (launch === "landscape") return "landscape";
-  if (launch === "portrait") return "portrait";
+  if (launch === "landscape") return "auto_landscape";
+  if (launch === "portrait") return "auto";
 
   if (params.frameWidth > 0 && params.frameHeight > 0) {
-    return params.frameWidth >= params.frameHeight ? "landscape" : "portrait";
+    return params.frameWidth >= params.frameHeight ? "auto_landscape" : "auto";
   }
-  return params.isDesktopTarget ? "landscape" : "portrait";
+  return params.isDesktopTarget ? "auto_landscape" : "auto";
 }
 
 function normalizeStageShortcutPreferences(

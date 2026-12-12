@@ -9,6 +9,7 @@ import {
 import { MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { ThemePaletteControls } from "../theme/ThemePalettePopover";
+import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import type {
   AccountSessionView,
@@ -2876,11 +2877,24 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 gap: 8,
                               }}
                             >
-                              <span style={{ fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
-                                {t("kuku.guardTitleMulti", {
-                                  count: agentHostStatus.active_controllers!.length,
-                                  name: agentHostStatus.active_controllers![0].client_name,
-                                })}
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
+                                <span>
+                                  {t("kuku.guardTitleMulti", {
+                                    count: agentHostStatus.active_controllers!.length,
+                                    name: agentHostStatus.active_controllers![0].client_name,
+                                  })}
+                                </span>
+                                {(() => {
+                                  const chip = resolveIncomingControllerTransport(
+                                    t,
+                                    agentHostStatus.active_controllers![0]
+                                  );
+                                  return (
+                                    <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                                      {chip.label}
+                                    </span>
+                                  );
+                                })()}
                               </span>
                               <button
                                 type="button"
@@ -3819,8 +3833,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           role="group"
                           aria-label={t("kuku.mobileDefaultOrientTitle")}
                           style={{
-                            display: "grid",
-                            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                            display: "flex",
                             gap: 6,
                             background: "var(--bg-subbox)",
                             padding: 3,
@@ -3842,6 +3855,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   });
                                 }}
                                 style={{
+                                  flex: "1 0 0px",
+                                  minWidth: 0,
                                   height: 30,
                                   borderRadius: 6,
                                   border: active
@@ -3904,8 +3919,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           role="group"
                           aria-label={t("kuku.imeShortcutBarTitle")}
                           style={{
-                            display: "grid",
-                            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                            display: "flex",
                             gap: 6,
                             background: "var(--bg-subbox)",
                             padding: 3,
@@ -3927,6 +3941,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   } as Partial<StageShortcutPreferences>);
                                 }}
                                 style={{
+                                  flex: "1 0 0px",
+                                  minWidth: 0,
                                   height: 30,
                                   borderRadius: 6,
                                   border: active

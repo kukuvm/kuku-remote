@@ -67,7 +67,7 @@ export function resolveStreamQualityWire(
         );
         return { wirePreset: "auto", maxHeightPx: desiredShort };
       }
-      if (minAutoShort > 1080) {
+      if (minAutoShort >= 720) {
         return { wirePreset: "auto", maxHeightPx: Math.min(2160, minAutoShort) };
       }
       return { wirePreset: "auto", maxHeightPx: null };

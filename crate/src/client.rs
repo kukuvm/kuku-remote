@@ -2186,8 +2186,12 @@ impl KrpRemoteClient {
         let wait_secs = timeout_secs.max(1);
 
         Box::pin(async move {
-            let via_relay = ep.contains("/v1/relay/");
-            let transport_kind = if via_relay {
+            let is_self_relay = ep.contains("/v1/self-relay");
+            let is_official_relay = ep.contains("/v1/relay");
+            let via_relay = is_self_relay || is_official_relay;
+            let transport_kind = if is_self_relay {
+                TransportPathKind::SelfHostedRelay
+            } else if is_official_relay {
                 TransportPathKind::OfficialRelay
             } else {
                 TransportPathKind::DirectP2p
@@ -4033,6 +4037,20 @@ impl KrpRemoteClient {
             && (self.is_lan_endpoint || crate::server::is_lan_or_private_peer_desc(&self.addr))
     }
 
+    /// Returns `true` when this session runs over local physical LAN (excluding Official/Self-Hosted
+    /// Relays, `100.64.0.0/10` CGNAT, and `fd7a:115c::/32` SD-WAN overlays, while honoring both
+    /// resolved LAN hostnames and same-`/64` on-link Global IPv6).
+    pub fn is_local_lan_session(&self) -> bool {
+        let via_relay = self.transport_kind != TransportPathKind::DirectP2p || self.via_relay;
+        if via_relay {
+            return false;
+        }
+        if crate::discovery::is_endpoint_on_local_lan(&self.addr, false) {
+            return true;
+        }
+        self.is_lan_endpoint && !self.addr.to_ascii_lowercase().contains("fd7a:115c:")
+    }
+
     fn set_all_stores_striped_tcp_mode(&self, striped: bool) {
         self.frames.set_striped_tcp_mode(striped);
         if let Ok(map) = self.slot_frames.lock() {
@@ -4759,13 +4777,27 @@ impl KrpRemoteClient {
     }
 
     /// Switches the controlled host's physical/virtual display resolution (`0, 0` = restore original)
-    /// and optional HiDPI scaling mode (`hi_dpi`).
+    /// and optional HiDPI scaling mode (`hi_dpi`) for the current session.
     pub async fn set_display_resolution(
         &self,
         target_id: &str,
         width: u32,
         height: u32,
         hi_dpi: Option<bool>,
+    ) -> Result<String, String> {
+        self.set_display_resolution_with_scope(target_id, width, height, hi_dpi, false)
+            .await
+    }
+
+    /// Switches the controlled host's physical/virtual display resolution (`0, 0` = restore original)
+    /// with optional permanent OS persistence (`permanent = true` skips disconnect rollback).
+    pub async fn set_display_resolution_with_scope(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        permanent: bool,
     ) -> Result<String, String> {
         match self
             .call_rpc(
@@ -4774,12 +4806,23 @@ impl KrpRemoteClient {
                     width,
                     height,
                     hi_dpi,
+                    permanent,
                 },
                 10,
             )
             .await?
         {
             KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
+            KrpRpcMessage::TargetsSnapshot { targets } => {
+                let matched = targets
+                    .iter()
+                    .find(|tg| tg.id == target_id)
+                    .map(|tg| format!("{}x{}", tg.resolution.0, tg.resolution.1));
+                if let Ok(mut g) = self.targets.write() {
+                    *g = targets;
+                }
+                Ok(matched.unwrap_or_else(|| format!("{width}x{height}")))
+            }
             KrpRpcMessage::Error { message, .. } => Err(message),
             other => Err(format!("unexpected set display resolution reply: {other:?}")),
         }

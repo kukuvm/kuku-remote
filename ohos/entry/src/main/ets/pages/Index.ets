@@ -17,6 +17,8 @@ interface NativeActionPayload {
   light?: boolean;
   url?: string;
   step?: string;
+  orientation?: string;
+  immersive?: boolean;
   locked?: boolean;
   fixXPct?: number;
   fixYPct?: number;
@@ -222,6 +224,12 @@ struct Index {
         break;
       case 'system_bar_theme':
         bridge.setSystemBarLight(Boolean(payload.light));
+        break;
+      case 'screen_orientation':
+        bridge.setScreenOrientation(payload.orientation ?? 'auto');
+        break;
+      case 'immersive_bars':
+        bridge.setFullscreen(Boolean(payload.immersive));
         break;
       case 'open_external_url':
         if (payload.url) {

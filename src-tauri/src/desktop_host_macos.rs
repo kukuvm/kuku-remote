@@ -386,6 +386,7 @@ pub fn create_virtual_display(
                         target_logical_w,
                         target_logical_h,
                         Some(true),
+                        false,
                     );
                     invalidate_monitor_topology_cache();
                 }
@@ -492,6 +493,8 @@ pub fn inspect_ui_tree(
 }
 
 const K_CG_CONFIGURE_FOR_APP_ONLY: u32 = 0;
+const K_CG_CONFIGURE_FOR_SESSION: u32 = 1;
+const K_CG_CONFIGURE_PERMANENTLY: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MacDisplayModeSpec {
@@ -694,7 +697,11 @@ fn select_best_target_mode_index(
     best_fit.map(|(idx, _)| idx)
 }
 
-unsafe fn apply_cg_display_mode_for_app(did: u32, mode_ptr: *const c_void) -> Result<(), i32> {
+unsafe fn apply_cg_display_mode_with_option(
+    did: u32,
+    mode_ptr: *const c_void,
+    option: u32,
+) -> Result<(), i32> {
     if mode_ptr.is_null() {
         return Err(-1);
     }
@@ -708,13 +715,38 @@ unsafe fn apply_cg_display_mode_for_app(did: u32, mode_ptr: *const c_void) -> Re
         let _ = unsafe { CGCancelDisplayConfiguration(cfg) };
         return Err(cfg_rc);
     }
-    // Use `kCGConfigureForAppOnly` (`0`) so macOS WindowServer automatically reverts to the user's
-    // permanent Retina HiDPI mode even if the host process is force-killed (`SIGKILL`)!
-    let done_rc = unsafe { CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_FOR_APP_ONLY) };
+    let done_rc = unsafe { CGCompleteDisplayConfiguration(cfg, option) };
     if done_rc != 0 {
         return Err(done_rc);
     }
     Ok(())
+}
+
+unsafe fn apply_cg_display_mode(
+    did: u32,
+    mode_ptr: *const c_void,
+    permanent: bool,
+) -> Result<(), i32> {
+    if permanent {
+        // Commit permanently (`kCGConfigurePermanently = 2`) so the user's chosen display resolution
+        // persists across session disconnect and host restarts; fall back to login-session scope (`1`)
+        // if permanent WindowServer plist write is restricted.
+        if let Ok(()) =
+            unsafe { apply_cg_display_mode_with_option(did, mode_ptr, K_CG_CONFIGURE_PERMANENTLY) }
+        {
+            return Ok(());
+        }
+        return unsafe {
+            apply_cg_display_mode_with_option(did, mode_ptr, K_CG_CONFIGURE_FOR_SESSION)
+        };
+    }
+    // Use `kCGConfigureForAppOnly` (`0`) for temporary/session changes so macOS WindowServer
+    // automatically reverts even if the host process is force-killed (`SIGKILL`)!
+    unsafe { apply_cg_display_mode_with_option(did, mode_ptr, K_CG_CONFIGURE_FOR_APP_ONLY) }
+}
+
+unsafe fn apply_cg_display_mode_for_app(did: u32, mode_ptr: *const c_void) -> Result<(), i32> {
+    unsafe { apply_cg_display_mode(did, mode_ptr, false) }
 }
 
 unsafe fn verify_display_restored_to_saved(did: u32, saved: &MacDisplayModeSpec) -> bool {
@@ -889,6 +921,7 @@ pub fn set_monitor_display_resolution(
     width: u32,
     height: u32,
     hi_dpi: Option<bool>,
+    permanent: bool,
 ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
     if monitor.id == super::ALL_MONITORS_TARGET_ID {
         return Err(
@@ -904,7 +937,13 @@ pub fn set_monitor_display_resolution(
         let saved_opt = saved_lock.lock().ok().and_then(|mut g| g.remove(&did));
         if let Some(saved) = saved_opt {
             unsafe {
-                let restored = restore_single_macos_display(did, &saved);
+                let restored = if permanent {
+                    apply_cg_display_mode(did, saved.mode_ref as *const c_void, true).is_ok()
+                        && verify_display_restored_to_saved(did, &saved.spec)
+                        || restore_single_macos_display(did, &saved)
+                } else {
+                    restore_single_macos_display(did, &saved)
+                };
                 if !restored {
                     CGRestorePermanentDisplayConfiguration();
                 }
@@ -940,8 +979,9 @@ pub fn set_monitor_display_resolution(
         (cur_bounds.size.height.round().max(600.0)) as u32
     };
 
-    // Save exact original CGDisplayModeRef + Retina pixel/refresh/flag fingerprint before first switch
-    // on physical monitors (virtual displays are owned by the session and removed on disconnect).
+    // Save exact original CGDisplayModeRef + Retina pixel/refresh/flag fingerprint before first
+    // temporary switch on physical monitors (`!permanent`). When `permanent` is true, skip recording
+    // rollback state and discard any prior temporary rollback entry once applied.
     let mut prefer_hidpi = false;
     if !monitor.is_virtual
         && let Ok(mut guard) = saved_lock.lock()
@@ -954,13 +994,17 @@ pub fn set_monitor_display_resolution(
                 if !cur_mode.is_null() {
                     if let Some(spec) = read_cg_mode_spec(cur_mode) {
                         prefer_hidpi = spec.is_hidpi();
-                        guard.insert(
-                            did,
-                            MacSavedDisplayMode {
-                                mode_ref: cur_mode as usize,
-                                spec,
-                            },
-                        );
+                        if !permanent {
+                            guard.insert(
+                                did,
+                                MacSavedDisplayMode {
+                                    mode_ref: cur_mode as usize,
+                                    spec,
+                                },
+                            );
+                        } else {
+                            CGDisplayModeRelease(cur_mode);
+                        }
                     } else {
                         CGDisplayModeRelease(cur_mode);
                     }
@@ -1027,10 +1071,17 @@ pub fn set_monitor_display_resolution(
         let retained = CGDisplayModeRetain(mode_ptrs[best_idx]);
         CFRelease(arr);
 
-        let apply_res = apply_cg_display_mode_for_app(did, retained);
+        let apply_res = apply_cg_display_mode(did, retained, permanent && !monitor.is_virtual);
         CGDisplayModeRelease(retained);
         if let Err(rc) = apply_res {
             return Err(format!("切换分辨率失败 (CGError {rc})"));
+        }
+        if permanent
+            && !monitor.is_virtual
+            && let Ok(mut guard) = saved_lock.lock()
+            && let Some(prev_saved) = guard.remove(&did)
+        {
+            CGDisplayModeRelease(prev_saved.mode_ref as *const c_void);
         }
         invalidate_monitor_topology_cache();
         kuku_macos_capture_notify_display_resized(did);

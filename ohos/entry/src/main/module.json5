@@ -19,6 +19,7 @@
         "description": "$string:entry_desc",
         "label": "$string:app_name",
         "startWindowBackground": "#0B0F19",
+        "orientation": "auto_rotation_restricted",
         "exported": true,
         "supportWindowMode": ["fullscreen", "split", "floating"],
         "backgroundModes": [

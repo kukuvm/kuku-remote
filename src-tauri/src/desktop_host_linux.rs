@@ -6529,6 +6529,7 @@ pub fn set_monitor_display_resolution(
     width: u32,
     height: u32,
     hi_dpi: Option<bool>,
+    permanent: bool,
 ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
     #[cfg(target_os = "linux")]
     {
@@ -6569,7 +6570,7 @@ pub fn set_monitor_display_resolution(
             });
         }
 
-        if let Ok(mut g) = saved_lock.lock() {
+        if !permanent && let Ok(mut g) = saved_lock.lock() {
             g.entry(out_name.clone()).or_insert(cur);
         }
 
@@ -6593,6 +6594,9 @@ pub fn set_monitor_display_resolution(
         if !status.success() {
             return Err(format!("xrandr 不支持切换至 {chosen_w}×{chosen_h}"));
         }
+        if permanent && let Ok(mut g) = saved_lock.lock() {
+            g.remove(&out_name);
+        }
         invalidate_monitor_cache();
         Ok(kuku_proto::AppliedDisplayResolution {
             logical: (chosen_w, chosen_h),
@@ -6602,7 +6606,7 @@ pub fn set_monitor_display_resolution(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (monitor, width, height, hi_dpi);
+        let _ = (monitor, width, height, hi_dpi, permanent);
         Err("当前系统暂不支持远程切换物理屏幕分辨率".into())
     }
 }

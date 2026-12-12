@@ -12,11 +12,20 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { localizeRemoteError } from "../utils/errorLocalizer";
-import { formatCleanPeerAddr, isHostOnLan } from "../utils/lanTransport";
+import {
+  formatCleanPeerAddr,
+  isHostDirectWanP2p,
+  isHostOnLan,
+  resolveStageTransportBadge,
+} from "../utils/lanTransport";
 import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
 } from "./WirelessSecondDisplayModal";
+import type {
+  DisplayResolutionRequestSpec,
+  SavedDisplayResolutionPolicy,
+} from "../utils/displayResolutionPolicy";
 import {
   formatRemoteHostOtaBytes,
   getRemoteHostOtaStageLabel,
@@ -132,6 +141,10 @@ interface MobileControlCenterProps {
   onToggleHostCursorHidden?: () => void;
   hiDpiOverride?: boolean;
   onChangeHiDpiOverride?: (enabled: boolean) => void;
+  savedDisplayResPolicy?: SavedDisplayResolutionPolicy | null;
+  displayModesRefreshNonce?: number;
+  onRequestDisplayResolution?: (spec: DisplayResolutionRequestSpec) => void;
+  onClearDisplayResolutionPolicy?: () => void;
   onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onSendKeyCombo?: (combo: string) => void;
@@ -413,6 +426,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onToggleHostCursorHidden,
     hiDpiOverride,
     onChangeHiDpiOverride,
+    savedDisplayResPolicy = null,
+    displayModesRefreshNonce = 0,
+    onRequestDisplayResolution,
+    onClearDisplayResolutionPolicy,
     onTrackVirtualDisplay,
     onUntrackVirtualDisplay,
     onSendKeyCombo,
@@ -480,7 +497,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     return () => {
       cancelled = true;
     };
-  }, [open, page, isDesktopTarget, activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
+  }, [
+    open,
+    page,
+    isDesktopTarget,
+    activeHost?.host_id,
+    activeHost?.connected,
+    activeTarget?.id,
+    displayModesRefreshNonce,
+  ]);
 
   if (!open) return null;
 
@@ -540,6 +565,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   );
   const estMbPerMin = (effectiveMbps * 7.5).toFixed(effectiveMbps < 1 ? 1 : 0);
   const rttDisplay = liveRttMs > 0 ? liveRttMs : activeHost.rtt_ms || 12;
+  const transportBadge = resolveStageTransportBadge(t, activeHost, udpFastActive);
   const qualitySummary =
     customBitrateMbps != null
       ? `${customBitrateMbps}M`
@@ -610,9 +636,20 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <span style={{ opacity: 0.78 }}>⇅</span>
                   <span>{t("kuku.trafficUsed")}</span>
                 </span>
-                <strong style={{ fontVariantNumeric: "tabular-nums", color: "#fff" }}>
-                  {trafficMb.toFixed(2)} MB
-                </strong>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() => setPage("network")}
+                    title={transportBadge.tooltip}
+                    className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}
+                    style={{ cursor: "pointer" }}
+                  >
+                    {transportBadge.label}
+                  </button>
+                  <strong style={{ fontVariantNumeric: "tabular-nums", color: "#fff" }}>
+                    {trafficMb.toFixed(2)} MB
+                  </strong>
+                </span>
               </div>
 
               <button
@@ -899,6 +936,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <span>{t("kuku.menuMore")}</span>
                 </span>
                 <span className="kr-kuku-nav-right">
+                  <span className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}>
+                    {transportBadge.label}
+                  </span>
                   <span>{rttDisplay} ms</span>
                   <span>›</span>
                 </span>
@@ -1113,6 +1153,30 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           raw === "restore"
                             ? null
                             : hiDpiOverride ?? (effectiveHiDpiOn ? true : null);
+                        if (onRequestDisplayResolution) {
+                          const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                          onRequestDisplayResolution(
+                            raw === "restore"
+                              ? {
+                                  kind: "restore",
+                                  width: 0,
+                                  height: 0,
+                                  hiDpi: null,
+                                  displayLabel: t("stage.proHostDisplayResRestore", {
+                                    w: orig[0],
+                                    h: orig[1],
+                                  }),
+                                }
+                              : {
+                                  kind: "fixed",
+                                  width: w,
+                                  height: h,
+                                  hiDpi: reqHiDpi,
+                                  displayLabel: `${w}×${h}${reqHiDpi ? " (HiDPI)" : ""}`,
+                                }
+                          );
+                          return;
+                        }
                         setSwitchingDisplayRes(true);
                         void remoteApi
                           .setRemoteDisplayResolution(
@@ -1164,6 +1228,45 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       })()}
                     </select>
 
+                    {savedDisplayResPolicy && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "5px 9px",
+                          borderRadius: 8,
+                          background: "rgba(59, 130, 246, 0.14)",
+                          border: "1px solid rgba(59, 130, 246, 0.3)",
+                        }}
+                      >
+                        <span style={{ fontSize: 11.5, color: "#93c5fd", fontWeight: 550 }}>
+                          {(() => {
+                            const resLabel =
+                              savedDisplayResPolicy.kind === "fit_window"
+                                ? t("stage.proHostDisplayResFitWindow")
+                                : `${savedDisplayResPolicy.width}×${savedDisplayResPolicy.height}${
+                                    savedDisplayResPolicy.hiDpi ? " (HiDPI)" : ""
+                                  }`;
+                            return savedDisplayResPolicy.scope === "on_connect"
+                              ? t("stage.resScopePolicyAutoPill", { res: resLabel })
+                              : t("stage.resScopePolicyPermPill", { res: resLabel });
+                          })()}
+                        </span>
+                        {onClearDisplayResolutionPolicy && (
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            onClick={onClearDisplayResolutionPolicy}
+                            style={{ height: 22, minHeight: 22, padding: "0 8px", fontSize: 11 }}
+                          >
+                            {t("stage.resScopeClearRuleBtn")}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     {canToggleHostHiDpi && (
                       <div
                         style={{
@@ -1190,13 +1293,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             const reqW = cur[0] || activeTarget.resolution[0] || 1920;
                             const reqH = cur[1] || activeTarget.resolution[1] || 1080;
                             setSwitchingDisplayRes(true);
+                            const keepPerm = savedDisplayResPolicy?.scope === "permanent";
                             void remoteApi
                               .setRemoteDisplayResolution(
                                 activeHost.host_id,
                                 activeTarget.id,
                                 reqW,
                                 reqH,
-                                nextHiDpi
+                                nextHiDpi,
+                                keepPerm
                               )
                               .then(() =>
                                 remoteApi
@@ -2113,10 +2218,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     ? udpFastActive
                       ? t("kuku.netKrpUdp")
                       : t("kuku.netDirectP2p")
+                    : activeHost.transport_kind === "self_hosted_relay"
+                    ? udpFastActive
+                      ? t("kuku.netSelfRelayUdp")
+                      : t("kuku.netSelfRelay")
                     : udpFastActive
                     ? t("kuku.netRelayUdp")
-                    : activeHost.transport_kind === "self_hosted_relay"
-                    ? t("kuku.netSelfRelay")
                     : t("kuku.netOfficialRelay")}
                 </strong>
               </div>
@@ -2124,6 +2231,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <div className="kr-kuku-row-item">
                   <span>{t("proHome.telemLanAddr")}</span>
                   <strong style={{ color: "#34d399" }}>
+                    {formatCleanPeerAddr(activeHost.addr)}
+                  </strong>
+                </div>
+              )}
+              {isHostDirectWanP2p(activeHost) && formatCleanPeerAddr(activeHost.addr) && (
+                <div className="kr-kuku-row-item">
+                  <span>{t("proHome.telemP2pAddr")}</span>
+                  <strong style={{ color: "#38bdf8" }}>
                     {formatCleanPeerAddr(activeHost.addr)}
                   </strong>
                 </div>

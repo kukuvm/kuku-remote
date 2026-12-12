@@ -1271,6 +1271,8 @@ void kuku_ios_free_str(char *ptr) {
 // MARK: - Audio Session, Device Identity, Clipboard & Lifecycle Hygiene
 
 static void kuku_ios_register_lifecycle_observers_on_main(void);
+static void kuku_ios_set_device_orientation_monitoring_on_main(BOOL active);
+static void kuku_ios_on_device_orientation_did_change_on_main(void);
 static void kuku_ios_reapply_display_state_on_main(void);
 static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void);
 
@@ -1559,11 +1561,19 @@ static void kuku_ios_ensure_haptic_generators_on_main(void) {
 static void kuku_ios_register_lifecycle_observers_on_main(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        kuku_ios_set_device_orientation_monitoring_on_main(YES);
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIDeviceOrientationDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        kuku_ios_on_device_orientation_did_change_on_main();
+                    }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+                        kuku_ios_set_device_orientation_monitoring_on_main(YES);
                         int wantAwake = __atomic_load_n(&gDesiredKeepScreenAwake, __ATOMIC_ACQUIRE);
                         [UIApplication sharedApplication].idleTimerDisabled = (wantAwake != 0) ? YES : NO;
                         BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
@@ -1578,6 +1588,7 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+                        kuku_ios_set_device_orientation_monitoring_on_main(NO);
                         kuku_ios_sync_silent_host_keepalive_on_main();
                     }];
         [nc addObserverForName:AVAudioSessionInterruptionNotification
@@ -2550,11 +2561,37 @@ static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void) {
 
 // MARK: - Native Screen Orientation & Immersive System Bars (iOS 14.0+)
 
-static NSInteger s_kuku_orientation_mode = 0; // 0 = auto, 1 = portrait, 2 = landscape
+// 0 = AUTO (0° / +90° / -90° following OS Auto-Rotate)
+// 1 = LOCKED_PORTRAIT
+// 2 = LOCKED_LANDSCAPE (+90° & -90° sensor landscape)
+// 3 = TEMP_LANDSCAPE (`auto_landscape` / `manual_landscape` -> auto-unlocks to 0 on physical rotation)
+// 4 = TEMP_PORTRAIT (`manual_portrait` -> auto-unlocks to 0 once upright or physically rotated)
+static NSInteger s_kuku_orientation_mode = 0;
+static UIDeviceOrientation s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
+static NSUInteger s_kuku_orient_generation = 0;
+static BOOL s_kuku_device_orient_active = NO;
+static UIInterfaceOrientation s_kuku_last_scene_orient = UIInterfaceOrientationUnknown;
 static BOOL s_kuku_immersive_bars = NO;
 static BOOL s_kuku_hw_key_capture_enabled = NO;
 static BOOL s_kuku_trackpad_capture_enabled = NO;
 static __weak UIViewController *s_kuku_root_vc = nil;
+
+static void kuku_ios_set_device_orientation_monitoring_on_main(BOOL active) {
+    UIDevice *dev = [UIDevice currentDevice];
+    if (active && !s_kuku_device_orient_active) {
+        [dev beginGeneratingDeviceOrientationNotifications];
+        s_kuku_device_orient_active = YES;
+    } else if (!active && s_kuku_device_orient_active) {
+        [dev endGeneratingDeviceOrientationNotifications];
+        s_kuku_device_orient_active = NO;
+    }
+}
+
+static UIInterfaceOrientationMask kuku_ios_full_auto_mask(void) {
+    return ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad)
+        ? UIInterfaceOrientationMaskAll
+        : UIInterfaceOrientationMaskAllButUpsideDown;
+}
 
 typedef UIInterfaceOrientationMask (*kuku_vc_orient_imp_t)(id, SEL);
 typedef BOOL (*kuku_vc_bool_imp_t)(id, SEL);
@@ -2889,17 +2926,18 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
         SEL selOrient = @selector(supportedInterfaceOrientations);
         IMP newOrientImp = imp_implementationWithBlock(^UIInterfaceOrientationMask(id selfObj) {
             if (selfObj == s_kuku_root_vc) {
-                if (s_kuku_orientation_mode == 2) {
+                if (s_kuku_orientation_mode == 2 || s_kuku_orientation_mode == 3) {
                     return UIInterfaceOrientationMaskLandscape;
                 }
-                if (s_kuku_orientation_mode == 1) {
+                if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 4) {
                     return UIInterfaceOrientationMaskPortrait;
                 }
+                return kuku_ios_full_auto_mask();
             }
             if (s_orig_supported_orientations) {
                 return ((kuku_vc_orient_imp_t)(void *)s_orig_supported_orientations)(selfObj, selOrient);
             }
-            return UIInterfaceOrientationMaskAllButUpsideDown;
+            return kuku_ios_full_auto_mask();
         });
         kuku_ios_swizzle_vc_method(vcClass, selOrient, newOrientImp, &s_orig_supported_orientations);
 
@@ -2992,8 +3030,45 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
     });
 }
 
-static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
-    (void)kuku_ios_suppress_wk_input_accessory_on_main();
+static UIInterfaceOrientationMask kuku_ios_allowed_mask_for_current_mode(void) {
+    if (s_kuku_orientation_mode == 2 || s_kuku_orientation_mode == 3) {
+        return UIInterfaceOrientationMaskLandscape;
+    }
+    if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 4) {
+        return UIInterfaceOrientationMaskPortrait;
+    }
+    return kuku_ios_full_auto_mask();
+}
+
+static void kuku_ios_schedule_restore_geometry_mask_on_main(NSUInteger gen) {
+    if (@available(iOS 16.0, *)) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, 260 * (int64_t)NSEC_PER_MSEC),
+            dispatch_get_main_queue(),
+            ^{
+                if (gen != s_kuku_orient_generation) {
+                    return;
+                }
+                UIWindow *win = kuku_ios_find_key_window_on_main();
+                UIViewController *rootVC = win.rootViewController;
+                UIWindowScene *ws = win.windowScene;
+                if (!rootVC || !ws) {
+                    return;
+                }
+                [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+                UIInterfaceOrientationMask allowed = kuku_ios_allowed_mask_for_current_mode();
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:allowed];
+                [ws requestGeometryUpdateWithPreferences:prefs
+                                            errorHandler:^(NSError * _Nonnull error) {
+                    (void)error;
+                }];
+            }
+        );
+    }
+}
+
+static void kuku_ios_on_device_orientation_did_change_on_main(void) {
     UIWindow *win = kuku_ios_find_key_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
@@ -3002,44 +3077,86 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
     kuku_ios_install_vc_swizzle_on_main(rootVC);
 
     UIDevice *dev = [UIDevice currentDevice];
-    UIInterfaceOrientationMask targetMask =
-        (dev.userInterfaceIdiom == UIUserInterfaceIdiomPad)
-            ? UIInterfaceOrientationMaskAll
-            : UIInterfaceOrientationMaskAllButUpsideDown;
-    if (s_kuku_orientation_mode == 2) {
-        targetMask = UIInterfaceOrientationMaskLandscape;
-    } else if (s_kuku_orientation_mode == 1) {
-        targetMask = UIInterfaceOrientationMaskPortrait;
-    }
-
+    UIDeviceOrientation phys = dev.orientation;
     UIWindowScene *ws = win.windowScene;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    UIInterfaceOrientation curSceneOrient = ws ? ws.interfaceOrientation : UIInterfaceOrientationUnknown;
+    UIInterfaceOrientation curScene = ws ? ws.interfaceOrientation : UIInterfaceOrientationUnknown;
 #pragma clang diagnostic pop
-    UIDeviceOrientation physOrient = dev.orientation;
-    BOOL shouldSnapPhoneBackToPortrait =
-        (s_kuku_orientation_mode == 0)
-        && (prevMode == 2)
-        && (dev.userInterfaceIdiom == UIUserInterfaceIdiomPhone)
-        && UIInterfaceOrientationIsLandscape(curSceneOrient)
-        && (physOrient != UIDeviceOrientationLandscapeLeft)
-        && (physOrient != UIDeviceOrientationLandscapeRight);
+    if (curScene != UIInterfaceOrientationUnknown && curScene != s_kuku_last_scene_orient) {
+        s_kuku_last_scene_orient = curScene;
+        kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('orientationchange'));");
+    }
 
+    if (phys != UIDeviceOrientationPortrait &&
+        phys != UIDeviceOrientationPortraitUpsideDown &&
+        phys != UIDeviceOrientationLandscapeLeft &&
+        phys != UIDeviceOrientationLandscapeRight) {
+        return;
+    }
+
+    if (s_kuku_orientation_mode == 3) {
+        BOOL alignedLandscape =
+            (phys == UIDeviceOrientationLandscapeLeft || phys == UIDeviceOrientationLandscapeRight);
+        BOOL pickedUpUprightFromFlat =
+            (s_kuku_temp_initial_phys_orient != UIDeviceOrientationPortrait &&
+             phys == UIDeviceOrientationPortrait);
+        if (alignedLandscape || pickedUpUprightFromFlat) {
+            s_kuku_orientation_mode = 0;
+            s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
+        }
+    } else if (s_kuku_orientation_mode == 4) {
+        BOOL alignedPortrait = (phys == UIDeviceOrientationPortrait);
+        BOOL flippedToOppositeLandscape =
+            (phys != s_kuku_temp_initial_phys_orient &&
+             (phys == UIDeviceOrientationLandscapeLeft || phys == UIDeviceOrientationLandscapeRight));
+        if (alignedPortrait || flippedToOppositeLandscape) {
+            s_kuku_orientation_mode = 0;
+            s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
+        }
+    }
+
+    UIInterfaceOrientation desiredInterface = UIInterfaceOrientationUnknown;
+    UIInterfaceOrientationMask desiredStepMask = 0;
+    if (phys == UIDeviceOrientationLandscapeLeft) {
+        // Device top rotated LEFT (+90° CCW) -> UIInterfaceOrientationLandscapeRight
+        desiredInterface = UIInterfaceOrientationLandscapeRight;
+        desiredStepMask = UIInterfaceOrientationMaskLandscapeRight;
+    } else if (phys == UIDeviceOrientationLandscapeRight) {
+        // Device top rotated RIGHT (-90° CW) -> UIInterfaceOrientationLandscapeLeft
+        desiredInterface = UIInterfaceOrientationLandscapeLeft;
+        desiredStepMask = UIInterfaceOrientationMaskLandscapeLeft;
+    } else if (phys == UIDeviceOrientationPortrait) {
+        desiredInterface = UIInterfaceOrientationPortrait;
+        desiredStepMask = UIInterfaceOrientationMaskPortrait;
+    } else if (phys == UIDeviceOrientationPortraitUpsideDown &&
+               dev.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        desiredInterface = UIInterfaceOrientationPortraitUpsideDown;
+        desiredStepMask = UIInterfaceOrientationMaskPortraitUpsideDown;
+    }
+
+    UIInterfaceOrientationMask allowedMask = kuku_ios_allowed_mask_for_current_mode();
+    if ((allowedMask & desiredStepMask) == 0 || desiredStepMask == 0) {
+        if (@available(iOS 16.0, *)) {
+            [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+        }
+        return;
+    }
+
+    NSUInteger gen = ++s_kuku_orient_generation;
     if (@available(iOS 16.0, *)) {
         [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
-        if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 2) {
-            if (ws) {
-                UIWindowSceneGeometryPreferencesIOS *prefs =
-                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:targetMask];
-                [ws requestGeometryUpdateWithPreferences:prefs
-                                            errorHandler:^(NSError * _Nonnull error) {
-                    (void)error;
-                }];
-            }
-        } else if (shouldSnapPhoneBackToPortrait && ws) {
+        if (ws && curScene != desiredInterface) {
             UIWindowSceneGeometryPreferencesIOS *prefs =
-                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:desiredStepMask];
+            [ws requestGeometryUpdateWithPreferences:prefs
+                                        errorHandler:^(NSError * _Nonnull error) {
+                (void)error;
+            }];
+            kuku_ios_schedule_restore_geometry_mask_on_main(gen);
+        } else if (ws) {
+            UIWindowSceneGeometryPreferencesIOS *prefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:allowedMask];
             [ws requestGeometryUpdateWithPreferences:prefs
                                         errorHandler:^(NSError * _Nonnull error) {
                 (void)error;
@@ -3049,10 +3166,159 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         [UIViewController attemptRotationToDeviceOrientation];
+#pragma clang diagnostic pop
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, 160 * (int64_t)NSEC_PER_MSEC),
+        dispatch_get_main_queue(),
+        ^{
+            kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('orientationchange'));");
+        }
+    );
+}
+
+static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
+    (void)kuku_ios_suppress_wk_input_accessory_on_main();
+    UIWindow *win = kuku_ios_find_key_window_on_main();
+    UIViewController *rootVC = win.rootViewController;
+    if (!rootVC) {
+        return;
+    }
+    kuku_ios_install_vc_swizzle_on_main(rootVC);
+
+    NSUInteger gen = ++s_kuku_orient_generation;
+    UIDevice *dev = [UIDevice currentDevice];
+    UIDeviceOrientation physOrient = dev.orientation;
+    BOOL physicallySideways =
+        (physOrient == UIDeviceOrientationLandscapeLeft ||
+         physOrient == UIDeviceOrientationLandscapeRight);
+
+    if (s_kuku_orientation_mode == 3 && physicallySideways) {
+        // User is already physically holding iPhone/iPad sideways with Auto-Rotate ON ->
+        // enter full `AUTO` immediately so `0°`, `+90°`, and `-90°` all work without delay.
+        s_kuku_orientation_mode = 0;
+        s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
+    }
+
+    UIWindowScene *ws = win.windowScene;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIInterfaceOrientation curSceneOrient = ws ? ws.interfaceOrientation : UIInterfaceOrientationUnknown;
+#pragma clang diagnostic pop
+    s_kuku_last_scene_orient = curSceneOrient;
+
+    BOOL wasLandscapeOverride = (prevMode == 2 || prevMode == 3);
+    BOOL shouldSnapPhoneBackToPortrait =
+        (s_kuku_orientation_mode == 0)
+        && wasLandscapeOverride
+        && (dev.userInterfaceIdiom == UIUserInterfaceIdiomPhone)
+        && UIInterfaceOrientationIsLandscape(curSceneOrient)
+        && !physicallySideways;
+
+    UIInterfaceOrientationMask targetMask = kuku_ios_allowed_mask_for_current_mode();
+    UIInterfaceOrientationMask landscapeStepMask = UIInterfaceOrientationMaskLandscape;
+    if (physOrient == UIDeviceOrientationLandscapeRight) {
+        landscapeStepMask = UIInterfaceOrientationMaskLandscapeLeft;
+    } else if (physOrient == UIDeviceOrientationLandscapeLeft) {
+        landscapeStepMask = UIInterfaceOrientationMaskLandscapeRight;
+    }
+
+    if (@available(iOS 16.0, *)) {
+        [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+        if (s_kuku_orientation_mode == 2 || s_kuku_orientation_mode == 3) {
+            if (ws) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:landscapeStepMask];
+                [ws requestGeometryUpdateWithPreferences:prefs
+                                            errorHandler:^(NSError * _Nonnull error) {
+                    (void)error;
+                }];
+                if (landscapeStepMask != UIInterfaceOrientationMaskLandscape) {
+                    kuku_ios_schedule_restore_geometry_mask_on_main(gen);
+                }
+            }
+        } else if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 4) {
+            if (ws) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+                [ws requestGeometryUpdateWithPreferences:prefs
+                                            errorHandler:^(NSError * _Nonnull error) {
+                    (void)error;
+                }];
+            }
+            if (s_kuku_orientation_mode == 4 && !physicallySideways) {
+                // Phone is already upright/flat: after snapping back to Portrait, immediately
+                // release `TEMP_PORTRAIT -> AUTO` and restore `AllButUpsideDown` geometry preferences
+                // so subsequent `+90°` and `-90°` physical phone rotations work freely!
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW, 250 * (int64_t)NSEC_PER_MSEC),
+                    dispatch_get_main_queue(),
+                    ^{
+                        if (gen != s_kuku_orient_generation || s_kuku_orientation_mode != 4) {
+                            return;
+                        }
+                        s_kuku_orientation_mode = 0;
+                        s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
+                        UIWindow *w2 = kuku_ios_find_key_window_on_main();
+                        UIViewController *vc2 = w2.rootViewController;
+                        UIWindowScene *ws2 = w2.windowScene;
+                        if (vc2) {
+                            [vc2 setNeedsUpdateOfSupportedInterfaceOrientations];
+                        }
+                        if (ws2) {
+                            UIWindowSceneGeometryPreferencesIOS *autoPrefs =
+                                [[UIWindowSceneGeometryPreferencesIOS alloc]
+                                    initWithInterfaceOrientations:kuku_ios_full_auto_mask()];
+                            [ws2 requestGeometryUpdateWithPreferences:autoPrefs
+                                                         errorHandler:^(NSError * _Nonnull error) {
+                                (void)error;
+                            }];
+                        }
+                    }
+                );
+            }
+        } else if (ws) {
+            if (shouldSnapPhoneBackToPortrait) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+                [ws requestGeometryUpdateWithPreferences:prefs
+                                            errorHandler:^(NSError * _Nonnull error) {
+                    (void)error;
+                }];
+                // Clear iOS 16+ sticky `Portrait` geometry preference after 260ms so future
+                // physical `+90°` and `-90°` rotations are never blocked!
+                kuku_ios_schedule_restore_geometry_mask_on_main(gen);
+            } else if (physicallySideways) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:landscapeStepMask];
+                [ws requestGeometryUpdateWithPreferences:prefs
+                                            errorHandler:^(NSError * _Nonnull error) {
+                    (void)error;
+                }];
+                kuku_ios_schedule_restore_geometry_mask_on_main(gen);
+            } else {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:targetMask];
+                [ws requestGeometryUpdateWithPreferences:prefs
+                                            errorHandler:^(NSError * _Nonnull error) {
+                    (void)error;
+                }];
+            }
+        }
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [UIViewController attemptRotationToDeviceOrientation];
         NSNumber *orientNum = nil;
-        if (s_kuku_orientation_mode == 2 && !UIInterfaceOrientationIsLandscape(curSceneOrient)) {
-            orientNum = @(UIInterfaceOrientationLandscapeRight);
-        } else if ((s_kuku_orientation_mode == 1 && curSceneOrient != UIInterfaceOrientationPortrait)
+        if ((s_kuku_orientation_mode == 2 || s_kuku_orientation_mode == 3)
+            && !UIInterfaceOrientationIsLandscape(curSceneOrient)) {
+            UIInterfaceOrientation targetLand =
+                (physOrient == UIDeviceOrientationLandscapeRight)
+                    ? UIInterfaceOrientationLandscapeLeft
+                    : UIInterfaceOrientationLandscapeRight;
+            orientNum = @(targetLand);
+        } else if (((s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 4)
+                    && curSceneOrient != UIInterfaceOrientationPortrait)
                    || shouldSnapPhoneBackToPortrait) {
             orientNum = @(UIInterfaceOrientationPortrait);
         }
@@ -3062,6 +3328,20 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
             } @catch (NSException * __unused ex) {
             }
             [UIViewController attemptRotationToDeviceOrientation];
+        }
+        if (s_kuku_orientation_mode == 4 && !physicallySideways) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 250 * (int64_t)NSEC_PER_MSEC),
+                dispatch_get_main_queue(),
+                ^{
+                    if (gen != s_kuku_orient_generation || s_kuku_orientation_mode != 4) {
+                        return;
+                    }
+                    s_kuku_orientation_mode = 0;
+                    s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
+                    [UIViewController attemptRotationToDeviceOrientation];
+                }
+            );
         }
 #pragma clang diagnostic pop
     }
@@ -3093,7 +3373,12 @@ static void kuku_ios_reapply_display_state_on_main(void) {
 bool kuku_ios_set_screen_orientation(const char *orientation_utf8) {
     NSInteger nextMode = 0;
     if (orientation_utf8 != NULL) {
-        if (strcasecmp(orientation_utf8, "landscape") == 0) {
+        if (strcasecmp(orientation_utf8, "auto_landscape") == 0 ||
+            strcasecmp(orientation_utf8, "manual_landscape") == 0) {
+            nextMode = 3;
+        } else if (strcasecmp(orientation_utf8, "manual_portrait") == 0) {
+            nextMode = 4;
+        } else if (strcasecmp(orientation_utf8, "landscape") == 0) {
             nextMode = 2;
         } else if (strcasecmp(orientation_utf8, "portrait") == 0) {
             nextMode = 1;
@@ -3105,6 +3390,11 @@ bool kuku_ios_set_screen_orientation(const char *orientation_utf8) {
         kuku_ios_register_lifecycle_observers_on_main();
         NSInteger prevMode = s_kuku_orientation_mode;
         s_kuku_orientation_mode = nextMode;
+        if (nextMode == 3 || nextMode == 4) {
+            s_kuku_temp_initial_phys_orient = [UIDevice currentDevice].orientation;
+        } else {
+            s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
+        }
         kuku_ios_apply_orientation_on_main(prevMode);
     });
     return orientation_utf8 != NULL;

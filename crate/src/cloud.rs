@@ -620,17 +620,75 @@ pub async fn list_private_node_peers(
     Ok(peers)
 }
 
+fn append_global_ipv6_wan_and_udp_candidates(
+    lan_addrs: &[String],
+    allow_udp: bool,
+    wan_addrs: &mut Vec<String>,
+) {
+    for a in lan_addrs {
+        if a.starts_with('[') {
+            if !wan_addrs.contains(a) {
+                wan_addrs.push(a.clone());
+            }
+            if allow_udp
+                && let Ok(sa) = a.parse::<std::net::SocketAddr>()
+                && sa.port() >= 1024
+                && let std::net::IpAddr::V6(v6) = sa.ip()
+                && crate::discovery::is_global_unicast_ipv6(v6)
+            {
+                let udp_v6 = format!("udp://{sa}");
+                if !wan_addrs.contains(&udp_v6) {
+                    wan_addrs.push(udp_v6);
+                }
+            }
+        }
+    }
+}
+
+fn append_local_and_global_ipv6_punch_ready_addrs(
+    local_lan_ips: &[String],
+    allow_udp_punch: bool,
+    allow_ipv6: bool,
+    fresh_host_addrs: &mut Vec<String>,
+) {
+    for lan_a in local_lan_ips {
+        if !fresh_host_addrs.contains(lan_a) {
+            fresh_host_addrs.push(lan_a.clone());
+        }
+        if allow_udp_punch
+            && let Ok(sa) = lan_a.parse::<std::net::SocketAddr>()
+            && sa.port() >= 1024
+        {
+            let synth_udp = match sa.ip() {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_private() && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                }
+                std::net::IpAddr::V6(v6) => {
+                    allow_ipv6 && crate::discovery::is_global_unicast_ipv6(v6)
+                }
+            };
+            if synth_udp {
+                let udp_cand = format!("udp://{sa}");
+                if !fresh_host_addrs.contains(&udp_cand) {
+                    fresh_host_addrs.push(udp_cand);
+                }
+            }
+        }
+    }
+}
+
 async fn collect_self_hosted_host_addrs(ws_url: &str, krp_port: u16) -> (Vec<String>, Vec<String>) {
     if krp_port == 0 {
         return (Vec::new(), Vec::new());
     }
     let lan_addrs = crate::discovery::detect_local_lan_ips(krp_port);
     let mut wan_addrs: Vec<String> = Vec::new();
-    for a in &lan_addrs {
-        if a.starts_with('[') && !wan_addrs.contains(a) {
-            wan_addrs.push(a.clone());
-        }
-    }
+    let prof = crate::net_profile::active_network_profile();
+    append_global_ipv6_wan_and_udp_candidates(
+        &lan_addrs,
+        prof.enable_udp_hole_punch && prof.enable_ipv6_direct,
+        &mut wan_addrs,
+    );
     for mapped in crate::portmap::active_portmap_wan_addrs() {
         if !wan_addrs.contains(&mapped) {
             wan_addrs.push(mapped);
@@ -965,22 +1023,13 @@ pub fn spawn_private_node_standby_worker(
                                                     }
                                                     let mut fresh_host_addrs = Vec::new();
                                                     if meta_sig.krp_port > 0 {
-                                                        for lan_a in crate::discovery::detect_local_lan_ips(meta_sig.krp_port) {
-                                                            if !fresh_host_addrs.contains(&lan_a) {
-                                                                fresh_host_addrs.push(lan_a.clone());
-                                                            }
-                                                            if allow_udp_punch
-                                                                && let Ok(sa) = lan_a.parse::<std::net::SocketAddr>()
-                                                                && let std::net::IpAddr::V4(v4) = sa.ip()
-                                                                && v4.is_private()
-                                                                && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
-                                                            {
-                                                                let udp_lan = format!("udp://{sa}");
-                                                                if !fresh_host_addrs.contains(&udp_lan) {
-                                                                    fresh_host_addrs.push(udp_lan);
-                                                                }
-                                                            }
-                                                        }
+                                                        let detected = crate::discovery::detect_local_lan_ips(meta_sig.krp_port);
+                                                        append_local_and_global_ipv6_punch_ready_addrs(
+                                                            &detected,
+                                                            allow_udp_punch,
+                                                            offer_prof.enable_ipv6_direct,
+                                                            &mut fresh_host_addrs,
+                                                        );
                                                     }
                                                     for mapped in crate::portmap::active_portmap_wan_addrs() {
                                                         if !fresh_host_addrs.contains(&mapped) {
@@ -1618,8 +1667,8 @@ fn is_relay_open_target_allowed(
 
 /// Filters `PunchHoleOffer.peer_addrs` to safe unicast endpoints (`port >= 1024`), preserving up
 /// to 4 same-subnet local RFC1918 LAN endpoints FIRST (for Windows Firewall stateful LAN UDP/TCP
-/// hole-punching) plus up to 4 public WAN unicast endpoints while dropping broadcast, multicast,
-/// loopback, link-local, privileged ports, and foreign RFC1918 LAN IPs.
+/// hole-punching) plus up to 8 public WAN IPv4/IPv6 unicast endpoints while dropping broadcast,
+/// multicast, loopback, link-local, Fake-IP (`198.18.0.0/15`), privileged ports, and foreign RFC1918 LAN IPs.
 fn sanitize_punch_hole_candidates(raw: &[String], cloud_is_local: bool) -> Vec<String> {
     let local_prefixes: HashSet<[u8; 3]> = crate::discovery::detect_local_lan_ips(0)
         .iter()
@@ -1632,9 +1681,10 @@ fn sanitize_punch_hole_candidates(raw: &[String], cloud_is_local: bool) -> Vec<S
         })
         .collect();
     let mut lan_out = Vec::with_capacity(4);
-    let mut wan_out = Vec::with_capacity(4);
+    let mut wan_v4_out = Vec::with_capacity(4);
+    let mut wan_v6_out = Vec::with_capacity(4);
     for cand in raw {
-        if lan_out.len() >= 4 && wan_out.len() >= 4 {
+        if lan_out.len() >= 4 && wan_v4_out.len() >= 4 && wan_v6_out.len() >= 4 {
             break;
         }
         let trimmed = cand.trim();
@@ -1656,6 +1706,7 @@ fn sanitize_punch_hole_candidates(raw: &[String], cloud_is_local: bool) -> Vec<S
                     || v4.is_multicast()
                     || v4.is_link_local()
                     || v4.is_documentation()
+                    || crate::ws::is_fake_tun_ipv4(std::net::IpAddr::V4(v4))
                 {
                     false
                 } else if v4.is_loopback() {
@@ -1678,7 +1729,7 @@ fn sanitize_punch_hole_candidates(raw: &[String], cloud_is_local: bool) -> Vec<S
                     is_local_lan_cand = true;
                     cloud_is_local
                 } else {
-                    true
+                    crate::discovery::is_global_unicast_ipv6(v6)
                 }
             }
         };
@@ -1694,11 +1745,16 @@ fn sanitize_punch_hole_candidates(raw: &[String], cloud_is_local: bool) -> Vec<S
             if lan_out.len() < 4 && !lan_out.contains(&canonical) {
                 lan_out.push(canonical);
             }
-        } else if wan_out.len() < 4 && !wan_out.contains(&canonical) {
-            wan_out.push(canonical);
+        } else if sa.is_ipv4() {
+            if wan_v4_out.len() < 4 && !wan_v4_out.contains(&canonical) {
+                wan_v4_out.push(canonical);
+            }
+        } else if wan_v6_out.len() < 4 && !wan_v6_out.contains(&canonical) {
+            wan_v6_out.push(canonical);
         }
     }
-    lan_out.extend(wan_out);
+    lan_out.extend(wan_v4_out);
+    lan_out.extend(wan_v6_out);
     lan_out
 }
 
@@ -3709,7 +3765,7 @@ impl CloudClient {
                 })
                 .is_ok()
                 && let Ok(Ok(res)) =
-                    tokio::time::timeout(Duration::from_millis(450), rx).await
+                    tokio::time::timeout(Duration::from_millis(650), rx).await
                 {
                     if let Ok(ref addrs) = res {
                         record_punch_hole_response(clean_target, nic_fp, addrs);
@@ -3742,7 +3798,7 @@ impl CloudClient {
             .map_err(|e| e.to_string())?;
 
         let mut chunk = [0u8; 4096];
-        let res = tokio::time::timeout(Duration::from_millis(500), async {
+        let res = tokio::time::timeout(Duration::from_millis(650), async {
             loop {
                 while let Some(frame) = try_pop_ws_frame(&mut rx_buf).map_err(|e| e.to_string())? {
                     if let WsFrame::Text(t) = frame
@@ -3775,7 +3831,7 @@ impl CloudClient {
     }
 }
 
-const PUNCH_HOLE_MIN_INTERVAL: Duration = Duration::from_secs(8);
+const PUNCH_HOLE_MIN_INTERVAL: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PunchHoleCooldownDecision {
@@ -5832,7 +5888,10 @@ async fn smart_connect_mesh_node_internal_unboxed(
 
         let initial_tier1_hold_ms = if !lan_only_direct.is_empty() {
             320u64
-        } else if lan_beacon_pending && has_local_lan_nic {
+        } else if lan_beacon_pending
+            && has_local_lan_nic
+            && locality != PeerLanLocality::DifferentWan
+        {
             110u64
         } else {
             0u64
@@ -5851,6 +5910,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         // Tier 2 (`wan_direct` + Active Firewall-Piercing LAN/WAN `PunchHoleRequest`, ZERO Relay calls):
         let want_wan_punch = (has_cloud_token || sh_for_p2p.is_some()) && udp_punch_ok;
         let mut punch_pending = wan_launched && want_wan_punch;
+        let wan_direct_for_punch = wan_direct.clone();
         let punch_fut = {
             let cloud_p = cloud_for_p2p;
             let tok_p = tok_for_p2p.clone();
@@ -5868,8 +5928,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 let extra_stun = sh_p
                     .as_ref()
                     .and_then(|s| crate::preflight::ws_url_to_stun_host_port(&s.ws_url));
-                // Bind and keep a listening local TCP socket alive across the punch window so our NAT
-                // keeps the pinhole open instead of sending TCP RST if host probes arrive first.
+                let target_is_loopback = sh_p
+                    .as_ref()
+                    .is_some_and(|s| is_ws_endpoint_loopback(&s.ws_url));
+                // Bind and keep listening local IPv4 + IPv6 TCP sockets alive across the punch window
+                // so OS kernels keep pinholes open instead of sending TCP RST if host probes arrive first.
                 let (ctrl_punch_port, _ctrl_punch_listener) = tokio::net::TcpSocket::new_v4()
                     .and_then(|s| {
                         let _ = s.set_reuseaddr(true);
@@ -5881,6 +5944,124 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         Ok((port, Some(listener)))
                     })
                     .unwrap_or((0, None));
+                fn bind_ctrl_v6_tcp_punch_listener(
+                    ctrl_punch_port: u16,
+                ) -> Option<(u16, tokio::net::TcpListener)> {
+                    let s6 = socket2::Socket::new(
+                        socket2::Domain::IPV6,
+                        socket2::Type::STREAM,
+                        Some(socket2::Protocol::TCP),
+                    )
+                    .ok()?;
+                    let _ = s6.set_only_v6(true);
+                    let _ = s6.set_reuse_address(true);
+                    #[cfg(unix)]
+                    let _ = s6.set_reuse_port(true);
+                    let pref_v6 = if ctrl_punch_port >= 1024 {
+                        ctrl_punch_port
+                    } else {
+                        0
+                    };
+                    let bound = (pref_v6 > 0
+                        && s6
+                            .bind(&std::net::SocketAddr::from(([0u16; 8], pref_v6)).into())
+                            .is_ok())
+                        || s6
+                            .bind(&std::net::SocketAddr::from(([0u16; 8], 0)).into())
+                            .is_ok();
+                    if !bound {
+                        return None;
+                    }
+                    s6.listen(8).ok()?;
+                    s6.set_nonblocking(true).ok()?;
+                    let std_l: std::net::TcpListener = s6.into();
+                    let port = std_l.local_addr().ok()?.port();
+                    let tok_l = tokio::net::TcpListener::from_std(std_l).ok()?;
+                    Some((port, tok_l))
+                }
+
+                fn bind_ctrl_v4_wan_punch_udp(
+                    target_is_loopback: bool,
+                ) -> Option<Arc<tokio::net::UdpSocket>> {
+                    let s2 = socket2::Socket::new(
+                        socket2::Domain::IPV4,
+                        socket2::Type::DGRAM,
+                        Some(socket2::Protocol::UDP),
+                    )
+                    .ok()?;
+                    let sref = socket2::SockRef::from(&s2);
+                    crate::discovery::disable_windows_udp_connreset_raw(&sref);
+                    let _ = s2.set_reuse_address(true);
+                    #[cfg(unix)]
+                    let _ = s2.set_reuse_port(true);
+                    let _ = s2.set_tos_v4(0x88);
+                    let mut bound_phys = false;
+                    if !target_is_loopback
+                        && let Some((local_v4, if_idx)) =
+                            crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                    {
+                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                        let phys_bind_sa: std::net::SocketAddr = (local_v4, 0).into();
+                        if s2.bind(&phys_bind_sa.into()).is_ok() {
+                            bound_phys = true;
+                        } else {
+                            crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
+                        }
+                    }
+                    if !bound_phys {
+                        let bind_any: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
+                        s2.bind(&bind_any.into()).ok()?;
+                    }
+                    let std_u: std::net::UdpSocket = s2.into();
+                    crate::udp_fast::tune_udp_socket_buffers(&std_u);
+                    std_u.set_nonblocking(true).ok()?;
+                    tokio::net::UdpSocket::from_std(std_u).ok().map(Arc::new)
+                }
+
+                fn bind_ctrl_v6_wan_punch_udp(
+                    target_is_loopback: bool,
+                ) -> Option<Arc<tokio::net::UdpSocket>> {
+                    let s6 = socket2::Socket::new(
+                        socket2::Domain::IPV6,
+                        socket2::Type::DGRAM,
+                        Some(socket2::Protocol::UDP),
+                    )
+                    .ok()?;
+                    let _ = s6.set_only_v6(true);
+                    let _ = s6.set_reuse_address(true);
+                    #[cfg(unix)]
+                    let _ = s6.set_reuse_port(true);
+                    let sref = socket2::SockRef::from(&s6);
+                    let mut bound_phys_v6 = false;
+                    if !target_is_loopback
+                        && let Some((local_v6, if_idx)) =
+                            crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+                    {
+                        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                        let phys_bind_sa: std::net::SocketAddr = (local_v6, 0).into();
+                        if s6.bind(&phys_bind_sa.into()).is_ok() {
+                            bound_phys_v6 = true;
+                        } else {
+                            crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+                        }
+                    }
+                    if !bound_phys_v6 {
+                        let bind_any_v6: std::net::SocketAddr = ([0u16; 8], 0).into();
+                        s6.bind(&bind_any_v6.into()).ok()?;
+                    }
+                    let std_u6: std::net::UdpSocket = s6.into();
+                    crate::udp_fast::tune_udp_socket_buffers(&std_u6);
+                    std_u6.set_nonblocking(true).ok()?;
+                    tokio::net::UdpSocket::from_std(std_u6).ok().map(Arc::new)
+                }
+
+                let (ctrl_punch_port_v6, _ctrl_punch_listener_v6) = if allow_ipv6_ctrl {
+                    bind_ctrl_v6_tcp_punch_listener(ctrl_punch_port)
+                        .map(|(p, l)| (p, Some(l)))
+                        .unwrap_or((0, None))
+                } else {
+                    (0, None)
+                };
                 let mut controller_addrs: Vec<String> = Vec::new();
 
                 // 1. Dedicated physical-NIC LAN UDP punch sockets (separate from WAN STUN `ctrl_punch_udp`
@@ -5914,45 +6095,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 }
 
-                // 2. Separate persistent reusable controller WAN UDP socket for STUN discovery & WAN punch
-                let ctrl_punch_udp: Option<Arc<tokio::net::UdpSocket>> = (|| {
-                    let s2 = socket2::Socket::new(
-                        socket2::Domain::IPV4,
-                        socket2::Type::DGRAM,
-                        Some(socket2::Protocol::UDP),
-                    )
-                    .ok()?;
-                    let sref = socket2::SockRef::from(&s2);
-                    crate::discovery::disable_windows_udp_connreset_raw(&sref);
-                    let _ = s2.set_reuse_address(true);
-                    #[cfg(unix)]
-                    let _ = s2.set_reuse_port(true);
-                    let _ = s2.set_tos_v4(0x88);
-                    let mut bound_phys = false;
-                    let target_is_loopback = sh_p
-                        .as_ref()
-                        .is_some_and(|s| is_ws_endpoint_loopback(&s.ws_url));
-                    if !target_is_loopback
-                        && let Some((local_v4, if_idx)) =
-                            crate::discovery::find_primary_physical_egress_v4_if_tun_active()
-                    {
-                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
-                        let phys_bind_sa: std::net::SocketAddr = (local_v4, 0).into();
-                        if s2.bind(&phys_bind_sa.into()).is_ok() {
-                            bound_phys = true;
-                        } else {
-                            crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
-                        }
-                    }
-                    if !bound_phys {
-                        let bind_any: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
-                        s2.bind(&bind_any.into()).ok()?;
-                    }
-                    let std_u: std::net::UdpSocket = s2.into();
-                    crate::udp_fast::tune_udp_socket_buffers(&std_u);
-                    std_u.set_nonblocking(true).ok()?;
-                    tokio::net::UdpSocket::from_std(std_u).ok().map(Arc::new)
-                })();
+                // 2. Separate persistent reusable controller WAN IPv4 & IPv6 UDP sockets for STUN & punch
+                let ctrl_punch_udp = bind_ctrl_v4_wan_punch_udp(target_is_loopback);
+                let ctrl_punch_udp_v6 = if allow_ipv6_ctrl {
+                    bind_ctrl_v6_wan_punch_udp(target_is_loopback)
+                } else {
+                    None
+                };
 
                 let discovered_stun_cands = if let Some(ref psock) = ctrl_punch_udp {
                     crate::preflight::discover_stun_candidates_on_udp_socket_with_extra(
@@ -5981,7 +6130,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     if !controller_addrs.contains(&first_str) {
                         controller_addrs.push(first_str);
                     }
-                    if ctrl_punch_port > 0 {
+                    if ctrl_punch_port >= 1024 {
                         let tcp_cand = std::net::SocketAddr::new(first_stun.ip(), ctrl_punch_port)
                             .to_string();
                         if !controller_addrs.contains(&tcp_cand) {
@@ -5989,14 +6138,32 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         }
                     }
                 }
-                if ctrl_punch_port > 0 {
-                    if allow_ipv6_ctrl {
-                        for local_a in crate::discovery::detect_local_lan_ips(ctrl_punch_port) {
-                            if local_a.starts_with('[') && !controller_addrs.contains(&local_a) {
-                                controller_addrs.push(local_a);
+                if allow_ipv6_ctrl {
+                    let v6_udp_port = ctrl_punch_udp_v6
+                        .as_ref()
+                        .and_then(|s| s.local_addr().ok())
+                        .map(|a| a.port())
+                        .unwrap_or(0);
+                    for local_a in crate::discovery::detect_local_lan_ips(0) {
+                        if let Ok(sa) = local_a.parse::<std::net::SocketAddr>()
+                            && let std::net::IpAddr::V6(v6) = sa.ip()
+                        {
+                            if crate::discovery::is_global_unicast_ipv6(v6) && v6_udp_port >= 1024 {
+                                let udp6 = format!("udp://[{v6}]:{v6_udp_port}");
+                                if !controller_addrs.contains(&udp6) {
+                                    controller_addrs.push(udp6);
+                                }
+                            }
+                            if ctrl_punch_port_v6 >= 1024 {
+                                let tcp6 = format!("[{v6}]:{ctrl_punch_port_v6}");
+                                if !controller_addrs.contains(&tcp6) {
+                                    controller_addrs.push(tcp6);
+                                }
                             }
                         }
                     }
+                }
+                if ctrl_punch_port >= 1024 {
                     let proxy_active =
                         crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some()
                             || has_system_http_proxy_env();
@@ -6005,9 +6172,16 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             && let Some(ip_str) = c.cached_whoami_nonblocking()
                             && let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
                         {
-                            let cand = std::net::SocketAddr::new(ip, ctrl_punch_port).to_string();
-                            if !controller_addrs.contains(&cand) {
-                                controller_addrs.push(cand);
+                            if ip.is_ipv4() {
+                                let cand = std::net::SocketAddr::new(ip, ctrl_punch_port).to_string();
+                                if !controller_addrs.contains(&cand) {
+                                    controller_addrs.push(cand);
+                                }
+                            } else if allow_ipv6_ctrl && ctrl_punch_port_v6 >= 1024 {
+                                let cand = std::net::SocketAddr::new(ip, ctrl_punch_port_v6).to_string();
+                                if !controller_addrs.contains(&cand) {
+                                    controller_addrs.push(cand);
+                                }
                             }
                         } else if let Some(obs_v4) = cached_self_hosted_observed_public_ipv4() {
                             let cand = std::net::SocketAddr::new(
@@ -6063,9 +6237,26 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         }
                     }
                 }
+                if allow_ipv6_ctrl && enable_udp_punch_flag {
+                    let snapshot_extra = extra.clone();
+                    for cand in snapshot_extra {
+                        if !cand.starts_with("udp://")
+                            && let Ok(sa) = cand.parse::<std::net::SocketAddr>()
+                            && let std::net::IpAddr::V6(v6) = sa.ip()
+                            && crate::discovery::is_global_unicast_ipv6(v6)
+                            && sa.port() >= 1024
+                        {
+                            let synth_v6_udp = format!("udp://{sa}");
+                            if !extra.contains(&synth_v6_udp) {
+                                extra.push(synth_v6_udp);
+                            }
+                        }
+                    }
+                }
                 extra = crate::discovery::cap_ipv6_addrs_per_64_prefix(extra, 2);
                 extra.sort_by_key(|a| {
                     let stripped = a.strip_prefix("udp://").unwrap_or(a.as_str());
+                    let is_udp_a = a.starts_with("udp://");
                     stripped
                         .parse::<std::net::SocketAddr>()
                         .ok()
@@ -6088,45 +6279,118 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             {
                                 1u8
                             }
-                            std::net::IpAddr::V6(_) => 1u8,
-                            _ => 2u8,
-                        })
-                        .unwrap_or(3u8)
-                });
-                let probe_pkt = crate::udp_stream::build_hole_punch_probe(rand::random());
-                for cand in &extra {
-                    if let Some(body) = cand.strip_prefix("udp://")
-                        && let Ok(host_udp_sa) = body.parse::<std::net::SocketAddr>()
-                        && let std::net::IpAddr::V4(host_v4) = host_udp_sa.ip()
-                        && host_udp_sa.port() > 0
-                    {
-                        let is_lan_v4 = host_v4.is_private()
-                            && !crate::discovery::is_cgnat_or_sdwan_ipv4(host_v4);
-                        if is_lan_v4 {
-                            let matched_lan = ctrl_lan_punch_udps
-                                .iter()
-                                .find(|(iface, _)| {
-                                    let lu = u32::from_be_bytes(iface.ip.octets());
-                                    let hu = u32::from_be_bytes(host_v4.octets());
-                                    let mu = u32::from_be_bytes(iface.mask.octets());
-                                    let mask = if mu == 0 { 0xFFFF_FF00 } else { mu };
-                                    (lu & mask) == (hu & mask)
-                                })
-                                .or_else(|| ctrl_lan_punch_udps.first());
-                            if let Some((_, lan_psock)) = matched_lan {
-                                let _ = lan_psock.send_to(&probe_pkt, host_udp_sa).await;
-                                crate::udp_stream::stash_punched_client_socket(
-                                    host_udp_sa,
-                                    Arc::clone(lan_psock),
-                                );
+                            std::net::IpAddr::V6(_) => {
+                                if is_udp_a { 1u8 } else { 2u8 }
                             }
-                        } else if let Some(ref wan_psock) = ctrl_punch_udp {
-                            let _ = wan_psock.send_to(&probe_pkt, host_udp_sa).await;
-                            crate::udp_stream::stash_punched_client_socket(
-                                host_udp_sa,
-                                Arc::clone(wan_psock),
-                            );
+                            _ => {
+                                if is_udp_a { 2u8 } else { 3u8 }
+                            }
+                        })
+                        .unwrap_or(4u8)
+                });
+                let mut all_host_cands = extra.clone();
+                for w_cand in &wan_direct_for_punch {
+                    if w_cand.starts_with("udp://") && !all_host_cands.contains(w_cand) {
+                        all_host_cands.push(w_cand.clone());
+                    } else if allow_ipv6_ctrl
+                        && enable_udp_punch_flag
+                        && let Ok(sa) = w_cand.parse::<std::net::SocketAddr>()
+                        && let std::net::IpAddr::V6(v6) = sa.ip()
+                        && crate::discovery::is_global_unicast_ipv6(v6)
+                        && sa.port() >= 1024
+                    {
+                        let synth_w_v6 = format!("udp://{sa}");
+                        if !all_host_cands.contains(&synth_w_v6) {
+                            all_host_cands.push(synth_w_v6.clone());
                         }
+                        if !extra.contains(&synth_w_v6) {
+                            extra.push(synth_w_v6);
+                        }
+                    }
+                }
+                let base_nonce = rand::random::<u64>();
+                for wave in 0..2u64 {
+                    if wave > 0 {
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                    let probe_pkt =
+                        crate::udp_stream::build_hole_punch_probe(base_nonce.wrapping_add(wave));
+                    let mut sent_any_wave = false;
+                    for cand in &all_host_cands {
+                        let Some(body) = cand.strip_prefix("udp://") else {
+                            continue;
+                        };
+                        let Ok(host_udp_sa) = body.parse::<std::net::SocketAddr>() else {
+                            continue;
+                        };
+                        if host_udp_sa.port() == 0 {
+                            continue;
+                        }
+                        match host_udp_sa.ip() {
+                            std::net::IpAddr::V4(host_v4) => {
+                                let is_lan_v4 = host_v4.is_private()
+                                    && !crate::discovery::is_cgnat_or_sdwan_ipv4(host_v4);
+                                if is_lan_v4 {
+                                    let matched_lan = ctrl_lan_punch_udps
+                                        .iter()
+                                        .find(|(iface, _)| {
+                                            let lu = u32::from_be_bytes(iface.ip.octets());
+                                            let hu = u32::from_be_bytes(host_v4.octets());
+                                            let mu = u32::from_be_bytes(iface.mask.octets());
+                                            let mask = if mu == 0 { 0xFFFF_FF00 } else { mu };
+                                            (lu & mask) == (hu & mask)
+                                        })
+                                        .or_else(|| ctrl_lan_punch_udps.first());
+                                    if let Some((_, lan_psock)) = matched_lan {
+                                        let _ = lan_psock.send_to(&probe_pkt, host_udp_sa).await;
+                                        sent_any_wave = true;
+                                        if wave == 0 {
+                                            crate::udp_stream::stash_punched_client_socket(
+                                                host_udp_sa,
+                                                Arc::clone(lan_psock),
+                                            );
+                                        }
+                                    }
+                                } else if let Some(ref wan_psock) = ctrl_punch_udp {
+                                    let _ = wan_psock.send_to(&probe_pkt, host_udp_sa).await;
+                                    sent_any_wave = true;
+                                    if crate::ws::is_public_unicast_ipv4(host_v4) {
+                                        for delta in [1i32, -1i32, 2i32] {
+                                            let np = i32::from(host_udp_sa.port()) + delta;
+                                            if (1024..=65535).contains(&np) {
+                                                let neighbor = std::net::SocketAddr::new(
+                                                    std::net::IpAddr::V4(host_v4),
+                                                    np as u16,
+                                                );
+                                                let _ =
+                                                    wan_psock.send_to(&probe_pkt, neighbor).await;
+                                            }
+                                        }
+                                    }
+                                    if wave == 0 {
+                                        crate::udp_stream::stash_punched_client_socket(
+                                            host_udp_sa,
+                                            Arc::clone(wan_psock),
+                                        );
+                                    }
+                                }
+                            }
+                            std::net::IpAddr::V6(_) => {
+                                if let Some(ref v6_psock) = ctrl_punch_udp_v6 {
+                                    let _ = v6_psock.send_to(&probe_pkt, host_udp_sa).await;
+                                    sent_any_wave = true;
+                                    if wave == 0 {
+                                        crate::udp_stream::stash_punched_client_socket(
+                                            host_udp_sa,
+                                            Arc::clone(v6_psock),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !sent_any_wave {
+                        break;
                     }
                 }
                 extra
@@ -6193,8 +6457,16 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
                 extra = &mut punch_fut, if punch_pending => {
                     punch_pending = false;
+                    let mut spawned_extra: HashSet<String> = HashSet::new();
                     for a in extra {
-                        if !a.is_empty() && !a.ends_with(":0") && tried.insert(a.clone()) {
+                        if a.is_empty() || a.ends_with(":0") || !spawned_extra.insert(a.clone()) {
+                            continue;
+                        }
+                        // Always dial freshly punched `udp://` candidates so stashed `ctrl_punch_udp` /
+                        // `ctrl_punch_udp_v6` sockets whose 4-tuple pinholes just opened on the Host
+                        // are claimed even when an earlier un-punched `t=0ms` probe saw the same `ip:port`!
+                        let is_freshly_punched_udp = a.starts_with("udp://");
+                        if tried.insert(a.clone()) || is_freshly_punched_udp {
                             spawn_probe(&mut set, a);
                         }
                     }
@@ -6437,12 +6709,13 @@ async fn collect_host_signal_addrs(
     let lan_addrs = crate::discovery::detect_local_lan_ips(krp_port);
     let mut wan_addrs: Vec<String> = seed_wan.to_vec();
 
-    // 1. Native Global Unicast IPv6 (`[2xxx:...]:krp_port`)
-    for a in &lan_addrs {
-        if a.starts_with('[') && !wan_addrs.contains(a) {
-            wan_addrs.push(a.clone());
-        }
-    }
+    // 1. Native Global Unicast IPv6 (`[2xxx:...]:krp_port` & `udp://[2xxx:...]:krp_port`)
+    let prof = crate::net_profile::active_network_profile();
+    append_global_ipv6_wan_and_udp_candidates(
+        &lan_addrs,
+        prof.enable_udp_hole_punch && prof.enable_ipv6_direct && krp_port > 0,
+        &mut wan_addrs,
+    );
     // 2. Zero-config router port mapping (`NAT-PMP` / `PCP` / `UPnP-IGD`)
     for mapped in crate::portmap::active_portmap_wan_addrs() {
         if !wan_addrs.contains(&mapped) {
@@ -7280,22 +7553,13 @@ fn spawn_cloud_mesh_agent_inner(
                                                 }
                                                 if host_krp_port > 0 {
                                                     let mut fresh_host_addrs = Vec::new();
-                                                    for lan_a in crate::discovery::detect_local_lan_ips(host_krp_port) {
-                                                        if !fresh_host_addrs.contains(&lan_a) {
-                                                            fresh_host_addrs.push(lan_a.clone());
-                                                        }
-                                                        if allow_udp_punch
-                                                            && let Ok(sa) = lan_a.parse::<std::net::SocketAddr>()
-                                                            && let std::net::IpAddr::V4(v4) = sa.ip()
-                                                            && v4.is_private()
-                                                            && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
-                                                        {
-                                                            let udp_lan = format!("udp://{sa}");
-                                                            if !fresh_host_addrs.contains(&udp_lan) {
-                                                                fresh_host_addrs.push(udp_lan);
-                                                            }
-                                                        }
-                                                    }
+                                                    let detected = crate::discovery::detect_local_lan_ips(host_krp_port);
+                                                    append_local_and_global_ipv6_punch_ready_addrs(
+                                                        &detected,
+                                                        allow_udp_punch,
+                                                        offer_prof.enable_ipv6_direct,
+                                                        &mut fresh_host_addrs,
+                                                    );
                                                     for mapped in crate::portmap::active_portmap_wan_addrs() {
                                                         if !fresh_host_addrs.contains(&mapped) {
                                                             fresh_host_addrs.push(mapped);
@@ -8490,12 +8754,12 @@ mod tests {
         let sample_reply = vec!["udp://114.240.10.20:49152".to_owned()];
         table.record_response("dev-host-1", fp_wifi_a, &sample_reply);
 
-        // Within 8s on unchanged NIC: throttled and returns cached host punch endpoints
+        // Within 1500ms on unchanged NIC: throttled and returns cached host punch endpoints
         assert_eq!(
             table.check_or_reserve(
                 "dev-host-1",
                 fp_wifi_a_diff_port,
-                t0 + Duration::from_secs(3),
+                t0 + Duration::from_millis(800),
             ),
             PunchHoleCooldownDecision::Throttle {
                 cached_addrs: sample_reply,
@@ -8504,24 +8768,75 @@ mod tests {
 
         // Distinct target device ID is independent and permitted immediately
         assert_eq!(
-            table.check_or_reserve("dev-host-2", fp_wifi_a, t0 + Duration::from_secs(3)),
+            table.check_or_reserve("dev-host-2", fp_wifi_a, t0 + Duration::from_millis(800)),
             PunchHoleCooldownDecision::Allow
         );
 
-        // Local NIC switch (e.g. Wi-Fi -> cellular) within 8s bypasses cooldown immediately!
+        // Local NIC switch (e.g. Wi-Fi -> cellular) within 1500ms bypasses cooldown immediately!
         let fp_cellular =
             crate::discovery::compute_local_nic_fingerprint(&["10.148.22.9:0".to_owned()]);
         assert_ne!(fp_wifi_a, fp_cellular);
         assert_eq!(
-            table.check_or_reserve("dev-host-1", fp_cellular, t0 + Duration::from_secs(4)),
+            table.check_or_reserve("dev-host-1", fp_cellular, t0 + Duration::from_millis(950)),
             PunchHoleCooldownDecision::Allow
         );
 
-        // After >= 8s with unchanged NIC: permitted again
+        // After >= 1500ms (e.g. 1.6s post-Relay silent P2P upgrade probe) with unchanged NIC: permitted!
         assert_eq!(
-            table.check_or_reserve("dev-host-1", fp_cellular, t0 + Duration::from_secs(13)),
+            table.check_or_reserve("dev-host-1", fp_cellular, t0 + Duration::from_millis(2600)),
             PunchHoleCooldownDecision::Allow
         );
+    }
+
+    #[test]
+    fn global_ipv6_udp_punch_candidates_generate_and_pass_sanitization() {
+        let local_detected = vec![
+            "192.168.31.18:17582".to_owned(),
+            "[2408:8220:4a11:2233::88]:17582".to_owned(),
+            "[fd7a:115c:a1e0::12]:17582".to_owned(),
+        ];
+
+        let mut wan_addrs = Vec::new();
+        append_global_ipv6_wan_and_udp_candidates(&local_detected, true, &mut wan_addrs);
+        assert!(wan_addrs.contains(&"[2408:8220:4a11:2233::88]:17582".to_owned()));
+        assert!(wan_addrs.contains(&"udp://[2408:8220:4a11:2233::88]:17582".to_owned()));
+        assert!(
+            !wan_addrs.contains(&"udp://[fd7a:115c:a1e0::12]:17582".to_owned()),
+            "overlay ULA IPv6 must not synthesize global WAN udp:// automatically"
+        );
+
+        let mut ready_addrs = Vec::new();
+        append_local_and_global_ipv6_punch_ready_addrs(
+            &local_detected,
+            true,
+            true,
+            &mut ready_addrs,
+        );
+        assert!(ready_addrs.contains(&"udp://192.168.31.18:17582".to_owned()));
+        assert!(ready_addrs.contains(&"[2408:8220:4a11:2233::88]:17582".to_owned()));
+        assert!(ready_addrs.contains(&"udp://[2408:8220:4a11:2233::88]:17582".to_owned()));
+
+        // Verify `sanitize_punch_hole_candidates` preserves global IPv6 TCP & UDP even behind 4 IPv4 WAN candidates
+        // while rejecting Fake-IP `198.18.0.0/15`, documentation `2001:db8::/32`, Fake-IPv6 `fdfe:dcba::`, and <1024 ports.
+        let controller_offer = vec![
+            "udp://114.240.10.20:51001".to_owned(),
+            "udp://114.240.10.20:51002".to_owned(),
+            "114.240.10.20:51001".to_owned(),
+            "114.240.10.20:52010".to_owned(),
+            "udp://198.18.0.55:53000".to_owned(),
+            "udp://[2001:db8::1]:17582".to_owned(),
+            "udp://[fdfe:dcba:9876::1]:17582".to_owned(),
+            "udp://[2408:8220:4a11:9999::7]:80".to_owned(),
+            "udp://[2408:8220:4a11:9999::7]:54321".to_owned(),
+            "[2408:8220:4a11:9999::7]:54322".to_owned(),
+        ];
+        let sanitized = sanitize_punch_hole_candidates(&controller_offer, false);
+        assert!(sanitized.contains(&"udp://[2408:8220:4a11:9999::7]:54321".to_owned()));
+        assert!(sanitized.contains(&"[2408:8220:4a11:9999::7]:54322".to_owned()));
+        assert!(!sanitized.iter().any(|s| s.contains("198.18.")));
+        assert!(!sanitized.iter().any(|s| s.contains("2001:db8")));
+        assert!(!sanitized.iter().any(|s| s.contains("fdfe:dcba")));
+        assert!(!sanitized.iter().any(|s| s.ends_with(":80")));
     }
 
     #[test]

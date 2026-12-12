@@ -1,12 +1,21 @@
 package com.kukuvm.remote
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.Rect
+import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
+import android.view.OrientationEventListener
+import android.view.Surface
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -58,6 +67,379 @@ object KukuWindowInsetsBridge {
 
     @Volatile
     private var lightSystemBars: Boolean = false
+
+    private enum class PhysicalBucket {
+        UNKNOWN,
+        PORTRAIT_0,
+        LANDSCAPE_90,
+        LANDSCAPE_NEG_90,
+    }
+
+    private enum class OrientationControlMode {
+        AUTO,
+        TEMP_LANDSCAPE,
+        TEMP_PORTRAIT,
+        LOCKED_LANDSCAPE,
+        LOCKED_PORTRAIT,
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var attachedActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
+    private var currentPhysicalBucket: PhysicalBucket = PhysicalBucket.UNKNOWN
+
+    @Volatile
+    private var desiredOrientationMode: OrientationControlMode = OrientationControlMode.AUTO
+
+    @Volatile
+    private var tempOverrideInitialBucket: PhysicalBucket = PhysicalBucket.UNKNOWN
+
+    @Volatile
+    private var lastObservedDisplayRotation: Int = -1
+
+    @Volatile
+    private var orientationGeneration: Int = 0
+
+    private var orientationEventListener: OrientationEventListener? = null
+    private var orientationListenerContextRef: WeakReference<Context>? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var autoRotateSettingObserver: ContentObserver? = null
+    private var pendingSensorAssistRunnable: Runnable? = null
+
+    private fun getDisplayRotationCompat(activity: Activity): Int {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity.display?.rotation ?: Surface.ROTATION_0
+            } else {
+                @Suppress("DEPRECATION")
+                activity.windowManager.defaultDisplay.rotation
+            }
+        }.getOrDefault(Surface.ROTATION_0)
+    }
+
+    private fun isSystemAutoRotateEnabled(context: Context): Boolean {
+        return runCatching {
+            Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.ACCELEROMETER_ROTATION,
+                0,
+            ) == 1
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Maps `OrientationEventListener` clockwise degrees `[0..359]` from natural portrait into
+     * hysteresis-stabilized physical buckets:
+     * - `0°` (`332..359` / `0..28`) -> `PORTRAIT_0` (`Surface.ROTATION_0`)
+     * - `270°` (`242..298`, phone rotated 90° CCW, top on left) -> `LANDSCAPE_90` (`Surface.ROTATION_90`, +90°)
+     * - `90°` (`62..118`, phone rotated 90° CW, top on right) -> `LANDSCAPE_NEG_90` (`Surface.ROTATION_270`, -90°)
+     */
+    private fun classifyPhysicalBucket(degrees: Int, prev: PhysicalBucket): PhysicalBucket {
+        if (degrees == OrientationEventListener.ORIENTATION_UNKNOWN || degrees !in 0..359) {
+            return PhysicalBucket.UNKNOWN
+        }
+        val distTo0 = minOf(degrees, 360 - degrees)
+        val distTo90 = kotlin.math.abs(degrees - 90)
+        val distTo270 = kotlin.math.abs(degrees - 270)
+
+        when (prev) {
+            PhysicalBucket.PORTRAIT_0 -> if (distTo0 <= 38) return PhysicalBucket.PORTRAIT_0
+            PhysicalBucket.LANDSCAPE_90 -> if (distTo270 <= 38) return PhysicalBucket.LANDSCAPE_90
+            PhysicalBucket.LANDSCAPE_NEG_90 -> if (distTo90 <= 38) return PhysicalBucket.LANDSCAPE_NEG_90
+            PhysicalBucket.UNKNOWN -> Unit
+        }
+
+        return when {
+            distTo0 <= 28 -> PhysicalBucket.PORTRAIT_0
+            distTo270 <= 28 -> PhysicalBucket.LANDSCAPE_90
+            distTo90 <= 28 -> PhysicalBucket.LANDSCAPE_NEG_90
+            else -> prev
+        }
+    }
+
+    private fun expectedSurfaceRotation(bucket: PhysicalBucket): Int? {
+        return when (bucket) {
+            PhysicalBucket.PORTRAIT_0 -> Surface.ROTATION_0
+            PhysicalBucket.LANDSCAPE_90 -> Surface.ROTATION_90
+            PhysicalBucket.LANDSCAPE_NEG_90 -> Surface.ROTATION_270
+            PhysicalBucket.UNKNOWN -> null
+        }
+    }
+
+    private fun requestedConstantForBucket(bucket: PhysicalBucket): Int? {
+        return when (bucket) {
+            PhysicalBucket.PORTRAIT_0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            PhysicalBucket.LANDSCAPE_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            PhysicalBucket.LANDSCAPE_NEG_90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            PhysicalBucket.UNKNOWN -> null
+        }
+    }
+
+    private fun cancelPendingSensorAssist() {
+        pendingSensorAssistRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSensorAssistRunnable = null
+    }
+
+    private fun scheduleSensorAssistCheckOnUiThread(activity: Activity, targetBucket: PhysicalBucket) {
+        cancelPendingSensorAssist()
+        if (targetBucket == PhysicalBucket.UNKNOWN) return
+        val gen = orientationGeneration
+        val task = Runnable {
+            pendingSensorAssistRunnable = null
+            if (gen != orientationGeneration || activity.isFinishing || activity.isDestroyed) {
+                return@Runnable
+            }
+            if (currentPhysicalBucket != targetBucket) {
+                return@Runnable
+            }
+            val mode = desiredOrientationMode
+            val autoOn = isSystemAutoRotateEnabled(activity)
+            val allowAssist = when (mode) {
+                OrientationControlMode.AUTO -> autoOn
+                OrientationControlMode.LOCKED_LANDSCAPE,
+                OrientationControlMode.TEMP_LANDSCAPE,
+                -> targetBucket == PhysicalBucket.LANDSCAPE_90 || targetBucket == PhysicalBucket.LANDSCAPE_NEG_90
+                OrientationControlMode.LOCKED_PORTRAIT,
+                OrientationControlMode.TEMP_PORTRAIT,
+                -> false
+            }
+            if (!allowAssist) return@Runnable
+            val expectedRot = expectedSurfaceRotation(targetBucket) ?: return@Runnable
+            val actualRot = getDisplayRotationCompat(activity)
+            if (actualRot != expectedRot) {
+                val explicitReq = requestedConstantForBucket(targetBucket) ?: return@Runnable
+                runCatching {
+                    if (activity.requestedOrientation != explicitReq) {
+                        activity.requestedOrientation = explicitReq
+                    }
+                }
+            }
+        }
+        pendingSensorAssistRunnable = task
+        mainHandler.postDelayed(task, 260L)
+    }
+
+    private fun onPhysicalBucketUpdatedOnUiThread(activity: Activity, nextBucket: PhysicalBucket) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val autoRotateOn = isSystemAutoRotateEnabled(activity)
+        when (desiredOrientationMode) {
+            OrientationControlMode.TEMP_LANDSCAPE -> {
+                if (autoRotateOn) {
+                    val alignedLandscape =
+                        nextBucket == PhysicalBucket.LANDSCAPE_90 ||
+                            nextBucket == PhysicalBucket.LANDSCAPE_NEG_90
+                    val pickedUpUprightFromFlat =
+                        tempOverrideInitialBucket == PhysicalBucket.UNKNOWN &&
+                            nextBucket == PhysicalBucket.PORTRAIT_0
+                    if (alignedLandscape || pickedUpUprightFromFlat) {
+                        desiredOrientationMode = OrientationControlMode.AUTO
+                        tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                        runCatching {
+                            if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_USER) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                            }
+                        }
+                        scheduleSensorAssistCheckOnUiThread(activity, nextBucket)
+                        return
+                    }
+                }
+                if (nextBucket == PhysicalBucket.LANDSCAPE_90 || nextBucket == PhysicalBucket.LANDSCAPE_NEG_90) {
+                    scheduleSensorAssistCheckOnUiThread(activity, nextBucket)
+                }
+            }
+            OrientationControlMode.TEMP_PORTRAIT -> {
+                if (autoRotateOn) {
+                    val alignedPortrait = nextBucket == PhysicalBucket.PORTRAIT_0
+                    val rotatedToNewLandscape =
+                        nextBucket != PhysicalBucket.UNKNOWN &&
+                            nextBucket != tempOverrideInitialBucket &&
+                            (nextBucket == PhysicalBucket.LANDSCAPE_90 ||
+                                nextBucket == PhysicalBucket.LANDSCAPE_NEG_90)
+                    if (alignedPortrait || rotatedToNewLandscape) {
+                        desiredOrientationMode = OrientationControlMode.AUTO
+                        tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                        runCatching {
+                            if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_USER) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                            }
+                        }
+                        scheduleSensorAssistCheckOnUiThread(activity, nextBucket)
+                    }
+                }
+            }
+            OrientationControlMode.AUTO -> {
+                if (autoRotateOn && nextBucket != PhysicalBucket.UNKNOWN) {
+                    // Restore `SCREEN_ORIENTATION_USER` first so Android's native WindowManager animation
+                    // drives the transition, with a 260ms deterministic fallback if an OEM ROM suppresses
+                    // `+90°` (`ROTATION_90`) or `-90°` (`ROTATION_270`) auto-rotation.
+                    val curReq = activity.requestedOrientation
+                    if (curReq == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT ||
+                        curReq == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ||
+                        curReq == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    ) {
+                        runCatching {
+                            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                        }
+                    }
+                    scheduleSensorAssistCheckOnUiThread(activity, nextBucket)
+                }
+            }
+            OrientationControlMode.LOCKED_LANDSCAPE -> {
+                if (nextBucket == PhysicalBucket.LANDSCAPE_90 || nextBucket == PhysicalBucket.LANDSCAPE_NEG_90) {
+                    val curReq = activity.requestedOrientation
+                    if (curReq != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+                        runCatching {
+                            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
+                    }
+                    scheduleSensorAssistCheckOnUiThread(activity, nextBucket)
+                }
+            }
+            OrientationControlMode.LOCKED_PORTRAIT -> Unit
+        }
+    }
+
+    private fun notifyWebViewOrientationChanged(webView: WebView, displayRotation: Int) {
+        val deg = when (displayRotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> -90
+            else -> 0
+        }
+        webView.post {
+            if (!webView.isAttachedToWindow) return@post
+            webView.evaluateJavascript(
+                "window.__KUKU_DISPLAY_ROTATION_DEG__=$deg;window.dispatchEvent(new Event('orientationchange'));",
+                null,
+            )
+        }
+    }
+
+    private fun startOrientationMonitorsOnUiThread(activity: Activity) {
+        attachedActivityRef = WeakReference(activity)
+        lastObservedDisplayRotation = getDisplayRotationCompat(activity)
+        val appCtx = activity.applicationContext
+
+        if (orientationEventListener == null || orientationListenerContextRef?.get() !== appCtx) {
+            runCatching { orientationEventListener?.disable() }
+            orientationListenerContextRef = WeakReference(appCtx)
+            orientationEventListener =
+                object : OrientationEventListener(appCtx, SensorManager.SENSOR_DELAY_UI) {
+                    override fun onOrientationChanged(orientation: Int) {
+                        val next = classifyPhysicalBucket(orientation, currentPhysicalBucket)
+                        if (next != currentPhysicalBucket) {
+                            currentPhysicalBucket = next
+                            val act = attachedActivityRef?.get() ?: return
+                            if (next != PhysicalBucket.UNKNOWN) {
+                                act.runOnUiThread {
+                                    onPhysicalBucketUpdatedOnUiThread(act, next)
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+        runCatching {
+            if (orientationEventListener?.canDetectOrientation() == true) {
+                orientationEventListener?.enable()
+            }
+        }
+
+        val dm = appCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        if (dm != null && displayListener == null) {
+            val listener = object : DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) = Unit
+                override fun onDisplayRemoved(displayId: Int) = Unit
+                override fun onDisplayChanged(displayId: Int) {
+                    val act = attachedActivityRef?.get() ?: return
+                    if (act.isFinishing || act.isDestroyed) return
+                    val rot = getDisplayRotationCompat(act)
+                    if (rot != lastObservedDisplayRotation) {
+                        lastObservedDisplayRotation = rot
+                        if (immersiveActive) {
+                            applyImmersiveStateOnUiThread(act, true)
+                        }
+                        attachedWebView?.let { wv ->
+                            refreshInsets(wv)
+                            notifyWebViewOrientationChanged(wv, rot)
+                            wv.postDelayed({
+                                if (wv.isAttachedToWindow) {
+                                    if (immersiveActive) {
+                                        applyImmersiveStateOnUiThread(act, true)
+                                    }
+                                    refreshInsets(wv)
+                                    notifyWebViewOrientationChanged(wv, rot)
+                                }
+                            }, 140L)
+                        }
+                    }
+                }
+            }
+            displayListener = listener
+            runCatching { dm.registerDisplayListener(listener, mainHandler) }
+        }
+
+        if (autoRotateSettingObserver == null) {
+            val obs = object : ContentObserver(mainHandler) {
+                override fun onChange(selfChange: Boolean) {
+                    val act = attachedActivityRef?.get() ?: return
+                    if (act.isFinishing || act.isDestroyed) return
+                    val autoOn = isSystemAutoRotateEnabled(act)
+                    if (autoOn) {
+                        if (currentPhysicalBucket != PhysicalBucket.UNKNOWN) {
+                            onPhysicalBucketUpdatedOnUiThread(act, currentPhysicalBucket)
+                        } else if (desiredOrientationMode == OrientationControlMode.AUTO) {
+                            runCatching {
+                                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                            }
+                        }
+                    } else if (desiredOrientationMode == OrientationControlMode.AUTO) {
+                        cancelPendingSensorAssist()
+                        runCatching {
+                            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                        }
+                    }
+                }
+            }
+            autoRotateSettingObserver = obs
+            runCatching {
+                appCtx.contentResolver.registerContentObserver(
+                    Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION),
+                    false,
+                    obs,
+                )
+            }
+        }
+    }
+
+    fun onActivityResume(activity: Activity) {
+        activity.runOnUiThread {
+            startOrientationMonitorsOnUiThread(activity)
+            if (immersiveActive) {
+                applyImmersiveStateOnUiThread(activity, true)
+            }
+        }
+    }
+
+    fun onActivityPause(activity: Activity) {
+        val appCtx = activity.applicationContext
+        activity.runOnUiThread {
+            cancelPendingSensorAssist()
+            runCatching { orientationEventListener?.disable() }
+            displayListener?.let { listener ->
+                val dm = appCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                runCatching { dm?.unregisterDisplayListener(listener) }
+            }
+            displayListener = null
+            autoRotateSettingObserver?.let { obs ->
+                runCatching { appCtx.contentResolver.unregisterContentObserver(obs) }
+            }
+            autoRotateSettingObserver = null
+        }
+    }
 
     internal class KukuAndroidUiJsBridge(
         private val webViewRef: WeakReference<WebView>,
@@ -324,6 +706,7 @@ object KukuWindowInsetsBridge {
             if (immersiveActive) {
                 applyImmersiveStateOnUiThread(activity, true)
             }
+            startOrientationMonitorsOnUiThread(activity)
             ViewCompat.requestApplyInsets(webView)
         }
     }
@@ -353,45 +736,156 @@ object KukuWindowInsetsBridge {
 
     fun setScreenOrientation(activity: Activity, orientation: String): String {
         val normalized = when (orientation.trim().lowercase()) {
+            "auto_landscape" -> "auto_landscape"
+            "manual_landscape" -> "manual_landscape"
+            "manual_portrait" -> "manual_portrait"
             "landscape" -> "landscape"
             "portrait" -> "portrait"
             else -> "auto"
         }
-        val targetRequested = when (normalized) {
-            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
         activity.runOnUiThread {
             runCatching {
+                startOrientationMonitorsOnUiThread(activity)
+                cancelPendingSensorAssist()
+                val gen = ++orientationGeneration
                 val cfg = activity.resources.configuration
                 val isPhone = cfg.smallestScreenWidthDp < 600
+                val autoRotateOn = isSystemAutoRotateEnabled(activity)
+                val bucket = currentPhysicalBucket
+                val displayRot = getDisplayRotationCompat(activity)
                 val currentlyLandscape =
                     cfg.orientation == Configuration.ORIENTATION_LANDSCAPE ||
-                        activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                if (normalized == "auto" && isPhone && currentlyLandscape) {
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
-                    activity.window.decorView.postDelayed({
-                        runCatching {
-                            if (!activity.isFinishing &&
-                                !activity.isDestroyed &&
-                                activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
-                            ) {
-                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                attachedWebView?.let { wv ->
-                                    if (wv.isAttachedToWindow) {
-                                        if (immersiveActive) {
-                                            applyImmersiveStateOnUiThread(activity, true)
+                        displayRot == Surface.ROTATION_90 ||
+                        displayRot == Surface.ROTATION_270 ||
+                        activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
+                        activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ||
+                        activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+
+                when (normalized) {
+                    "auto" -> {
+                        desiredOrientationMode = OrientationControlMode.AUTO
+                        tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                        val physicallySideways =
+                            bucket == PhysicalBucket.LANDSCAPE_90 ||
+                                bucket == PhysicalBucket.LANDSCAPE_NEG_90
+                        if (isPhone && currentlyLandscape && !physicallySideways) {
+                            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                            activity.window.decorView.postDelayed({
+                                runCatching {
+                                    if (!activity.isFinishing &&
+                                        !activity.isDestroyed &&
+                                        gen == orientationGeneration &&
+                                        desiredOrientationMode == OrientationControlMode.AUTO
+                                    ) {
+                                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                                        if (isSystemAutoRotateEnabled(activity)) {
+                                            scheduleSensorAssistCheckOnUiThread(activity, currentPhysicalBucket)
                                         }
-                                        refreshInsets(wv)
+                                        attachedWebView?.let { wv ->
+                                            if (wv.isAttachedToWindow) {
+                                                if (immersiveActive) {
+                                                    applyImmersiveStateOnUiThread(activity, true)
+                                                }
+                                                refreshInsets(wv)
+                                            }
+                                        }
                                     }
                                 }
+                            }, 220L)
+                        } else {
+                            if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_USER) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                            }
+                            if (autoRotateOn && bucket != PhysicalBucket.UNKNOWN) {
+                                scheduleSensorAssistCheckOnUiThread(activity, bucket)
                             }
                         }
-                    }, 220L)
-                } else if (activity.requestedOrientation != targetRequested) {
-                    activity.requestedOrientation = targetRequested
+                    }
+                    "auto_landscape", "manual_landscape" -> {
+                        val physicallySideways =
+                            bucket == PhysicalBucket.LANDSCAPE_90 ||
+                                bucket == PhysicalBucket.LANDSCAPE_NEG_90
+                        if (autoRotateOn && physicallySideways) {
+                            desiredOrientationMode = OrientationControlMode.AUTO
+                            tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                            if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_USER) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                            }
+                            scheduleSensorAssistCheckOnUiThread(activity, bucket)
+                        } else {
+                            desiredOrientationMode = OrientationControlMode.TEMP_LANDSCAPE
+                            tempOverrideInitialBucket = bucket
+                            if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            }
+                            if (physicallySideways) {
+                                scheduleSensorAssistCheckOnUiThread(activity, bucket)
+                            }
+                        }
+                    }
+                    "manual_portrait" -> {
+                        val physicallySideways =
+                            bucket == PhysicalBucket.LANDSCAPE_90 ||
+                                bucket == PhysicalBucket.LANDSCAPE_NEG_90
+                        if (autoRotateOn && !physicallySideways) {
+                            desiredOrientationMode = OrientationControlMode.AUTO
+                            tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                            activity.window.decorView.postDelayed({
+                                runCatching {
+                                    if (!activity.isFinishing &&
+                                        !activity.isDestroyed &&
+                                        gen == orientationGeneration &&
+                                        desiredOrientationMode == OrientationControlMode.AUTO
+                                    ) {
+                                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                                        if (isSystemAutoRotateEnabled(activity)) {
+                                            scheduleSensorAssistCheckOnUiThread(activity, currentPhysicalBucket)
+                                        }
+                                        attachedWebView?.let { wv ->
+                                            if (wv.isAttachedToWindow) {
+                                                if (immersiveActive) {
+                                                    applyImmersiveStateOnUiThread(activity, true)
+                                                }
+                                                refreshInsets(wv)
+                                            }
+                                        }
+                                    }
+                                }
+                            }, 220L)
+                        } else if (autoRotateOn) {
+                            desiredOrientationMode = OrientationControlMode.TEMP_PORTRAIT
+                            tempOverrideInitialBucket = bucket
+                            if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                            }
+                        } else {
+                            desiredOrientationMode = OrientationControlMode.LOCKED_PORTRAIT
+                            tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                            if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT) {
+                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                            }
+                        }
+                    }
+                    "landscape" -> {
+                        desiredOrientationMode = OrientationControlMode.LOCKED_LANDSCAPE
+                        tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                        if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+                            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
+                        if (bucket == PhysicalBucket.LANDSCAPE_90 || bucket == PhysicalBucket.LANDSCAPE_NEG_90) {
+                            scheduleSensorAssistCheckOnUiThread(activity, bucket)
+                        }
+                    }
+                    "portrait" -> {
+                        desiredOrientationMode = OrientationControlMode.LOCKED_PORTRAIT
+                        tempOverrideInitialBucket = PhysicalBucket.UNKNOWN
+                        if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT) {
+                            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                        }
+                    }
                 }
+
                 if (immersiveActive) {
                     applyImmersiveStateOnUiThread(activity, true)
                 }

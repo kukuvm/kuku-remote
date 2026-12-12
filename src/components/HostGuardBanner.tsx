@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { capturePointerSafe, listenHostEvent as listen, remoteApi } from "../api/remote";
+import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import type {
   ActiveControllerSessionView,
   AgentHostStatusView,
@@ -591,6 +592,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
   const elapsed = formatElapsedClock(primary.connected_at_ms, nowMs);
   const actText = stripLeadingEmoji(formatControllerActivityText(t, primary));
+  const primaryTransport = resolveIncomingControllerTransport(t, primary);
 
   if (collapsed) {
     return (
@@ -643,6 +645,9 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
             }}
           >
             {elapsed}
+          </span>
+          <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
+            {primaryTransport.label}
           </span>
         </div>
         <button
@@ -770,6 +775,9 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
               }}
             >
               {elapsed}
+            </span>
+            <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
+              {primaryTransport.label}
             </span>
           </div>
           <div
@@ -1119,6 +1127,7 @@ export function InAppHostGuardStrip({
 
   const elapsed = formatElapsedClock(primary.connected_at_ms, nowMs);
   const actText = stripLeadingEmoji(formatControllerActivityText(t, primary));
+  const primaryTransport = resolveIncomingControllerTransport(t, primary);
 
   if (collapsed) {
     return (
@@ -1158,6 +1167,9 @@ export function InAppHostGuardStrip({
           >
             {elapsed}
           </span>
+          <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
+            {primaryTransport.label}
+          </span>
         </div>
         <button
           type="button"
@@ -1194,6 +1206,9 @@ export function InAppHostGuardStrip({
               : t("kuku.guardTitleSingle", { name: primary.client_name })}{" "}
             <span style={{ fontWeight: 500, color: "var(--text-muted)", fontSize: 11.5 }}>
               ({primary.client_platform} · {elapsed})
+            </span>{" "}
+            <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
+              {primaryTransport.label}
             </span>
           </div>
           <div style={{ fontSize: 11.5, color: "var(--accent-text)" }}>{actText}</div>

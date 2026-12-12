@@ -16,7 +16,11 @@ import {
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
 import { KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
-import { formatCleanPeerAddr, isHostOnLan } from "../utils/lanTransport";
+import {
+  formatCleanPeerAddr,
+  isHostOnLan,
+  resolveHostTransportSummary,
+} from "../utils/lanTransport";
 import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
@@ -736,6 +740,17 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                     ? `${t("proHome.statusOffline")} · ${offlineAgoText}`
                     : t("proHome.statusOffline")}
                 </span>
+                {selectedItem.kind === "connected" && (() => {
+                  const chip = resolveHostTransportSummary(t, selectedItem.host, {
+                    compact: false,
+                    includeRtt: false,
+                  });
+                  return (
+                    <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                      {chip.label}
+                    </span>
+                  );
+                })()}
               </div>
 
               <div className="kr-bento-specs-line">
@@ -1070,6 +1085,17 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                     ? t("proHome.statusOnline")
                     : offlineAgoText || t("proHome.statusOffline")}
                 </span>
+                {selectedItem.kind === "connected" && (() => {
+                  const chip = resolveHostTransportSummary(t, selectedItem.host, {
+                    compact: false,
+                    includeRtt: false,
+                  });
+                  return (
+                    <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                      {chip.label}
+                    </span>
+                  );
+                })()}
               </span>
             </div>
           </div>
@@ -2066,14 +2092,31 @@ export function WorkbenchDeviceManagerView({
                       fontSize: 11.5,
                       color: item.online ? "var(--online-text)" : "var(--text-muted)",
                       marginTop: 2,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      flexWrap: "wrap",
                     }}
                   >
-                    ●{" "}
-                    {item.online
-                      ? t("proHome.statusOnline")
-                      : ago
-                      ? `${t("proHome.statusOffline")} · ${ago}`
-                      : t("proHome.statusOffline")}
+                    <span>
+                      ●{" "}
+                      {item.online
+                        ? t("proHome.statusOnline")
+                        : ago
+                        ? `${t("proHome.statusOffline")} · ${ago}`
+                        : t("proHome.statusOffline")}
+                    </span>
+                    {item.kind === "connected" && (() => {
+                      const chip = resolveHostTransportSummary(t, item.host, {
+                        compact: true,
+                        includeRtt: true,
+                      });
+                      return (
+                        <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                          {chip.label}
+                        </span>
+                      );
+                    })()}
                   </div>
                 </div>
                 <button

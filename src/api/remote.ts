@@ -157,6 +157,66 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 }
 
 /**
+ * Latest-wins sequential IPC coalescer for native hook toggle commands (`set_native_system_key_capture` /
+ * `set_native_trackpad_capture`) so back-to-back `false -> true` calls never race out-of-order over WebView2 IPC.
+ */
+function createCoalescedBooleanToggleInvoker(
+  command: string,
+  warnPrefix: string
+): (enabled: boolean) => Promise<boolean> {
+  let desiredState: boolean | null = null;
+  let inFlightPromise: Promise<boolean> | null = null;
+  let hasWarnedFailure = false;
+
+  return (enabled: boolean): Promise<boolean> => {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    desiredState = enabled;
+    if (inFlightPromise) {
+      return inFlightPromise;
+    }
+    let finishedSync = false;
+    const drain = (async (): Promise<boolean> => {
+      let lastApplied = false;
+      try {
+        while (desiredState !== null) {
+          const target = desiredState;
+          desiredState = null;
+          try {
+            const ok = await invoke<boolean>(command, { enabled: target });
+            lastApplied = Boolean(ok);
+          } catch (err) {
+            if (!hasWarnedFailure) {
+              hasWarnedFailure = true;
+              console.warn(`${warnPrefix} ${command} failed:`, err);
+            }
+            lastApplied = false;
+          }
+        }
+        return lastApplied;
+      } finally {
+        finishedSync = true;
+        inFlightPromise = null;
+      }
+    })();
+    if (!finishedSync) {
+      inFlightPromise = drain;
+    }
+    return drain;
+  };
+}
+
+const invokeCoalescedSystemKeyCapture = createCoalescedBooleanToggleInvoker(
+  "set_native_system_key_capture",
+  "[input.keyhook]"
+);
+const invokeCoalescedTrackpadCapture = createCoalescedBooleanToggleInvoker(
+  "set_native_trackpad_capture",
+  "[input.keyhook]"
+);
+
+/**
  * Unified host event subscription across Tauri 5-OS (`@tauri-apps/api/event`), HarmonyOS
  * `ArkWeb` (`CustomEvent("kuku:ohos-event")`), and pure Browser Web Controller (`web-remote.kukuvm.com`).
  */
@@ -592,25 +652,11 @@ export const remoteApi = {
   },
 
   setNativeSystemKeyCapture(enabled: boolean): Promise<boolean> {
-    if (!hasNativeRuntime()) {
-      return Promise.resolve(false);
-    }
-    return invoke<boolean>("set_native_system_key_capture", {
-      enabled,
-    })
-      .then((ok) => Boolean(ok))
-      .catch(() => false);
+    return invokeCoalescedSystemKeyCapture(enabled);
   },
 
   setNativeTrackpadCapture(enabled: boolean): Promise<boolean> {
-    if (!hasNativeRuntime()) {
-      return Promise.resolve(false);
-    }
-    return invoke<boolean>("set_native_trackpad_capture", {
-      enabled,
-    })
-      .then((ok) => Boolean(ok))
-      .catch(() => false);
+    return invokeCoalescedTrackpadCapture(enabled);
   },
 
   setRemoteCursorCapture(
@@ -1455,7 +1501,8 @@ export const remoteApi = {
     targetId: string,
     width: number,
     height: number,
-    hiDpi?: boolean | null
+    hiDpi?: boolean | null,
+    permanent?: boolean
   ): Promise<string> {
     return invoke<string>("set_remote_display_resolution", {
       hostId,
@@ -1463,6 +1510,7 @@ export const remoteApi = {
       width: Math.max(0, Math.round(width)),
       height: Math.max(0, Math.round(height)),
       hiDpi: hiDpi ?? null,
+      permanent: Boolean(permanent),
     });
   },
 
@@ -2167,7 +2215,13 @@ export const remoteApi = {
   },
 
   async setMobileScreenOrientation(
-    orientation: "landscape" | "portrait" | "auto"
+    orientation:
+      | "landscape"
+      | "portrait"
+      | "auto"
+      | "auto_landscape"
+      | "manual_landscape"
+      | "manual_portrait"
   ): Promise<{ supported: boolean; orientation: string }> {
     if (!hasNativeRuntime()) {
       return { supported: false, orientation };

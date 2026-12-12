@@ -104,7 +104,7 @@ export function computeStageViewportMetrics(params: {
   dpr: number;
   state: StageViewportState;
   fitWindowResolution?: boolean;
-  cssRotated90?: boolean;
+  cssRotated90?: boolean | 0 | 90 | -90;
 }): StageViewportMetrics {
   const displayWidth = Math.max(1, params.displayWidth || 1);
   const displayHeight = Math.max(1, params.displayHeight || 1);
@@ -240,7 +240,7 @@ export function projectClientToStageNorm(params: {
   viewportClientWidth: number;
   viewportClientHeight: number;
   metrics: StageViewportMetrics;
-  cssRotated90?: boolean;
+  cssRotated90?: boolean | 0 | 90 | -90;
 }): { rawNx: number; rawNy: number; nx: number; ny: number } {
   const {
     clientX,
@@ -253,16 +253,20 @@ export function projectClientToStageNorm(params: {
     cssRotated90 = false,
   } = params;
 
+  const rotDeg =
+    cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
   let localViewX: number;
   let localViewY: number;
-  if (cssRotated90) {
+  if (rotDeg === 90) {
     localViewX = clientY - viewportClientTop;
     localViewY = viewportClientLeft + viewportClientWidth - clientX;
+  } else if (rotDeg === -90) {
+    localViewX = viewportClientTop + viewportClientHeight - clientY;
+    localViewY = clientX - viewportClientLeft;
   } else {
     localViewX = clientX - viewportClientLeft;
     localViewY = clientY - viewportClientTop;
   }
-  void viewportClientHeight;
 
   const rawNx = (localViewX - metrics.renderedLeft) / Math.max(1, metrics.renderedCssWidth);
   const rawNy = (localViewY - metrics.renderedTop) / Math.max(1, metrics.renderedCssHeight);

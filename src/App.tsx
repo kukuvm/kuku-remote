@@ -13,6 +13,7 @@ import {
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
 import { localizeRemoteError, parseHostKeyChangedError } from "./utils/errorLocalizer";
+import { isHostOnLan } from "./utils/lanTransport";
 import {
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
@@ -142,6 +143,8 @@ import {
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
+  type CssStageRotationDeg,
+  type MobileNativeOrientationCommand,
   type MobileStageOrientationMode,
   type StageShortcutPreferences,
 } from "./utils/stageViewportPreferences";
@@ -536,6 +539,10 @@ export default function App() {
   }>({ active: false, localViewX: 0, localViewY: 0, buttons: 0 });
   const wakeEdgePanRef = useRef<(() => void) | null>(null);
   const lastSentSystemKeyGrabRef = useRef<boolean | null>(null);
+  const lastSentTrackpadGrabRef = useRef<boolean | null>(null);
+  const windowBlurredForGrabRef = useRef<boolean>(
+    typeof document !== "undefined" ? document.hidden : false
+  );
   const remoteDragDockRectCacheRef = useRef<{
     at: number;
     el: Element | null;
@@ -602,7 +609,10 @@ export default function App() {
   const stageShortcutPrefsRef = useRef<StageShortcutPreferences>(stageShortcutPrefs);
   stageShortcutPrefsRef.current = stageShortcutPrefs;
   const manualStageOrientationSessionRef = useRef<string | null>(null);
-  const lastAppliedStageOrientRef = useRef<"landscape" | "portrait" | "auto" | null>(null);
+  const lastAppliedStageOrientRef = useRef<MobileNativeOrientationCommand | null>(null);
+  const nativeOrientationSupportedRef = useRef<boolean | null>(null);
+  const hasObservedNativeLandscapeInSessionRef = useRef<boolean>(false);
+  const lastWebTiltGammaSignRef = useRef<1 | -1>(1);
   const prevStageOrientSessionKeyRef = useRef<string>("");
   const prevMobileDefaultOrientModeRef = useRef<MobileStageOrientationMode>(
     stageShortcutPrefs.mobileDefaultOrientation
@@ -755,8 +765,8 @@ export default function App() {
     return false;
   });
   const viewOnlyModeRef = useRef<boolean>(false);
-  const [cssRotated90, setCssRotated90] = useState<boolean>(false);
-  const cssRotated90Ref = useRef<boolean>(false);
+  const [cssRotated90, setCssRotated90] = useState<CssStageRotationDeg>(0);
+  const cssRotated90Ref = useRef<CssStageRotationDeg>(0);
   const [rightClickModeHeld, setRightClickModeHeld] = useState<boolean>(false);
   const rightClickModeHeldRef = useRef<boolean>(false);
   const heldEdgeModifiersRef = useRef<number>(0);
@@ -1287,6 +1297,12 @@ export default function App() {
       if (typeof winInsets.bottom === "number") {
         rootStyle.setProperty("--kuku-safe-bottom", `${winInsets.bottom}px`);
       }
+      if (typeof winInsets.left === "number") {
+        rootStyle.setProperty("--kuku-safe-left", `${winInsets.left}px`);
+      }
+      if (typeof winInsets.right === "number") {
+        rootStyle.setProperty("--kuku-safe-right", `${winInsets.right}px`);
+      }
       return;
     }
     if (document.documentElement.style.getPropertyValue("--kuku-safe-top")) return;
@@ -1295,7 +1311,7 @@ export default function App() {
     document.body.appendChild(probe);
     const computedTop = parseFloat(getComputedStyle(probe).paddingTop || "0");
     document.body.removeChild(probe);
-    if (!Number.isFinite(computedTop) || computedTop < 8) {
+    if ((!Number.isFinite(computedTop) || computedTop < 8) && window.innerHeight >= window.innerWidth) {
       document.documentElement.style.setProperty("--kuku-safe-top", "40px");
     }
   }, []);
@@ -1537,7 +1553,7 @@ export default function App() {
     }
     if (activeSection !== "devices") {
       const leavingStage = activeSection === "stage";
-      setCssRotated90(false);
+      setCssRotated90(0);
       if (leavingStage && !stageShortcutPrefsRef.current.keepConnectionOnStageExit && activeHost) {
         disconnectHostCleanly(activeHost.host_id);
       }
@@ -4158,6 +4174,7 @@ export default function App() {
     let cancelled = false;
     let unlistenHandoff: (() => void) | undefined;
     let unlistenStatus: (() => void) | undefined;
+    let unlistenTransport: (() => void) | undefined;
 
     void listen<RemoteHostUpdatingHandoffEvent>("remote-host-updating-handoff", (ev) => {
       if (cancelled || !ev.payload?.host_id) return;
@@ -4209,16 +4226,30 @@ export default function App() {
       })
       .catch(() => {});
 
+    void listen<{ host_id?: string }>("remote-hosts-transport-updated", () => {
+      if (cancelled) return;
+      void refreshHosts();
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenTransport = fn;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
       unlistenHandoff?.();
       unlistenStatus?.();
+      unlistenTransport?.();
       if (hostUiHotPillTimerRef.current) {
         window.clearTimeout(hostUiHotPillTimerRef.current);
         hostUiHotPillTimerRef.current = 0;
       }
     };
-  }, [applyRemoteHostUpdateStatus]);
+  }, [applyRemoteHostUpdateStatus, refreshHosts]);
 
   // 15s Grace Window Expiration & Fallback to `stageReconnectStatus`
   useEffect(() => {
@@ -4731,7 +4762,12 @@ export default function App() {
       }
 
       // 1. Inspect physical `e.code` for Double-Tap `Ctrl` / Double-Tap `Esc` BEFORE OS HID remapping!
-      if (!isMobileClient() && activeIsDesktop) {
+      const knownClientOs = flavorInfoRef.current?.os_platform;
+      const isDesktopInputClient =
+        knownClientOs && knownClientOs !== "web"
+          ? knownClientOs === "windows" || knownClientOs === "macos" || knownClientOs === "linux"
+          : !isMobileClient();
+      if (isDesktopInputClient && activeIsDesktop) {
         const quickAction = quickExitRef.current.handleKeyDown(e, {
           relativeMouseLocked: relativeMouseLockedRef.current,
           prefs: stageShortcutPrefsRef.current,
@@ -4995,7 +5031,14 @@ export default function App() {
         return;
       }
 
-      if (!isMobileClient() && activeIsDesktop) {
+      const knownUpClientOs = flavorInfoRef.current?.os_platform;
+      const isDesktopUpClient =
+        knownUpClientOs && knownUpClientOs !== "web"
+          ? knownUpClientOs === "windows" ||
+            knownUpClientOs === "macos" ||
+            knownUpClientOs === "linux"
+          : !isMobileClient();
+      if (isDesktopUpClient && activeIsDesktop) {
         if (quickExitRef.current.handleKeyUp(e.code)) {
           e.preventDefault();
           return;
@@ -5049,7 +5092,6 @@ export default function App() {
     };
 
     const onBlur = () => {
-      lastSentSystemKeyGrabRef.current = null;
       releaseAllHeldKeys();
       if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
         exitRelativeMouseLock(activeHostId, activeTargetId);
@@ -5063,7 +5105,6 @@ export default function App() {
     };
 
     const winAny = window as unknown as {
-      __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
       __kukuOnNativeHardwareKey?: (
         code: string,
         down: boolean,
@@ -5085,49 +5126,6 @@ export default function App() {
         clientY: number
       ) => void;
     };
-    const isEditableElement = (el: Element | null): boolean => {
-      if (!el) return false;
-      const htmlEl = el as HTMLElement;
-      const tag = htmlEl.tagName?.toLowerCase();
-      return (
-        tag === "input" ||
-        tag === "textarea" ||
-        tag === "select" ||
-        Boolean(htmlEl.isContentEditable)
-      );
-    };
-    const shouldCaptureNativeHwKeys = Boolean(
-      activeHostId &&
-        activeTargetId &&
-        !viewOnlyMode &&
-        (windowView.kind === "vm" || hasStandaloneReq || activeSection === "stage")
-    );
-    const syncDesktopSystemKeyCapture = () => {
-      const isIosClient = flavorInfoRef.current?.os_platform === "ios";
-      const allowDesktopGrab = Boolean(
-        ((!isMobileClient() && activeIsDesktop && stageShortcutPrefs.captureSystemShortcuts) ||
-          (isIosClient && stageShortcutPrefs.captureSystemShortcuts)) &&
-          shouldCaptureNativeHwKeys &&
-          !isEditableElement(document.activeElement)
-      );
-      if (lastSentSystemKeyGrabRef.current !== allowDesktopGrab) {
-        lastSentSystemKeyGrabRef.current = allowDesktopGrab;
-        void remoteApi.setNativeSystemKeyCapture(allowDesktopGrab);
-      }
-      const allowTrackpadGrab = Boolean(
-        shouldCaptureNativeHwKeys &&
-          (activeIsDesktop || stageShortcutPrefs.trackpadGesturePassthrough)
-      );
-      void remoteApi.setNativeTrackpadCapture(allowTrackpadGrab);
-    };
-    winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(shouldCaptureNativeHwKeys);
-    syncDesktopSystemKeyCapture();
-
-    const onFocusChangeForGrab = () => {
-      syncDesktopSystemKeyCapture();
-    };
-    document.addEventListener("focusin", onFocusChangeForGrab);
-    document.addEventListener("focusout", onFocusChangeForGrab);
 
     winAny.__kukuOnNativeHardwareKey = (
       code,
@@ -5446,78 +5444,6 @@ export default function App() {
       dispatchTrackpadGestureToHost(kind, phase, value, auxValue, altKey, clientX, clientY);
     };
 
-    const myWinLabel = getCurrentWindowLabel();
-    let unlistenNativeSystemKey: (() => void) | undefined;
-    let unlistenNativeTrackpad: (() => void) | undefined;
-    let effectDisposed = false;
-    void listen<{
-      windowLabel?: string;
-      code: string;
-      down: boolean;
-      repeat: boolean;
-      ctrl: boolean;
-      shift: boolean;
-      alt: boolean;
-      meta: boolean;
-      capsLock: boolean;
-      numLock?: boolean;
-    }>("native-system-key-event", (ev) => {
-      const p = ev.payload;
-      if (!p || !p.code) return;
-      if (myWinLabel && p.windowLabel && p.windowLabel !== myWinLabel) {
-        return;
-      }
-      winAny.__kukuOnNativeHardwareKey?.(
-        p.code,
-        Boolean(p.down),
-        Boolean(p.repeat),
-        Boolean(p.ctrl),
-        Boolean(p.shift),
-        Boolean(p.alt),
-        Boolean(p.meta),
-        Boolean(p.capsLock),
-        typeof p.numLock === "boolean" ? p.numLock : undefined
-      );
-    }).then((fn) => {
-      if (effectDisposed) {
-        fn();
-      } else {
-        unlistenNativeSystemKey = fn;
-      }
-    });
-
-    void listen<{
-      windowLabel?: string;
-      kind: number;
-      phase: number;
-      value: number;
-      auxValue: number;
-      altKey: boolean;
-      clientX: number;
-      clientY: number;
-    }>("native-trackpad-gesture-event", (ev) => {
-      const p = ev.payload;
-      if (!p || typeof p.kind !== "number") return;
-      if (myWinLabel && p.windowLabel && p.windowLabel !== myWinLabel) {
-        return;
-      }
-      winAny.__kukuOnNativeTrackpadGesture?.(
-        p.kind,
-        Number(p.phase ?? 0),
-        Number(p.value ?? 0),
-        Number(p.auxValue ?? 0),
-        Boolean(p.altKey),
-        Number(p.clientX ?? 0),
-        Number(p.clientY ?? 0)
-      );
-    }).then((fn) => {
-      if (effectDisposed) {
-        fn();
-      } else {
-        unlistenNativeTrackpad = fn;
-      }
-    });
-
     // WebKit DOM `GestureEvent` (`gesturestart` / `gesturechange` / `gestureend`) fallback for
     // Safari Web controller and iPadOS Magic Keyboard trackpad when no direct screen touch is active.
     let lastDomGestureScale = 1;
@@ -5601,15 +5527,6 @@ export default function App() {
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      effectDisposed = true;
-      unlistenNativeSystemKey?.();
-      unlistenNativeTrackpad?.();
-      document.removeEventListener("focusin", onFocusChangeForGrab);
-      document.removeEventListener("focusout", onFocusChangeForGrab);
-      lastSentSystemKeyGrabRef.current = null;
-      winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(false);
-      void remoteApi.setNativeSystemKeyCapture(false);
-      void remoteApi.setNativeTrackpadCapture(false);
       delete winAny.__kukuOnNativeHardwareKey;
       delete winAny.__kukuOnNativeTrackpadGesture;
       window.removeEventListener("touchstart", onTrackDirectTouch);
@@ -5632,10 +5549,6 @@ export default function App() {
     activeTargetNodeKind,
     activeIsDesktop,
     smartMacWinMap,
-    viewOnlyMode,
-    stageShortcutPrefs.captureSystemShortcuts,
-    stageShortcutPrefs.trackpadGesturePassthrough,
-    flavorInfo?.os_platform,
     windowView.kind,
     hasStandaloneReq,
     activeSection,
@@ -5643,6 +5556,257 @@ export default function App() {
     revealStageToolbarTemporarily,
     showStageHudToast,
   ]);
+
+  // Mount-only native system-key (`WH_KEYBOARD_LL` / macOS event tap) & trackpad gesture event subscriptions.
+  // Keeping these listeners bound for the lifetime of `<App />` prevents any async unsubscribed gap across
+  // stage re-renders while native low-level keyboard capture is active.
+  useEffect(() => {
+    const myWinLabel = getCurrentWindowLabel();
+    const winAny = window as unknown as {
+      __kukuOnNativeHardwareKey?: (
+        code: string,
+        down: boolean,
+        repeat: boolean,
+        ctrl: boolean,
+        shift: boolean,
+        alt: boolean,
+        meta: boolean,
+        capsLock: boolean,
+        numLock?: boolean
+      ) => void;
+      __kukuOnNativeTrackpadGesture?: (
+        kind: number,
+        phase: number,
+        value: number,
+        auxValue: number,
+        altKey: boolean,
+        clientX: number,
+        clientY: number
+      ) => void;
+    };
+    let unlistenNativeSystemKey: (() => void) | undefined;
+    let unlistenNativeTrackpad: (() => void) | undefined;
+    let disposed = false;
+
+    void listen<{
+      windowLabel?: string;
+      code: string;
+      down: boolean;
+      repeat: boolean;
+      ctrl: boolean;
+      shift: boolean;
+      alt: boolean;
+      meta: boolean;
+      capsLock: boolean;
+      numLock?: boolean;
+    }>("native-system-key-event", (ev) => {
+      const p = ev.payload;
+      if (!p || !p.code) return;
+      if (myWinLabel && p.windowLabel && p.windowLabel !== myWinLabel) {
+        return;
+      }
+      winAny.__kukuOnNativeHardwareKey?.(
+        p.code,
+        Boolean(p.down),
+        Boolean(p.repeat),
+        Boolean(p.ctrl),
+        Boolean(p.shift),
+        Boolean(p.alt),
+        Boolean(p.meta),
+        Boolean(p.capsLock),
+        typeof p.numLock === "boolean" ? p.numLock : undefined
+      );
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenNativeSystemKey = fn;
+      }
+    });
+
+    void listen<{
+      windowLabel?: string;
+      kind: number;
+      phase: number;
+      value: number;
+      auxValue: number;
+      altKey: boolean;
+      clientX: number;
+      clientY: number;
+    }>("native-trackpad-gesture-event", (ev) => {
+      const p = ev.payload;
+      if (!p || typeof p.kind !== "number") return;
+      if (myWinLabel && p.windowLabel && p.windowLabel !== myWinLabel) {
+        return;
+      }
+      winAny.__kukuOnNativeTrackpadGesture?.(
+        p.kind,
+        Number(p.phase ?? 0),
+        Number(p.value ?? 0),
+        Number(p.auxValue ?? 0),
+        Boolean(p.altKey),
+        Number(p.clientX ?? 0),
+        Number(p.clientY ?? 0)
+      );
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenNativeTrackpad = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlistenNativeSystemKey?.();
+      unlistenNativeTrackpad?.();
+    };
+  }, []);
+
+  // Dedicated native system shortcut & trackpad capture state machine:
+  // - Never sends spurious `setNativeSystemKeyCapture(false)` during intermediate React dependency updates;
+  // - Re-arms on `window` `"focus"` (e.g. clicking directly back onto `<canvas>` when `activeElement` stays `body`);
+  // - Uses `flavorInfo.os_platform` before `isMobileClient()` so narrow (<760px) desktop windows keep `WH_KEYBOARD_LL`.
+  useEffect(() => {
+    const winAny = window as unknown as {
+      __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
+    };
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el) return false;
+      const htmlEl = el as HTMLElement;
+      const tag = htmlEl.tagName?.toLowerCase();
+      return (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(htmlEl.isContentEditable)
+      );
+    };
+    const stageVisible =
+      windowView.kind === "vm" ||
+      hasStandaloneReq ||
+      (windowView.kind === "main" && activeSection === "stage");
+    const shouldCaptureNativeHwKeys = Boolean(
+      !activeKeymap &&
+        activeHostId &&
+        activeTargetId &&
+        !viewOnlyMode &&
+        stageVisible
+    );
+
+    const syncDesktopSystemKeyCapture = () => {
+      const effectiveCapture =
+        shouldCaptureNativeHwKeys && !windowBlurredForGrabRef.current && !document.hidden;
+      winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(effectiveCapture);
+
+      const knownOs = flavorInfoRef.current?.os_platform;
+      const isDesktopOs = knownOs
+        ? knownOs === "windows" || knownOs === "macos" || knownOs === "linux"
+        : !isMobileClient();
+      const isIosOs = knownOs ? knownOs === "ios" : isIosClient();
+
+      const allowDesktopGrab = Boolean(
+        effectiveCapture &&
+          ((isDesktopOs && activeIsDesktop && stageShortcutPrefs.captureSystemShortcuts) ||
+            (isIosOs && stageShortcutPrefs.captureSystemShortcuts)) &&
+          !isEditableElement(document.activeElement)
+      );
+      if (lastSentSystemKeyGrabRef.current !== allowDesktopGrab) {
+        lastSentSystemKeyGrabRef.current = allowDesktopGrab;
+        void remoteApi.setNativeSystemKeyCapture(allowDesktopGrab);
+      }
+
+      const allowTrackpadGrab = Boolean(
+        effectiveCapture &&
+          (activeIsDesktop || stageShortcutPrefs.trackpadGesturePassthrough)
+      );
+      if (lastSentTrackpadGrabRef.current !== allowTrackpadGrab) {
+        lastSentTrackpadGrabRef.current = allowTrackpadGrab;
+        void remoteApi.setNativeTrackpadCapture(allowTrackpadGrab);
+      }
+    };
+
+    syncDesktopSystemKeyCapture();
+
+    const onWindowFocusForGrab = () => {
+      windowBlurredForGrabRef.current = false;
+      lastSentSystemKeyGrabRef.current = null;
+      lastSentTrackpadGrabRef.current = null;
+      syncDesktopSystemKeyCapture();
+    };
+    const onWindowBlurForGrab = () => {
+      windowBlurredForGrabRef.current = true;
+      syncDesktopSystemKeyCapture();
+    };
+    const onPointerDownForGrab = () => {
+      if (windowBlurredForGrabRef.current && !document.hidden) {
+        windowBlurredForGrabRef.current = false;
+        lastSentSystemKeyGrabRef.current = null;
+        lastSentTrackpadGrabRef.current = null;
+        syncDesktopSystemKeyCapture();
+      }
+    };
+    const onFocusInForGrab = () => {
+      if (!document.hidden) {
+        windowBlurredForGrabRef.current = false;
+      }
+      syncDesktopSystemKeyCapture();
+    };
+    const onFocusOutForGrab = () => {
+      syncDesktopSystemKeyCapture();
+    };
+    const onVisibilityForGrab = () => {
+      if (document.hidden) {
+        windowBlurredForGrabRef.current = true;
+      } else {
+        windowBlurredForGrabRef.current = false;
+        lastSentSystemKeyGrabRef.current = null;
+        lastSentTrackpadGrabRef.current = null;
+      }
+      syncDesktopSystemKeyCapture();
+    };
+
+    window.addEventListener("focus", onWindowFocusForGrab);
+    window.addEventListener("blur", onWindowBlurForGrab);
+    window.addEventListener("pointerdown", onPointerDownForGrab, { passive: true });
+    document.addEventListener("focusin", onFocusInForGrab);
+    document.addEventListener("focusout", onFocusOutForGrab);
+    document.addEventListener("visibilitychange", onVisibilityForGrab);
+    return () => {
+      window.removeEventListener("focus", onWindowFocusForGrab);
+      window.removeEventListener("blur", onWindowBlurForGrab);
+      window.removeEventListener("pointerdown", onPointerDownForGrab);
+      document.removeEventListener("focusin", onFocusInForGrab);
+      document.removeEventListener("focusout", onFocusOutForGrab);
+      document.removeEventListener("visibilitychange", onVisibilityForGrab);
+    };
+  }, [
+    activeKeymap,
+    activeHostId,
+    activeTargetId,
+    activeIsDesktop,
+    viewOnlyMode,
+    stageShortcutPrefs.captureSystemShortcuts,
+    stageShortcutPrefs.trackpadGesturePassthrough,
+    flavorInfo?.os_platform,
+    windowView.kind,
+    hasStandaloneReq,
+    activeSection,
+  ]);
+
+  // Unmount-only failsafe release for native system-key and trackpad hooks.
+  useEffect(() => {
+    return () => {
+      lastSentSystemKeyGrabRef.current = null;
+      lastSentTrackpadGrabRef.current = null;
+      const winAny = window as unknown as {
+        __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
+      };
+      winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(false);
+      void remoteApi.setNativeSystemKeyCapture(false);
+      void remoteApi.setNativeTrackpadCapture(false);
+    };
+  }, []);
   const [windowDocVisible, setWindowDocVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : !document.hidden
   );
@@ -7033,13 +7197,19 @@ export default function App() {
       const rect = cachedCanvasRectRef.current;
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      const isRot90 = isMobileClient() && cssRotated90Ref.current;
-      const rawNx = isRot90
-        ? (e.clientY - rect.top) / rect.height
-        : (e.clientX - rect.left) / rect.width;
-      const rawNy = isRot90
-        ? (rect.right - e.clientX) / rect.width
-        : (e.clientY - rect.top) / rect.height;
+      const isRot90: CssStageRotationDeg = isMobileClient() ? cssRotated90Ref.current : 0;
+      const rawNx =
+        isRot90 === 90
+          ? (e.clientY - rect.top) / rect.height
+          : isRot90 === -90
+          ? (rect.bottom - e.clientY) / rect.height
+          : (e.clientX - rect.left) / rect.width;
+      const rawNy =
+        isRot90 === 90
+          ? (rect.right - e.clientX) / rect.width
+          : isRot90 === -90
+          ? (e.clientX - rect.left) / rect.width
+          : (e.clientY - rect.top) / rect.height;
       const nx = Math.min(1, Math.max(0, rawNx));
       const ny = Math.min(1, Math.max(0, rawNy));
 
@@ -7058,25 +7228,26 @@ export default function App() {
         const stageRect = cachedStageRectRef.current;
         const wrapRect = cachedWrapRectRef.current;
         const wrapPadBottom = parseFloat(wrapEl.style.paddingBottom || "0") || 0;
+        const wrapPadLeft = parseFloat(wrapEl.style.paddingLeft || "0") || 0;
         const wrapPadRight = parseFloat(wrapEl.style.paddingRight || "0") || 0;
-        const innerWrapScreenW = Math.max(120, wrapRect.width - wrapPadRight);
+        const innerWrapScreenW = Math.max(120, wrapRect.width - wrapPadLeft - wrapPadRight);
         const innerWrapScreenH = Math.max(120, wrapRect.height - wrapPadBottom);
         const obs = mobileObstacleRef.current;
         const hasOverlayImeObs = obs.bottomObstaclePx > 0 || obs.rightObstaclePx > 0;
         const effBoxW =
           hasOverlayImeObs && obs.effBoxW > 0
             ? obs.effBoxW
-            : isRot90
+            : isRot90 !== 0
             ? stageRect.height
             : stageRect.width;
         const effBoxH =
           hasOverlayImeObs && obs.effBoxH > 0
             ? obs.effBoxH
-            : isRot90
+            : isRot90 !== 0
             ? stageRect.width
             : stageRect.height;
-        const rawEffWrapW = isRot90 ? innerWrapScreenH : innerWrapScreenW;
-        const rawEffWrapH = isRot90 ? innerWrapScreenW : innerWrapScreenH;
+        const rawEffWrapW = isRot90 !== 0 ? innerWrapScreenH : innerWrapScreenW;
+        const rawEffWrapH = isRot90 !== 0 ? innerWrapScreenW : innerWrapScreenH;
         const effWrapW = hasOverlayImeObs ? Math.max(rawEffWrapW, obs.effWrapW) : rawEffWrapW;
         const effWrapH = hasOverlayImeObs ? Math.max(rawEffWrapH, obs.effWrapH) : rawEffWrapH;
         const remoteAspect =
@@ -7324,8 +7495,10 @@ export default function App() {
               const midY = (pts[0].y + pts[1].y) / 2;
               const rawMidDx = midX - g.prevMidX;
               const rawMidDy = midY - g.prevMidY;
-              const midDx = isRot90 ? rawMidDy : rawMidDx;
-              const midDy = isRot90 ? -rawMidDx : rawMidDy;
+              const midDx =
+                isRot90 === 90 ? rawMidDy : isRot90 === -90 ? -rawMidDy : rawMidDx;
+              const midDy =
+                isRot90 === 90 ? -rawMidDx : isRot90 === -90 ? rawMidDx : rawMidDy;
               const prevDist = g.prevDist || curDist;
               g.prevDist = curDist;
               g.prevMidX = midX;
@@ -7340,7 +7513,13 @@ export default function App() {
                 const rawTotalMidX = midX - g.initMidX;
                 const rawTotalMidY = midY - g.initMidY;
                 const totalMidMove = Math.hypot(rawTotalMidX, rawTotalMidY);
-                const totalVertMove = Math.abs(isRot90 ? -rawTotalMidX : rawTotalMidY);
+                const totalVertMove = Math.abs(
+                  isRot90 === 90
+                    ? -rawTotalMidX
+                    : isRot90 === -90
+                    ? rawTotalMidX
+                    : rawTotalMidY
+                );
                 const d0x = pts[0].x - pts[0].startX;
                 const d0y = pts[0].y - pts[0].startY;
                 const d1x = pts[1].x - pts[1].startX;
@@ -7777,10 +7956,18 @@ export default function App() {
 
         const desktopStageMetrics = !isMobileClient() ? stageMetricsRef.current : null;
         if (desktopStageMetrics && desktopStageMetrics.isOverflowing) {
-          const lvX = isRot90 ? e.clientY - wrapRect.top : e.clientX - wrapRect.left;
-          const lvY = isRot90
-            ? wrapRect.left + wrapRect.width - e.clientX
-            : e.clientY - wrapRect.top;
+          const lvX =
+            isRot90 === 90
+              ? e.clientY - wrapRect.top
+              : isRot90 === -90
+              ? wrapRect.top + wrapRect.height - e.clientY
+              : e.clientX - wrapRect.left;
+          const lvY =
+            isRot90 === 90
+              ? wrapRect.left + wrapRect.width - e.clientX
+              : isRot90 === -90
+              ? e.clientX - wrapRect.left
+              : e.clientY - wrapRect.top;
           const insideViewport =
             lvX >= 0 &&
             lvX <= desktopStageMetrics.displayWidth &&
@@ -8393,8 +8580,19 @@ export default function App() {
         .trySilentUpgradeConnection(activeHostId, savedPin, false, nicChanged)
         .then((upgraded) => {
           if (upgraded && upgraded.connected) {
+            const prevKind = liveTransportKindRef.current;
             if (upgraded.transport_kind) {
               liveTransportKindRef.current = upgraded.transport_kind;
+            }
+            if (
+              prevKind !== "direct_p2p" &&
+              upgraded.transport_kind === "direct_p2p"
+            ) {
+              showToast(
+                isHostOnLan(upgraded)
+                  ? t("kuku.lanUpgradedToast")
+                  : t("kuku.p2pUpgradedToast")
+              );
             }
             void refreshHosts();
             setStreamReconnectNonce((n) => n + 1);
@@ -8409,22 +8607,22 @@ export default function App() {
           }
         });
     },
-    [activeHostId, activeHostConnected, activeHostAddr, refreshHosts]
+    [activeHostId, activeHostConnected, activeHostAddr, refreshHosts, showToast, t]
   );
   triggerSilentDirectUpgradeRef.current = triggerSilentDirectUpgrade;
 
-  // Silent Relay -> Direct P2P / LAN background promotion with progressive backoff (`6s -> 15s -> 35s -> 90s`).
+  // Silent Relay -> Direct P2P / LAN background promotion with fast initial probe + progressive backoff (`1.6s -> 6s -> 15s -> 35s -> 90s`).
   // Skips polling entirely when `transportKind === "direct_p2p"`, and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
     if (
-      !streamShouldRun ||
+      !(windowDocVisible || inSystemPip) ||
       !activeHostId ||
       !activeHostConnected ||
       activeHostTransport === "direct_p2p"
     ) {
       return;
     }
-    const SILENT_UPGRADE_BACKOFF_MS = [6_000, 15_000, 35_000, 90_000] as const;
+    const SILENT_UPGRADE_BACKOFF_MS = [1_600, 6_000, 15_000, 35_000, 90_000] as const;
     let cancelled = false;
     let timer = 0;
     let step = 0;
@@ -8447,7 +8645,8 @@ export default function App() {
       if (timer) window.clearTimeout(timer);
     };
   }, [
-    streamShouldRun,
+    windowDocVisible,
+    inSystemPip,
     activeHostId,
     activeHostConnected,
     activeHostTransport,
@@ -8908,12 +9107,13 @@ export default function App() {
   sessionTargetKeyRef.current = sessionTargetKey;
 
   const applyMobileStageOrientation = useCallback(
-    (targetOrient: "landscape" | "portrait" | "auto") => {
+    (targetOrient: MobileNativeOrientationCommand, explicitCssFallbackDeg?: CssStageRotationDeg) => {
       if (targetOrient === "auto") {
-        setCssRotated90(false);
+        setCssRotated90(0);
         void remoteApi
           .setMobileScreenOrientation("auto")
           .then((res) => {
+            nativeOrientationSupportedRef.current = res.supported;
             if (!res.supported && typeof window !== "undefined") {
               const scr = (
                 window.screen as Screen & {
@@ -8944,33 +9144,58 @@ export default function App() {
         return;
       }
 
-      const fallbackCssRot = targetOrient === "landscape";
+      const wantsLandscape =
+        targetOrient === "landscape" ||
+        targetOrient === "auto_landscape" ||
+        targetOrient === "manual_landscape";
+      const computeFallbackCssDeg = (): CssStageRotationDeg => {
+        if (explicitCssFallbackDeg !== undefined) {
+          return explicitCssFallbackDeg;
+        }
+        if (!wantsLandscape) {
+          return 0;
+        }
+        if (typeof window !== "undefined" && window.innerWidth > window.innerHeight) {
+          return 0;
+        }
+        if (targetOrient === "auto_landscape" && hasObservedNativeLandscapeInSessionRef.current) {
+          return 0;
+        }
+        return lastWebTiltGammaSignRef.current < 0 ? -90 : 90;
+      };
+
       void remoteApi
         .setMobileScreenOrientation(targetOrient)
         .then((res) => {
+          nativeOrientationSupportedRef.current = res.supported;
           if (res.supported) {
-            setCssRotated90(false);
+            setCssRotated90(0);
             return;
           }
-          const scr = (
-            window.screen as Screen & {
-              orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+          // In mobile browsers without native orientation bridge, avoid locking `screen.orientation`
+          // during `auto_landscape` so OS Auto-Rotate (+90° / -90° / 0°) remains free; only try
+          // `screen.orientation.lock` on explicit `"landscape"` / `"portrait"` requests.
+          if (targetOrient === "landscape" || targetOrient === "portrait") {
+            const scr = (
+              window.screen as Screen & {
+                orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+              }
+            )?.orientation;
+            if (scr?.lock) {
+              return scr
+                .lock(targetOrient)
+                .then(() => {
+                  setCssRotated90(0);
+                })
+                .catch(() => {
+                  setCssRotated90(computeFallbackCssDeg());
+                });
             }
-          )?.orientation;
-          if (scr?.lock) {
-            return scr
-              .lock(targetOrient)
-              .then(() => {
-                setCssRotated90(false);
-              })
-              .catch(() => {
-                setCssRotated90(fallbackCssRot);
-              });
           }
-          setCssRotated90(fallbackCssRot);
+          setCssRotated90(computeFallbackCssDeg());
         })
         .catch(() => {
-          setCssRotated90(fallbackCssRot);
+          setCssRotated90(computeFallbackCssDeg());
         });
     },
     []
@@ -8979,11 +9204,35 @@ export default function App() {
   const handleToggleRotateScreen = useCallback(() => {
     const currentlyNativeLandscape =
       typeof window !== "undefined" && window.innerWidth > window.innerHeight;
-    const currentlyLandscape = cssRotated90Ref.current || currentlyNativeLandscape;
-    const targetOrient: "landscape" | "portrait" = currentlyLandscape ? "portrait" : "landscape";
     manualStageOrientationSessionRef.current = sessionTargetKeyRef.current;
-    lastAppliedStageOrientRef.current = targetOrient;
-    applyMobileStageOrientation(targetOrient);
+
+    if (nativeOrientationSupportedRef.current === false) {
+      // Pure CSS fallback (mobile web browser when viewport stays in portrait):
+      // cycle `0° -> ±90° -> ∓90° -> 0°` so both +90° and -90° flips are reachable.
+      const curDeg = cssRotated90Ref.current;
+      const preferredFirst: CssStageRotationDeg =
+        lastWebTiltGammaSignRef.current < 0 ? -90 : 90;
+      const oppositeDeg: CssStageRotationDeg = preferredFirst === 90 ? -90 : 90;
+      let nextDeg: CssStageRotationDeg;
+      if (currentlyNativeLandscape) {
+        nextDeg = curDeg === 0 ? preferredFirst : 0;
+      } else if (curDeg === 0) {
+        nextDeg = preferredFirst;
+      } else if (curDeg === preferredFirst) {
+        nextDeg = oppositeDeg;
+      } else {
+        nextDeg = 0;
+      }
+      setCssRotated90(nextDeg);
+      return;
+    }
+
+    const currentlyLandscape = cssRotated90Ref.current !== 0 || currentlyNativeLandscape;
+    const targetCmd: MobileNativeOrientationCommand = currentlyLandscape
+      ? "manual_portrait"
+      : "manual_landscape";
+    lastAppliedStageOrientRef.current = targetCmd;
+    applyMobileStageOrientation(targetCmd);
   }, [applyMobileStageOrientation]);
 
   const handleApplyStreamQuality = useCallback(
@@ -9479,7 +9728,7 @@ export default function App() {
       remoteApi.resetSessionTraffic(hostId);
       setSessionTrafficBytes(0);
       setMiniPipOpen(false);
-      setCssRotated90(false);
+      setCssRotated90(0);
       setStageReconnectStatus(null);
       setRetainedStage((prev) => (prev?.host.host_id === hostId ? null : prev));
       manualDisconnectIdsRef.current.add(hostId);
@@ -9974,6 +10223,44 @@ export default function App() {
   }, [isMobileUi, activeSection, standaloneReq, activeHost?.connected]);
 
   useEffect(() => {
+    if (!isMobileUi || typeof window === "undefined") return;
+    const syncNativeViewportRotation = () => {
+      if (window.innerWidth > window.innerHeight) {
+        hasObservedNativeLandscapeInSessionRef.current = true;
+        if (cssRotated90Ref.current !== 0) {
+          setCssRotated90(0);
+        }
+      }
+    };
+    const onDeviceOrient = (ev: DeviceOrientationEvent) => {
+      if (typeof ev.gamma === "number" && Math.abs(ev.gamma) >= 28) {
+        // gamma < 0: phone tilted left (+90° landscape); gamma > 0: phone tilted right (-90° landscape)
+        const nextSign: 1 | -1 = ev.gamma > 0 ? -1 : 1;
+        lastWebTiltGammaSignRef.current = nextSign;
+        if (
+          nativeOrientationSupportedRef.current === false &&
+          window.innerWidth < window.innerHeight &&
+          cssRotated90Ref.current !== 0
+        ) {
+          const targetDeg: CssStageRotationDeg = nextSign < 0 ? -90 : 90;
+          if (cssRotated90Ref.current !== targetDeg) {
+            setCssRotated90(targetDeg);
+          }
+        }
+      }
+    };
+    syncNativeViewportRotation();
+    window.addEventListener("resize", syncNativeViewportRotation, { passive: true });
+    window.addEventListener("orientationchange", syncNativeViewportRotation);
+    window.addEventListener("deviceorientation", onDeviceOrient, { passive: true });
+    return () => {
+      window.removeEventListener("resize", syncNativeViewportRotation);
+      window.removeEventListener("orientationchange", syncNativeViewportRotation);
+      window.removeEventListener("deviceorientation", onDeviceOrient);
+    };
+  }, [isMobileUi]);
+
+  useEffect(() => {
     if (!isMobileUi) return;
     const inActiveStage = Boolean(
       (activeSection === "stage" || Boolean(standaloneReq)) && activeHost?.connected
@@ -9982,14 +10269,29 @@ export default function App() {
       prevStageOrientSessionKeyRef.current = sessionTargetKey;
       manualStageOrientationSessionRef.current = null;
       lastAppliedStageOrientRef.current = null;
+      hasObservedNativeLandscapeInSessionRef.current =
+        typeof window !== "undefined" && window.innerWidth > window.innerHeight;
     }
     if (prevMobileDefaultOrientModeRef.current !== stageShortcutPrefs.mobileDefaultOrientation) {
+      const prevMode = prevMobileDefaultOrientModeRef.current;
       prevMobileDefaultOrientModeRef.current = stageShortcutPrefs.mobileDefaultOrientation;
       manualStageOrientationSessionRef.current = null;
       lastAppliedStageOrientRef.current = null;
+      if (
+        inActiveStage &&
+        stageShortcutPrefs.mobileDefaultOrientation === "keep_portrait" &&
+        prevMode !== "keep_portrait" &&
+        typeof window !== "undefined" &&
+        (window.innerWidth > window.innerHeight || cssRotated90Ref.current !== 0)
+      ) {
+        lastAppliedStageOrientRef.current = "auto";
+        applyMobileStageOrientation("manual_portrait", 0);
+        return;
+      }
     }
     if (!inActiveStage) {
       manualStageOrientationSessionRef.current = null;
+      hasObservedNativeLandscapeInSessionRef.current = false;
       if (lastAppliedStageOrientRef.current !== "auto") {
         lastAppliedStageOrientRef.current = "auto";
         applyMobileStageOrientation("auto");
@@ -10308,7 +10610,7 @@ export default function App() {
         // Direct P2P is strictly enforced whenever available; manual switching to Official Relay is disabled.
       }}
       onEnterMiniWindow={() => {
-        setCssRotated90(false);
+        setCssRotated90(0);
         if (isAndroidMobile || isIosMobile) {
           const w = streamStats.w || activeTarget?.resolution[0] || 16;
           const h = streamStats.h || activeTarget?.resolution[1] || 9;
@@ -10334,7 +10636,7 @@ export default function App() {
         setActiveSection("devices");
       }}
       onOpenFileTransfer={() => {
-        setCssRotated90(false);
+        setCssRotated90(0);
         if (singleWindow) {
           void remoteApi.showMainAppWindow("transfer").catch(() => {});
           return;
@@ -10446,6 +10748,7 @@ export default function App() {
           .then(() => setStreamReconnectNonce((n) => n + 1))
           .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
+      streamReconnectNonce={streamReconnectNonce}
       reconnectStatus={stageReconnectStatus}
       onRetryReconnectNow={() => {
         setStageReconnectStatus(null);
@@ -10495,7 +10798,7 @@ export default function App() {
           .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onBackToDevices={() => {
-        setCssRotated90(false);
+        setCssRotated90(0);
         const exhausted = Boolean(stageReconnectStatus?.exhausted);
         if (exhausted) {
           setStageReconnectStatus(null);

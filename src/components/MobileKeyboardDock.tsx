@@ -6,7 +6,7 @@ interface MobileKeyboardDockProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   open: boolean;
   isMacTarget: boolean;
-  cssRotated90?: boolean;
+  cssRotated90?: boolean | 0 | 90 | -90;
   imeShortcutBarMode?: MobileImeShortcutBarMode;
   isLandscape?: boolean;
   keyboardInsetPx: number;
@@ -310,6 +310,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     onObstaclePxChange,
     onClose,
   } = props;
+  const cssRotDeg =
+    cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
+  const isCssRotated = cssRotDeg !== 0;
 
   const [tab, setTab] = useState<"ime" | "shortcuts" | "pc">("ime");
   const [pcPage, setPcPage] = useState<0 | 1>(0);
@@ -480,8 +483,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       const dockEl = dockRootRef.current;
       const parentEl = (dockEl?.offsetParent as HTMLElement | null) ?? document.documentElement;
       const parentRect = parentEl.getBoundingClientRect();
-      const availWidth = cssRotated90 ? parentRect.height : parentRect.width;
-      const availHeight = cssRotated90 ? parentRect.width : parentRect.height;
+      const availWidth = isCssRotated ? parentRect.height : parentRect.width;
+      const availHeight = isCssRotated ? parentRect.width : parentRect.height;
       // Landscape phones (height < 520px) must keep compact mobile keyboard, never tall tablet deck!
       setIsWideTabletDeck(availWidth >= 700 && availHeight >= 520);
       setIsCompactLandscapeDeck(availWidth > availHeight && availHeight > 0 && availHeight < 520);
@@ -498,7 +501,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
 
       const vvBottom = vv.offsetTop + vv.height;
       const rawOverlap = Math.max(0, Math.round(parentRect.bottom - vvBottom));
-      const maxSafeInset = Math.max(0, Math.round((cssRotated90 ? parentRect.width : parentRect.height) - 64));
+      const maxSafeInset = Math.max(
+        0,
+        Math.round((isCssRotated ? parentRect.width : parentRect.height) - 64)
+      );
       // Captures both full docked iPhone/iPad keyboards AND iPadOS 44–55px QuickType predictive bars
       const clampedOverlap = rawOverlap > 8 ? Math.min(rawOverlap, maxSafeInset) : 0;
       setMeasuredVvInsetPx((prev) => (prev === clampedOverlap ? prev : clampedOverlap));
@@ -538,7 +544,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     const syncObstacle = () => {
       const dockEl = dockRootRef.current;
       const rect = dockEl ? dockEl.getBoundingClientRect() : null;
-      const dockH = rect ? Math.round(cssRotated90 ? rect.width : rect.height) : 74;
+      const dockH = rect ? Math.round(isCssRotated ? rect.width : rect.height) : 74;
       onObstaclePxChange(effectiveKeyboardInsetPx + dockH);
     };
     syncObstacle();
@@ -820,13 +826,16 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       className="kr-kuku-kbd-dock kr-kuku-floating-ctl"
       style={{
         position: "absolute",
-        left: 0,
+        left:
+          tab === "ime" && effectiveKeyboardInsetPx > 0 && cssRotDeg === -90
+            ? `${effectiveKeyboardInsetPx}px`
+            : 0,
         right:
-          tab === "ime" && effectiveKeyboardInsetPx > 0 && cssRotated90
+          tab === "ime" && effectiveKeyboardInsetPx > 0 && cssRotDeg === 90
             ? `${effectiveKeyboardInsetPx}px`
             : 0,
         bottom:
-          tab === "ime" && effectiveKeyboardInsetPx > 0 && !cssRotated90
+          tab === "ime" && effectiveKeyboardInsetPx > 0 && !isCssRotated
             ? `${effectiveKeyboardInsetPx}px`
             : 0,
         maxHeight: isCompactLandscapeDeck && tab !== "ime" ? "62vh" : undefined,

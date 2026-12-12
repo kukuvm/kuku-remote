@@ -1,0 +1,178 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+  ok(value: unknown, message?: string): asserts value;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+
+import {
+  formatCleanPeerAddr,
+  formatStageConnectionMode,
+  isHostDirectWanP2p,
+  isHostOnLan,
+  isLanEndpointAddr,
+  resolveHostTransportSummary,
+  resolveHostTransportTier,
+  resolveIncomingControllerTransport,
+  resolveStageTransportBadge,
+} from "./lanTransport.ts";
+
+const mockT = (key: string, params?: Record<string, string | number>): string => {
+  if (!params) return key;
+  return `${key}(${Object.entries(params)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(",")})`;
+};
+
+await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () => {
+  await it("distinguishes LAN endpoints from WAN P2P, CGNAT, SD-WAN, and Relay URLs", () => {
+    assert.equal(isLanEndpointAddr("192.168.1.25:17582"), true);
+    assert.equal(isLanEndpointAddr("udp://10.0.0.8:17582"), true);
+    assert.equal(isLanEndpointAddr("tcp://172.16.4.9:17582"), true);
+    assert.equal(isLanEndpointAddr("ws://mac-mini.local:17582"), true);
+    assert.equal(isLanEndpointAddr("[fe80::1%en0]:17582"), true);
+    assert.equal(isLanEndpointAddr("[::ffff:192.168.31.6]:17582"), true);
+    assert.equal(isLanEndpointAddr("ws://[fd12:3456::1]:17582"), true);
+
+    assert.equal(isLanEndpointAddr("udp://114.240.10.20:54321"), false);
+    assert.equal(isLanEndpointAddr("udp://[2408:8220:4a11:2233::88]:17582"), false);
+    assert.equal(isLanEndpointAddr("100.64.12.9:17582"), false);
+    assert.equal(isLanEndpointAddr("[fd7a:115c:a1e0::12]:17582"), false);
+    assert.equal(isLanEndpointAddr("wss://relay.kukuvm.com/v1/relay/sess"), false);
+    assert.equal(isLanEndpointAddr("ws://192.168.1.50:17690/v1/self-relay?room=abc"), false);
+    assert.equal(isLanEndpointAddr("relay://dev-123"), false);
+  });
+
+  await it("classifies LAN, WAN P2P (TCP & UDP), Official Relay, and Self-Hosted Relay into distinct tiers and tones", () => {
+    const lanHost = {
+      host_name: "Office-Mac",
+      addr: "udp://192.168.31.18:17582",
+      transport_kind: "direct_p2p" as const,
+      is_lan: true,
+      rtt_ms: 2,
+    };
+    const wanP2pUdpHost = {
+      host_name: "Home-PC",
+      addr: "udp://114.240.10.20:54321",
+      transport_kind: "direct_p2p" as const,
+      is_lan: false,
+      rtt_ms: 14,
+    };
+    const wanP2pIpv6Host = {
+      host_name: "Studio-Win",
+      addr: "ws://[2408:8220:4a11:2233::88]:17582",
+      transport_kind: "direct_p2p" as const,
+      is_lan: false,
+      rtt_ms: 18,
+    };
+    const officialRelayHost = {
+      host_name: "Cloud-PC",
+      addr: "relay://dev-001",
+      transport_kind: "official_relay" as const,
+      is_lan: false,
+      rtt_ms: 42,
+    };
+    const selfRelayHost = {
+      host_name: "NAS-PC",
+      addr: "wss://node.example.com/v1/self-relay?room=xyz",
+      transport_kind: "self_hosted_relay" as const,
+      is_lan: false,
+      rtt_ms: 23,
+    };
+
+    assert.equal(resolveHostTransportTier(lanHost), "lan");
+    assert.equal(isHostOnLan(lanHost), true);
+    assert.equal(isHostDirectWanP2p(lanHost), false);
+
+    assert.equal(resolveHostTransportTier(wanP2pUdpHost), "p2p");
+    assert.equal(isHostOnLan(wanP2pUdpHost), false);
+    assert.equal(isHostDirectWanP2p(wanP2pUdpHost), true);
+
+    assert.equal(resolveHostTransportTier(officialRelayHost), "relay");
+    assert.equal(resolveHostTransportTier(selfRelayHost), "relay");
+
+    const lanBadge = resolveStageTransportBadge(mockT, lanHost, true);
+    assert.equal(lanBadge.tone, "lan");
+    assert.equal(lanBadge.label, "stage.badgeLanUdp");
+
+    const p2pUdpBadge = resolveStageTransportBadge(mockT, wanP2pUdpHost, true);
+    assert.equal(p2pUdpBadge.tone, "p2p");
+    assert.equal(p2pUdpBadge.label, "stage.badgeP2pUdp");
+
+    const p2pWsBadge = resolveStageTransportBadge(mockT, wanP2pIpv6Host, false);
+    assert.equal(p2pWsBadge.tone, "p2p");
+    assert.equal(p2pWsBadge.label, "stage.badgeP2pDirect");
+
+    const relayBadge = resolveStageTransportBadge(mockT, officialRelayHost, false);
+    assert.equal(relayBadge.tone, "relay");
+    assert.equal(relayBadge.label, "stage.badgeRelay");
+
+    const selfRelayBadge = resolveStageTransportBadge(mockT, selfRelayHost, true);
+    assert.equal(selfRelayBadge.tone, "relay");
+    assert.equal(selfRelayBadge.label, "stage.badgeSelfRelayUdp");
+
+    assert.equal(
+      formatStageConnectionMode(mockT, wanP2pUdpHost, true),
+      "kuku.signalDualChannelP2pUdp"
+    );
+    assert.equal(
+      formatStageConnectionMode(mockT, selfRelayHost, false),
+      "kuku.signalDualChannelSelfRelay"
+    );
+
+    const p2pSummary = resolveHostTransportSummary(mockT, wanP2pUdpHost, {
+      compact: true,
+      includeRtt: true,
+    });
+    assert.deepEqual(p2pSummary, {
+      tier: "p2p",
+      tone: "p2p",
+      label: "hosts.badgeP2pShort · 14ms",
+      shortLabel: "hosts.badgeP2pShort",
+      peerAddr: "114.240.10.20:54321",
+    });
+    assert.equal(formatCleanPeerAddr(officialRelayHost.addr), "");
+    assert.equal(formatCleanPeerAddr(selfRelayHost.addr), "");
+  });
+
+  await it("classifies incoming controller sessions on the controlled host side into LAN, P2P, and Relay", () => {
+    assert.deepEqual(
+      resolveIncomingControllerTransport(mockT, {
+        is_relay: false,
+        is_lan: true,
+        peer_addr: "192.168.1.9:51234",
+      }),
+      { tier: "lan", tone: "lan", label: "hosts.badgeLanShort" }
+    );
+
+    assert.deepEqual(
+      resolveIncomingControllerTransport(mockT, {
+        is_relay: false,
+        is_lan: false,
+        peer_addr: "udp://203.0.113.45:60123",
+      }),
+      { tier: "p2p", tone: "p2p", label: "hosts.badgeP2pShort" }
+    );
+
+    assert.deepEqual(
+      resolveIncomingControllerTransport(mockT, {
+        is_relay: true,
+        is_lan: false,
+        peer_addr: "192.168.1.9:51234",
+      }),
+      { tier: "relay", tone: "relay", label: "hosts.badgeRelayShort" }
+    );
+  });
+});

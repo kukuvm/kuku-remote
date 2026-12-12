@@ -384,7 +384,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -399,6 +399,7 @@ mod imp {
     const WH_KEYBOARD_LL: i32 = 13;
     const HC_ACTION: i32 = 0;
     const GA_ROOT: u32 = 2;
+    const GA_ROOTOWNER: u32 = 3;
     const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_KEYUP: usize = 0x0101;
@@ -459,6 +460,7 @@ mod imp {
         ) -> i32;
         fn GetForegroundWindow() -> *mut c_void;
         fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
+        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
         fn CloseDesktop(h_desktop: *mut c_void) -> i32;
@@ -469,6 +471,8 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
     }
 
     struct HookEmitEvent {
@@ -505,6 +509,7 @@ mod imp {
     static ARMED_WINDOWS: OnceLock<Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>> =
         OnceLock::new();
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
     static EMIT_TX: OnceLock<SyncSender<HookEmitEvent>> = OnceLock::new();
 
     // Accessed exclusively on the single `"kuku-win-kbd-hook"` thread (zero cross-thread contention).
@@ -520,7 +525,16 @@ mod imp {
             return None;
         }
         let root = unsafe { GetAncestor(raw, GA_ROOT) };
-        let top = if root.is_null() { raw } else { root };
+        let top = if !root.is_null() {
+            root
+        } else {
+            let owner_root = unsafe { GetAncestor(raw, GA_ROOTOWNER) };
+            if !owner_root.is_null() {
+                owner_root
+            } else {
+                raw
+            }
+        };
         Some(top as isize)
     }
 
@@ -536,30 +550,90 @@ mod imp {
         }
     }
 
+    #[inline]
+    fn find_non_iconic_armed_slot(candidate: *mut c_void) -> Option<isize> {
+        if candidate.is_null() {
+            return None;
+        }
+        let val = candidate as isize;
+        for slot in &ARMED_TOP_HWNDS {
+            let cur = slot.load(Ordering::Acquire);
+            if cur != 0 && cur == val {
+                if unsafe { IsIconic(cur as *mut c_void) } == 0 {
+                    return Some(cur);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn match_armed_hwnd_chain(hwnd: *mut c_void) -> Option<isize> {
+        if hwnd.is_null() {
+            return None;
+        }
+        if let Some(m) = find_non_iconic_armed_slot(hwnd) {
+            return Some(m);
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if !root.is_null()
+            && root != hwnd
+            && let Some(m) = find_non_iconic_armed_slot(root)
+        {
+            return Some(m);
+        }
+        let root_owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+        if !root_owner.is_null()
+            && root_owner != hwnd
+            && root_owner != root
+            && let Some(m) = find_non_iconic_armed_slot(root_owner)
+        {
+            return Some(m);
+        }
+        None
+    }
+
     fn active_armed_foreground_hwnd() -> Option<isize> {
-        if ARMED_COUNT.load(Ordering::Acquire) == 0 {
+        let armed_count = ARMED_COUNT.load(Ordering::Acquire);
+        if armed_count == 0 {
             return None;
         }
         unsafe {
             let fg = GetForegroundWindow();
-            if fg.is_null() {
-                return None;
-            }
-            let root = GetAncestor(fg, GA_ROOT);
-            let top = if root.is_null() { fg } else { root };
-            if top.is_null() {
-                return None;
-            }
-            let top_val = top as isize;
-            let mut matched = false;
-            for slot in &ARMED_TOP_HWNDS {
-                let cur = slot.load(Ordering::Acquire);
-                if cur != 0 && cur == top_val {
-                    matched = true;
-                    break;
+            let mut matched = if !fg.is_null() {
+                match_armed_hwnd_chain(fg)
+            } else {
+                None
+            };
+
+            if matched.is_none() {
+                let (hwnd_active, hwnd_focus) =
+                    crate::desktop_host::platform::query_gui_thread_active_and_focus_hwnds(0);
+                if !hwnd_active.is_null() || !hwnd_focus.is_null() {
+                    matched = match_armed_hwnd_chain(hwnd_active)
+                        .or_else(|| match_armed_hwnd_chain(hwnd_focus));
                 }
             }
-            if !matched || IsIconic(top) != 0 || !current_input_desktop_is_default() {
+
+            if matched.is_none() && armed_count == 1 && !fg.is_null() && IsIconic(fg) == 0 {
+                let mut pid: u32 = 0;
+                let _ = GetWindowThreadProcessId(fg, &mut pid);
+                if pid != 0 && pid == std::process::id() {
+                    for slot in &ARMED_TOP_HWNDS {
+                        let cur = slot.load(Ordering::Acquire);
+                        if cur != 0 {
+                            if IsIconic(cur as *mut c_void) == 0 {
+                                matched = Some(cur);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let top_val = matched?;
+            if !current_input_desktop_is_default() {
                 return None;
             }
             LAST_ACTIVE_TOP_HWND.store(top_val, Ordering::Release);
@@ -584,6 +658,18 @@ mod imp {
             }
             if (GetAsyncKeyState(0xA1) as u16 & 0x8000) != 0 {
                 m |= MOD_RSHIFT;
+            }
+            if (GetAsyncKeyState(0xA4) as u16 & 0x8000) != 0 {
+                m |= MOD_LALT;
+            }
+            if (GetAsyncKeyState(0xA5) as u16 & 0x8000) != 0 {
+                m |= MOD_RALT;
+            }
+            if (GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0 {
+                m |= MOD_LWIN;
+            }
+            if (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0 {
+                m |= MOD_RWIN;
             }
             filter.phys_mods = m;
         }
@@ -691,7 +777,7 @@ mod imp {
         }
 
         let pair_ref = pair;
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("kuku-win-kbd-hook".into())
             .spawn(move || unsafe {
                 let mut init_msg = WINMSG::default();
@@ -705,8 +791,7 @@ mod imp {
 
                 let mut active_hook: *mut c_void = ptr::null_mut();
                 if ARMED_COUNT.load(Ordering::Acquire) > 0 {
-                    active_hook =
-                        SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, ptr::null_mut(), 0);
+                    active_hook = try_install_low_level_keyboard_hook();
                 }
 
                 let mut msg = WINMSG::default();
@@ -715,12 +800,7 @@ mod imp {
                         let want = ARMED_COUNT.load(Ordering::Acquire) > 0;
                         if want && active_hook.is_null() {
                             (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER)).reset();
-                            active_hook = SetWindowsHookExW(
-                                WH_KEYBOARD_LL,
-                                low_level_keyboard_proc,
-                                ptr::null_mut(),
-                                0,
-                            );
+                            active_hook = try_install_low_level_keyboard_hook();
                         } else if !want && !active_hook.is_null() {
                             let _ = UnhookWindowsHookEx(active_hook);
                             active_hook = ptr::null_mut();
@@ -736,11 +816,52 @@ mod imp {
                     let _ = UnhookWindowsHookEx(active_hook);
                 }
             });
+        if let Err(e) = spawn_res {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "input.keyhook",
+                &format!("WH_KEYBOARD_LL worker thread spawn failed: {e}"),
+            );
+            return 0;
+        }
 
         while *guard == 0 {
             guard = pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         *guard
+    }
+
+    fn try_install_low_level_keyboard_hook() -> *mut c_void {
+        unsafe {
+            let hmod = GetModuleHandleW(ptr::null());
+            let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
+            if hook.is_null() && !hmod.is_null() {
+                hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    low_level_keyboard_proc,
+                    ptr::null_mut(),
+                    0,
+                );
+            }
+            if hook.is_null() {
+                let err = GetLastError();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "input.keyhook",
+                    &format!("WH_KEYBOARD_LL install failed err={err}"),
+                );
+            } else if !HOOK_INSTALLED_LOGGED_ONCE.swap(true, Ordering::Relaxed) {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "input.keyhook",
+                    &format!(
+                        "WH_KEYBOARD_LL active (armed_windows={})",
+                        ARMED_COUNT.load(Ordering::Acquire)
+                    ),
+                );
+            }
+            hook
+        }
     }
 
     fn refresh_atomic_armed_hwnds_locked(
@@ -774,6 +895,11 @@ mod imp {
                 .map_err(|_| "armed_windows_map poisoned".to_owned())?;
             if enabled {
                 let Some(top_hwnd) = resolve_top_hwnd(window) else {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "input.keyhook",
+                        &format!("WH_KEYBOARD_LL resolve_top_hwnd failed for window={label}"),
+                    );
                     return Ok(false);
                 };
                 map.insert(label, (top_hwnd, window.clone()));

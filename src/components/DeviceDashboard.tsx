@@ -18,7 +18,7 @@ import {
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
 import type { DeviceUserMetaMap } from "../utils/deviceMetadata";
-import { isHostOnLan } from "../utils/lanTransport";
+import { isHostOnLan, resolveHostTransportSummary } from "../utils/lanTransport";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
   GroupFolderIcon,
@@ -1063,9 +1063,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             {displayHostName}
                           </span>
                           <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                            <span className="kr-status-pill online" style={{ padding: "0 7px", fontSize: 11 }}>
-                              {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms, true)}
-                            </span>
+                            {(() => {
+                              const chip = resolveHostTransportSummary(t, entry.host, {
+                                compact: true,
+                                includeRtt: true,
+                              });
+                              return (
+                                <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                                  {chip.label}
+                                </span>
+                              );
+                            })()}
                             <button
                               type="button"
                               className="kr-btn kr-show-mobile"
@@ -1307,9 +1315,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {displayPhoneHost}
                             </span>
                             <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                              <span className="kr-status-pill online" style={{ padding: "0 7px", fontSize: 11 }}>
-                                {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms, true)}
-                              </span>
+                              {(() => {
+                                const chip = resolveHostTransportSummary(t, entry.host, {
+                                  compact: true,
+                                  includeRtt: true,
+                                });
+                                return (
+                                  <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                                    {chip.label}
+                                  </span>
+                                );
+                              })()}
                               <button
                                 type="button"
                                 className="kr-btn kr-show-mobile"
@@ -1680,6 +1696,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         <span className={`kr-status-pill ${isOnline ? "online" : "offline"}`}>
                           {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                         </span>
+                        {d.kind === "connected" && (() => {
+                          const chip = resolveHostTransportSummary(t, d.host, {
+                            compact: false,
+                            includeRtt: true,
+                          });
+                          return (
+                            <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                              {chip.label}
+                            </span>
+                          );
+                        })()}
                       </div>
                       <div style={{ fontSize: 11.5, opacity: 0.72, marginTop: 2 }}>
                         {subline}

@@ -83,7 +83,7 @@ export interface VirtualMouseEdgePanParams {
   bounds: VirtualMouseContainerBounds;
   wrapRect?: VirtualMouseRect;
   stageRect?: VirtualMouseRect;
-  cssRotated90?: boolean;
+  cssRotated90?: boolean | 0 | 90 | -90;
 }
 
 function clamp01(v: number, fallback: number): number {
@@ -362,17 +362,24 @@ export function expandedMousePosToRatio(
   };
 }
 
+function toRotDeg(rot: boolean | 0 | 90 | -90 | undefined): 0 | 90 | -90 {
+  if (rot === -90) return -90;
+  if (rot === 90 || rot === true) return 90;
+  return 0;
+}
+
 /**
  * 1:1 exact linear translation for the center `=` toggle/move handle (Fig. 4),
- * compensating for CSS 90-degree clockwise software landscape rotation.
+ * compensating for CSS ±90-degree software landscape rotation.
  */
 export function computeToggleMoveDelta(
   rawDxPx: number,
   rawDyPx: number,
-  cssRotated90: boolean
+  cssRotated90: boolean | 0 | 90 | -90
 ): { dx: number; dy: number } {
-  const dx = cssRotated90 ? rawDyPx : rawDxPx;
-  const dy = cssRotated90 ? -rawDxPx : rawDyPx;
+  const rotDeg = toRotDeg(cssRotated90);
+  const dx = rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rawDxPx;
+  const dy = rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rawDyPx;
   return {
     dx: normalizeZero(dx),
     dy: normalizeZero(dy),
@@ -388,10 +395,11 @@ export function computePalmQuickDragDelta(
   rawDxPx: number,
   rawDyPx: number,
   pointerSpeed: number,
-  cssRotated90: boolean
+  cssRotated90: boolean | 0 | 90 | -90
 ): { dx: number; dy: number } {
-  const lx = cssRotated90 ? rawDyPx : rawDxPx;
-  const ly = cssRotated90 ? -rawDxPx : rawDyPx;
+  const rotDeg = toRotDeg(cssRotated90);
+  const lx = rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rawDxPx;
+  const ly = rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rawDyPx;
   const speed = Math.hypot(lx, ly);
   const baseSpeed = Math.min(
     3.0,
@@ -413,14 +421,21 @@ export function resolveCursorTipClientPoint(
   bodyLeftPx: number,
   bodyTopPx: number,
   wrapRect: VirtualMouseRect,
-  cssRotated90: boolean
+  cssRotated90: boolean | 0 | 90 | -90
 ): { clientX: number; clientY: number } {
+  const rotDeg = toRotDeg(cssRotated90);
   const tipLocalX = bodyLeftPx + CURSOR_TIP_OFFSET_X_PX;
   const tipLocalY = bodyTopPx + CURSOR_TIP_OFFSET_Y_PX;
-  if (cssRotated90) {
+  if (rotDeg === 90) {
     return {
       clientX: normalizeZero(wrapRect.right - tipLocalY),
       clientY: normalizeZero(wrapRect.top + tipLocalX),
+    };
+  }
+  if (rotDeg === -90) {
+    return {
+      clientX: normalizeZero(wrapRect.left + tipLocalY),
+      clientY: normalizeZero(wrapRect.bottom - tipLocalX),
     };
   }
   return {
@@ -431,7 +446,7 @@ export function resolveCursorTipClientPoint(
 
 /**
  * Resolves the remote desktop normalized coordinate `(nx, ny)` in `[0..1]^2` directly under
- * the virtual mouse's top-left cursor tip, inverting zoom, pan, and `cssRotated90`.
+ * the virtual mouse's top-left cursor tip, inverting zoom, pan, and CSS ±90° rotation.
  */
 export function resolveCursorTipRemoteNorm(
   bodyLeftPx: number,
@@ -439,7 +454,7 @@ export function resolveCursorTipRemoteNorm(
   wrapRect: VirtualMouseRect,
   stageRect: VirtualMouseRect,
   viewport: ViewportTransform,
-  cssRotated90: boolean
+  cssRotated90: boolean | 0 | 90 | -90
 ): { nx: number; ny: number } {
   const { clientX, clientY } = resolveCursorTipClientPoint(
     bodyLeftPx,
@@ -460,18 +475,27 @@ function resolveLocalStageBox(
   bounds: VirtualMouseContainerBounds,
   wrapRect?: VirtualMouseRect,
   stageRect?: VirtualMouseRect,
-  cssRotated90 = false
+  cssRotated90: boolean | 0 | 90 | -90 = false
 ): {
   stageLeft: number;
   stageTop: number;
   stageWidth: number;
   stageHeight: number;
 } {
+  const rotDeg = toRotDeg(cssRotated90);
   if (wrapRect && stageRect) {
-    if (cssRotated90) {
+    if (rotDeg === 90) {
       return {
         stageLeft: stageRect.top - wrapRect.top,
         stageTop: wrapRect.right - stageRect.right,
+        stageWidth: Math.max(1, stageRect.height),
+        stageHeight: Math.max(1, stageRect.width),
+      };
+    }
+    if (rotDeg === -90) {
+      return {
+        stageLeft: wrapRect.bottom - stageRect.bottom,
+        stageTop: stageRect.left - wrapRect.left,
         stageWidth: Math.max(1, stageRect.height),
         stageHeight: Math.max(1, stageRect.width),
       };
@@ -637,10 +661,15 @@ export function resetZoom1EdgePan(vp: ViewportTransform): ViewportTransform {
 export function computeWheelCrossVector(
   rawOffsetXPx: number,
   rawOffsetYPx: number,
-  cssRotated90: boolean
+  cssRotated90: boolean | 0 | 90 | -90
 ): WheelCrossVector {
-  const lx = normalizeZero(cssRotated90 ? rawOffsetYPx : rawOffsetXPx);
-  const ly = normalizeZero(cssRotated90 ? -rawOffsetXPx : rawOffsetYPx);
+  const rotDeg = toRotDeg(cssRotated90);
+  const lx = normalizeZero(
+    rotDeg === 90 ? rawOffsetYPx : rotDeg === -90 ? -rawOffsetYPx : rawOffsetXPx
+  );
+  const ly = normalizeZero(
+    rotDeg === 90 ? -rawOffsetXPx : rotDeg === -90 ? rawOffsetXPx : rawOffsetYPx
+  );
   const rawDist = Math.hypot(lx, ly);
 
   if (!Number.isFinite(rawDist) || rawDist <= 0) {

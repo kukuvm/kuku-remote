@@ -1747,6 +1747,7 @@ async function dispatchWorkerRpc(
             width: Number(params.width ?? 0),
             height: Number(params.height ?? 0),
             ...(typeof params.hiDpi === "boolean" ? { hi_dpi: params.hiDpi } : {}),
+            ...(params.permanent === true ? { permanent: true } : {}),
           },
         },
         (ev) => ev === "action_ok" || ev === "targets_snapshot"

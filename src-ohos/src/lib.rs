@@ -698,8 +698,7 @@ fn save_ui_preferences(
 }
 
 fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
-    let via_relay = cli.transport_kind != TransportPathKind::DirectP2p || cli.via_relay;
-    let is_lan = kuku_remote::is_endpoint_on_local_lan(&cli.addr, via_relay);
+    let is_lan = cli.is_local_lan_session();
     ConnectedHostView {
         host_id: cli.host_id.clone(),
         host_name: cli.current_host_name(),
@@ -3248,10 +3247,7 @@ impl OhosRemoteRuntime {
                     udp_active: cli.is_udp_active(),
                     transport_kind: cli.transport_kind,
                     addr: cli.addr.clone(),
-                    is_lan: kuku_remote::is_endpoint_on_local_lan(
-                        &cli.addr,
-                        cli.transport_kind != TransportPathKind::DirectP2p || cli.via_relay,
-                    ),
+                    is_lan: cli.is_local_lan_session(),
                     local_nic_hash: compute_local_nic_hash_cached(),
                     capture_ms: telem.capture_ms,
                     encode_ms: telem.encode_ms,
@@ -3544,9 +3540,13 @@ impl OhosRemoteRuntime {
                 let width = args.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let height = args.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let hi_dpi = args.get("hiDpi").and_then(Value::as_bool);
+                let permanent = args
+                    .get("permanent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let detail = self
                     .get_client(host_id)?
-                    .set_display_resolution(target_id, width, height, hi_dpi)
+                    .set_display_resolution_with_scope(target_id, width, height, hi_dpi, permanent)
                     .await?;
                 Ok(json!(detail))
             }
@@ -4908,6 +4908,57 @@ impl OhosRemoteRuntime {
                 );
                 Ok(Value::Null)
             }
+            "set_mobile_screen_orientation" => {
+                let raw = args
+                    .get("orientation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .trim()
+                    .to_ascii_lowercase();
+                let orient = if raw.is_empty() {
+                    "auto".to_owned()
+                } else {
+                    raw
+                };
+                let is_pc = self
+                    .meta
+                    .read()
+                    .ok()
+                    .map(|ctx| ctx.device_type.eq_ignore_ascii_case("2in1"))
+                    .unwrap_or(false);
+                if !is_pc {
+                    self.events.emit(
+                        "ohos-native-action",
+                        json!({ "action": "screen_orientation", "orientation": orient }),
+                    );
+                }
+                Ok(json!({
+                    "supported": !is_pc,
+                    "orientation": orient,
+                }))
+            }
+            "set_mobile_immersive_system_bars" => {
+                let immersive = args
+                    .get("immersive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_pc = self
+                    .meta
+                    .read()
+                    .ok()
+                    .map(|ctx| ctx.device_type.eq_ignore_ascii_case("2in1"))
+                    .unwrap_or(false);
+                if !is_pc {
+                    self.events.emit(
+                        "ohos-native-action",
+                        json!({ "action": "immersive_bars", "immersive": immersive }),
+                    );
+                }
+                Ok(json!({
+                    "supported": !is_pc,
+                    "immersive": immersive,
+                }))
+            }
             "check_mobile_biometric" => Ok(json!(false)),
             "authenticate_mobile_biometric" => Ok(json!(false)),
             "ensure_mobile_camera_permission" => {
@@ -5657,7 +5708,18 @@ impl OhosRemoteRuntime {
                     }
                     if swapped {
                         self.reset_silent_upgrade_backoff(clean_hid);
+                        let prev_kind = existing.transport_kind;
                         existing.disconnect();
+                        self.events.emit(
+                            "remote-hosts-transport-updated",
+                            json!({
+                                "host_id": lan_client.host_id,
+                                "transport_kind": lan_client.transport_kind,
+                                "is_lan": lan_client.is_local_lan_session(),
+                                "addr": lan_client.addr,
+                                "promoted_from": prev_kind,
+                            }),
+                        );
                         return Ok(Some(view));
                     }
                 }
@@ -5773,7 +5835,18 @@ impl OhosRemoteRuntime {
         }
         if swapped {
             self.reset_silent_upgrade_backoff(clean_hid);
+            let prev_kind = existing.transport_kind;
             existing.disconnect();
+            self.events.emit(
+                "remote-hosts-transport-updated",
+                json!({
+                    "host_id": direct_client.host_id,
+                    "transport_kind": direct_client.transport_kind,
+                    "is_lan": direct_client.is_local_lan_session(),
+                    "addr": direct_client.addr,
+                    "promoted_from": prev_kind,
+                }),
+            );
             Ok(Some(view))
         } else {
             direct_client.disconnect();

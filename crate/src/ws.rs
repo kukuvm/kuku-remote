@@ -591,11 +591,12 @@ pub fn is_public_unicast_ipv4(v4: std::net::Ipv4Addr) -> bool {
         && !v4.is_broadcast()
         && !v4.is_multicast()
         && !v4.is_unspecified()
+        && o[0] != 0
         && !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
         && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
 }
 
-fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -607,9 +608,9 @@ fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
 
 /// Resolves real public `A` records directly over the physical hardware NIC (`223.5.5.5:53` &
 /// `119.29.29.29:53`) when OS DNS is intercepted by a `198.18.0.0/15` Fake-IP TUN interface,
-/// allowing domestic Cloud/Relay domains to bypass overseas VPN tunnels while keeping the Fake-IP
+/// allowing domestic Cloud/Relay/STUN domains to bypass overseas VPN tunnels while keeping the Fake-IP
 /// fallback intact for genuinely proxy-only destinations.
-async fn resolve_real_ipv4_via_physical_dns(
+pub(crate) async fn resolve_real_ipv4_via_physical_dns(
     host: &str,
     port: u16,
     phys_bind: (std::net::Ipv4Addr, Option<u32>),
@@ -805,6 +806,33 @@ async fn connect_v4_fallback_virtual_or_os(
                 return Ok(stream);
             }
     match build_tuned_v4_socket(None) {
+        Some(os_sock) => match os_sock.connect(sock_addr).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => TcpStream::connect(sock_addr).await,
+        },
+        None => TcpStream::connect(sock_addr).await,
+    }
+}
+
+fn build_tuned_v6_socket(
+    bind_if: Option<(std::net::Ipv6Addr, Option<u32>)>,
+) -> Option<tokio::net::TcpSocket> {
+    let s = tokio::net::TcpSocket::new_v6().ok()?;
+    let sref = socket2::SockRef::from(&s);
+    let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    if let Some((local_v6, if_idx)) = bind_if {
+        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+        if s.bind(SocketAddr::new(std::net::IpAddr::V6(local_v6), 0)).is_err() {
+            crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+            return None;
+        }
+    }
+    Some(s)
+}
+
+async fn connect_v6_fallback_os(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+    match build_tuned_v6_socket(None) {
         Some(os_sock) => match os_sock.connect(sock_addr).await {
             Ok(stream) => Ok(stream),
             Err(_) => TcpStream::connect(sock_addr).await,
@@ -1038,19 +1066,42 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
                 connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
             }
         }
-        std::net::IpAddr::V6(_) => {
-            let t_sock = tokio::net::TcpSocket::new_v6().ok();
-            if let Some(ref s) = t_sock {
-                let sref = socket2::SockRef::from(s);
-                let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
-                let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
-            }
-            match t_sock {
-                Some(s) => match s.connect(sock_addr).await {
-                    Ok(stream) => stream,
-                    Err(_) => TcpStream::connect(sock_addr).await?,
-                },
-                None => TcpStream::connect(sock_addr).await?,
+        std::net::IpAddr::V6(v6) => {
+            let phys_v6_cand = if crate::discovery::is_global_unicast_ipv6(v6) {
+                crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+            } else {
+                None
+            };
+            if let Some(phys_bind) = phys_v6_cand
+                && let Some(phys_sock) = build_tuned_v6_socket(Some(phys_bind))
+            {
+                let phys_fut = phys_sock.connect(sock_addr);
+                tokio::pin!(phys_fut);
+                let headstart = tokio::time::sleep(Duration::from_millis(65));
+                tokio::pin!(headstart);
+                tokio::select! {
+                    biased;
+                    res = &mut phys_fut => match res {
+                        Ok(stream) => stream,
+                        Err(_) => connect_v6_fallback_os(sock_addr).await?,
+                    },
+                    _ = &mut headstart => {
+                        let fb_fut = connect_v6_fallback_os(sock_addr);
+                        tokio::pin!(fb_fut);
+                        tokio::select! {
+                            r1 = &mut phys_fut => match r1 {
+                                Ok(stream) => stream,
+                                Err(_) => fb_fut.await?,
+                            },
+                            r2 = &mut fb_fut => match r2 {
+                                Ok(stream) => stream,
+                                Err(_) => phys_fut.await?,
+                            },
+                        }
+                    }
+                }
+            } else {
+                connect_v6_fallback_os(sock_addr).await?
             }
         }
     };

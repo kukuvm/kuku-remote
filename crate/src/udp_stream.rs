@@ -412,6 +412,7 @@ fn spawn_stream_driver(
     is_connected_sock: bool,
     sock: Arc<UdpSocket>,
     peer_state: Arc<Mutex<SocketAddr>>,
+    route_hook: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
     io: Arc<Mutex<StreamIoShared>>,
     driver_wake: Arc<Notify>,
     mut pkt_rx: mpsc::UnboundedReceiver<(SocketAddr, InboundSegEvent)>,
@@ -439,10 +440,15 @@ fn spawn_stream_driver(
         let send_raw = |bytes: &[u8], peer_st: &Mutex<SocketAddr>| {
             if is_connected_sock {
                 let _ = sock.try_send(bytes);
-            } else if let Ok(g) = peer_st.lock()
-                && sock.try_send_to(bytes, *g).is_err()
-            {
-                let _ = sock.try_send(bytes);
+            } else if let Ok(g) = peer_st.lock() {
+                let dst = *g;
+                drop(g);
+                if let Some(ref hook) = route_hook {
+                    hook(dst);
+                }
+                if sock.try_send_to(bytes, dst).is_err() {
+                    let _ = sock.try_send(bytes);
+                }
             }
         };
 
@@ -730,10 +736,17 @@ pub struct HostUdpStreamAcceptor {
     cookie_secret: [u8; 32],
     streams: Arc<Mutex<HashMap<u64, HostActiveStreamSlot>>>,
     accept_tx: mpsc::Sender<(UdpReliableStream, SocketAddr)>,
+    route_hook: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
 }
 
 impl HostUdpStreamAcceptor {
     pub fn new() -> (Arc<Self>, mpsc::Receiver<(UdpReliableStream, SocketAddr)>) {
+        Self::new_with_route_hook(None)
+    }
+
+    pub fn new_with_route_hook(
+        route_hook: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
+    ) -> (Arc<Self>, mpsc::Receiver<(UdpReliableStream, SocketAddr)>) {
         let mut secret = [0u8; 32];
         rand::rng().fill_bytes(&mut secret);
         let (accept_tx, accept_rx) = mpsc::channel(64);
@@ -742,6 +755,7 @@ impl HostUdpStreamAcceptor {
                 cookie_secret: secret,
                 streams: Arc::new(Mutex::new(HashMap::new())),
                 accept_tx,
+                route_hook,
             }),
             accept_rx,
         )
@@ -783,6 +797,9 @@ impl HostUdpStreamAcceptor {
             let cookie_len = pkt[12] as usize;
             if cookie_len != 12 || pkt[16..28] != expected_cookie {
                 let challenge = encode_syn_ack_packet(conn_id, false, &expected_cookie);
+                if let Some(ref hook) = self.route_hook {
+                    hook(peer);
+                }
                 let _ = rx_sock.try_send_to(&challenge, peer);
                 return;
             }
@@ -793,6 +810,9 @@ impl HostUdpStreamAcceptor {
                 .ok()
                 .is_some_and(|m| m.contains_key(&conn_id));
             let ack = encode_syn_ack_packet(conn_id, true, &expected_cookie);
+            if let Some(ref hook) = self.route_hook {
+                hook(peer);
+            }
             let _ = rx_sock.try_send_to(&ack, peer);
             if already {
                 return;
@@ -820,6 +840,7 @@ impl HostUdpStreamAcceptor {
                 false,
                 Arc::clone(rx_sock),
                 peer_state,
+                self.route_hook.clone(),
                 Arc::clone(&io),
                 Arc::clone(&wake),
                 seg_rx,
@@ -864,9 +885,11 @@ pub async fn connect_udp_reliable_stream(
     peer_addr: SocketAddr,
     timeout: Duration,
 ) -> io::Result<UdpReliableStream> {
-    let sock = if let Some(punched) = take_punched_client_socket(peer_addr) {
-        let _ = punched.connect(peer_addr).await;
-        punched
+    let (sock, used_punched_sock) = if let Some(punched) = take_punched_client_socket(peer_addr) {
+        // Keep stashed punched sockets UNCONNECTED (`is_connected_sock = false`) so the OS kernel
+        // never drops incoming `UDP_PKT_HOLE_PUNCH` / `SYN-ACK` packets from port-stride `prflx`
+        // NAT ports and `send_to` can probe `+1/-1/+2` neighbor ports from the exact punched port!
+        (punched, true)
     } else {
         let domain = if peer_addr.is_ipv6() {
             socket2::Domain::IPV6
@@ -904,6 +927,19 @@ pub async fn connect_udp_reliable_stream(
                     crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
                 }
             }
+        } else if let std::net::IpAddr::V6(v6) = peer_addr.ip()
+            && crate::discovery::is_global_unicast_ipv6(v6)
+            && let Some((local_v6, if_idx)) =
+                crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+        {
+            let sref = socket2::SockRef::from(&s2);
+            crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+            let bind_sa = SocketAddr::from((local_v6, 0));
+            if s2.bind(&bind_sa.into()).is_ok() {
+                bound_phys = true;
+            } else {
+                crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+            }
         }
         if !bound_phys {
             s2.bind(&bind_any.into())?;
@@ -912,8 +948,7 @@ pub async fn connect_udp_reliable_stream(
         crate::udp_fast::tune_udp_socket_buffers(&std_udp);
         std_udp.set_nonblocking(true)?;
         let tok_udp = UdpSocket::from_std(std_udp)?;
-        tok_udp.connect(peer_addr).await?;
-        Arc::new(tok_udp)
+        (Arc::new(tok_udp), false)
     };
 
     let mut conn_id = rand::random::<u64>();
@@ -926,11 +961,30 @@ pub async fn connect_udp_reliable_stream(
     let mut buf = [0u8; 2048];
     let mut pre_established_pkts: Vec<Vec<u8>> = Vec::new();
     let mut established = false;
+    let mut latched_peer = peer_addr;
+    let mut prflx_latched = false;
+    let allow_stride_probes = match peer_addr.ip() {
+        std::net::IpAddr::V4(v4) => used_punched_sock || crate::ws::is_public_unicast_ipv4(v4),
+        std::net::IpAddr::V6(_) => false,
+    };
 
     while tokio::time::Instant::now() < deadline && !established {
         let syn = encode_syn_packet(conn_id, cookie.as_ref());
-        if sock.send_to(&syn, peer_addr).await.is_err() {
+        if sock.send_to(&syn, latched_peer).await.is_err() {
             let _ = sock.send(&syn).await;
+        }
+        // Probe immediate port-stride neighbors (`+1, -1, +2`) from the exact same punched socket
+        // until a live `prflx` responder port latches!
+        if allow_stride_probes && !prflx_latched && cookie.is_none() {
+            let punch_probe = build_hole_punch_probe(conn_id);
+            for delta in [1i32, -1i32, 2i32] {
+                let cand_port = i32::from(peer_addr.port()) + delta;
+                if (1024..=65535).contains(&cand_port) {
+                    let neighbor = SocketAddr::new(peer_addr.ip(), cand_port as u16);
+                    let _ = sock.send_to(&punch_probe, neighbor).await;
+                    let _ = sock.send_to(&syn, neighbor).await;
+                }
+            }
         }
         let step_wait = Duration::from_millis(if cookie.is_some() { 55 } else { 45 })
             .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
@@ -950,7 +1004,22 @@ pub async fn connect_udp_reliable_stream(
                 }
                 _ => break,
             };
-            if src.ip() != peer_addr.ip() || n < FIN_WIRE_LEN || buf[0..2] != KRP_UDP_MAGIC {
+            if src.ip() != peer_addr.ip() || src.port() == 0 {
+                continue;
+            }
+            let is_krp_magic = n >= FIN_WIRE_LEN && buf[0..2] == KRP_UDP_MAGIC;
+            if !is_krp_magic || buf[2] == UDP_PKT_HOLE_PUNCH {
+                // Peer-reflexive (`prflx`) port discovery: incoming Host hole-punch probe reveals
+                // the Host NAT's true external source port; latch and fire `SYN` directly to it!
+                if !prflx_latched || latched_peer != src {
+                    if latched_peer != src {
+                        cookie = None;
+                    }
+                    latched_peer = src;
+                    prflx_latched = true;
+                    let syn_now = encode_syn_packet(conn_id, cookie.as_ref());
+                    let _ = sock.send_to(&syn_now, latched_peer).await;
+                }
                 continue;
             }
             if buf[2] == UDP_PKT_STREAM_SYN_ACK && n >= SYN_WIRE_LEN && buf[3] == DIR_H2C {
@@ -958,16 +1027,22 @@ pub async fn connect_udp_reliable_stream(
                 if got_cid != conn_id {
                     continue;
                 }
+                latched_peer = src;
+                prflx_latched = true;
                 if buf[12] == 1 {
                     let mut c = [0u8; 12];
                     c.copy_from_slice(&buf[16..28]);
                     cookie = Some(c);
-                    break; // Immediately send cookie-bearing SYN in 0ms!
+                    break; // Immediately send cookie-bearing SYN to `latched_peer` in 0ms!
                 } else if buf[12] == 2 {
+                    let ack0 = encode_ack_packet(DIR_C2H, conn_id, 0, 0, 0);
+                    let _ = sock.send_to(&ack0, latched_peer).await;
                     established = true;
                     break;
                 }
             } else if buf[2] == UDP_PKT_STREAM_DATA {
+                latched_peer = src;
+                prflx_latched = true;
                 pre_established_pkts.push(buf[..n].to_vec());
                 established = true;
                 break;
@@ -982,42 +1057,69 @@ pub async fn connect_udp_reliable_stream(
         ));
     }
 
+    // Lock the unconnected punch socket onto the verified `prflx` `latched_peer` 4-tuple now that
+    // the SYN/SYN-ACK handshake succeeded so `SharedClientUdpTransport` (`send` / `try_send`)
+    // operates seamlessly across KRP-UDP fast video/audio/input lanes.
+    let is_connected_sock = sock.connect(latched_peer).await.is_ok();
+
     let io = Arc::new(Mutex::new(StreamIoShared::new()));
     let wake = Arc::new(Notify::new());
-    let peer_state = Arc::new(Mutex::new(peer_addr));
+    let peer_state = Arc::new(Mutex::new(latched_peer));
     let (seg_tx, seg_rx) = mpsc::unbounded_channel();
     let (fast_tx, fast_rx) = mpsc::unbounded_channel();
 
     for early in pre_established_pkts {
         if let Some(ev) = parse_inbound_seg_event(&early, DIR_H2C, conn_id) {
-            let _ = seg_tx.send((peer_addr, ev));
+            let _ = seg_tx.send((latched_peer, ev));
         }
     }
 
     let rx_sock = Arc::clone(&sock);
     let io_for_rx = Arc::clone(&io);
+    let expected_peer_ip = latched_peer.ip();
     tokio::spawn(async move {
         let mut rbuf = vec![0u8; 2048];
         loop {
             if io_for_rx.lock().ok().is_some_and(|g| g.closed) {
                 break;
             }
-            let Ok(Ok((mut n, mut src))) =
-                tokio::time::timeout(Duration::from_millis(500), rx_sock.recv_from(&mut rbuf)).await
-            else {
-                continue;
+            let (mut n, mut src) = if is_connected_sock {
+                let Ok(Ok(len)) =
+                    tokio::time::timeout(Duration::from_millis(500), rx_sock.recv(&mut rbuf)).await
+                else {
+                    continue;
+                };
+                (len, latched_peer)
+            } else {
+                let Ok(Ok(pair)) =
+                    tokio::time::timeout(Duration::from_millis(500), rx_sock.recv_from(&mut rbuf))
+                        .await
+                else {
+                    continue;
+                };
+                pair
             };
             for batch_i in 0..32usize {
                 if batch_i > 0 {
-                    match rx_sock.try_recv_from(&mut rbuf) {
-                        Ok((next_n, next_src)) => {
-                            n = next_n;
-                            src = next_src;
+                    if is_connected_sock {
+                        match rx_sock.try_recv(&mut rbuf) {
+                            Ok(next_n) => {
+                                n = next_n;
+                                src = latched_peer;
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
+                    } else {
+                        match rx_sock.try_recv_from(&mut rbuf) {
+                            Ok((next_n, next_src)) => {
+                                n = next_n;
+                                src = next_src;
+                            }
+                            Err(_) => break,
+                        }
                     }
                 }
-                if src.ip() != peer_addr.ip() || n < 16 || rbuf[0..2] != KRP_UDP_MAGIC {
+                if src.ip() != expected_peer_ip || n < 16 || rbuf[0..2] != KRP_UDP_MAGIC {
                     continue;
                 }
                 let kind = rbuf[2];
@@ -1035,9 +1137,10 @@ pub async fn connect_udp_reliable_stream(
     spawn_stream_driver(
         conn_id,
         DIR_C2H,
-        true,
+        is_connected_sock,
         Arc::clone(&sock),
         peer_state,
+        None,
         Arc::clone(&io),
         Arc::clone(&wake),
         seg_rx,
@@ -1046,14 +1149,14 @@ pub async fn connect_udp_reliable_stream(
 
     let shared_udp = Arc::new(SharedClientUdpTransport {
         socket: sock,
-        peer_addr,
+        peer_addr: latched_peer,
         fast_rx: Mutex::new(Some(fast_rx)),
     });
 
     Ok(UdpReliableStream {
         io,
         driver_wake: wake,
-        peer_addr,
+        peer_addr: latched_peer,
         shared_client_udp: Some(shared_udp),
     })
 }
@@ -1155,5 +1258,121 @@ mod tests {
         drop(c_stream);
         drop(h_stream);
         rx_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unconnected_punched_socket_latches_prflx_port_stride_and_hole_punch_probe() {
+        // Part A: Neighbor `+1` port-stride discovery (`P_actual = P_expected + 1`, silent `P_expected`)
+        let (_silent_expected_sock, expected_addr, host_sock, actual_addr) = loop {
+            let s_exp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let a_exp = s_exp.local_addr().unwrap();
+            if a_exp.port() >= 65530 {
+                continue;
+            }
+            let cand_actual = SocketAddr::new(a_exp.ip(), a_exp.port() + 1);
+            if let Ok(s_act) = std::net::UdpSocket::bind(cand_actual) {
+                s_act.set_nonblocking(true).unwrap();
+                let tok_act = Arc::new(UdpSocket::from_std(s_act).unwrap());
+                break (s_exp, a_exp, tok_act, cand_actual);
+            }
+        };
+
+        let (acceptor, mut accept_rx) = HostUdpStreamAcceptor::new();
+        let acc_c = Arc::clone(&acceptor);
+        let h_sock_c = Arc::clone(&host_sock);
+        let rx_task_a = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = h_sock_c.recv_from(&mut buf).await {
+                acc_c.handle_datagram(&buf[..n], peer, &h_sock_c);
+            }
+        });
+
+        let client_punch_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_local_port_a = client_punch_a.local_addr().unwrap().port();
+        stash_punched_client_socket(expected_addr, Arc::clone(&client_punch_a));
+
+        let mut c_stream_a = connect_udp_reliable_stream(expected_addr, Duration::from_secs(2))
+            .await
+            .expect("unconnected punched socket must discover P_expected + 1 stride port");
+        assert_eq!(c_stream_a.peer_addr, actual_addr);
+        assert_eq!(
+            c_stream_a.shared_client_udp().unwrap().peer_addr,
+            actual_addr
+        );
+        let (mut h_stream_a, accepted_peer_a) = accept_rx.recv().await.expect("accept stride stream");
+        assert_eq!(accepted_peer_a.port(), client_local_port_a);
+
+        c_stream_a.write_all(b"stride-c2h-ok").await.unwrap();
+        let mut got_a = [0u8; 13];
+        h_stream_a.read_exact(&mut got_a).await.unwrap();
+        assert_eq!(&got_a, b"stride-c2h-ok");
+        h_stream_a.write_all(b"stride-h2c-ok").await.unwrap();
+        h_stream_a.shutdown().await.unwrap();
+        let mut reply_a = Vec::new();
+        c_stream_a.read_to_end(&mut reply_a).await.unwrap();
+        assert_eq!(reply_a, b"stride-h2c-ok");
+        drop(c_stream_a);
+        drop(h_stream_a);
+        rx_task_a.abort();
+
+        // Part B: Arbitrary port jump (`|P_actual - P_expected| > 10`) learned via incoming `0x15` `UDP_PKT_HOLE_PUNCH` `prflx`!
+        let silent_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let expected_b = silent_b.local_addr().unwrap();
+        let mut spacers = Vec::new();
+        let host_sock_b = loop {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let p = s.local_addr().unwrap().port();
+            if (i32::from(p) - i32::from(expected_b.port())).abs() > 10 {
+                s.set_nonblocking(true).unwrap();
+                break Arc::new(UdpSocket::from_std(s).unwrap());
+            }
+            spacers.push(s);
+        };
+        drop(spacers);
+        let actual_b = host_sock_b.local_addr().unwrap();
+
+        let (acceptor_b, mut accept_rx_b) = HostUdpStreamAcceptor::new();
+        let acc_b = Arc::clone(&acceptor_b);
+        let h_sock_b = Arc::clone(&host_sock_b);
+        let rx_task_b = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = h_sock_b.recv_from(&mut buf).await {
+                acc_b.handle_datagram(&buf[..n], peer, &h_sock_b);
+            }
+        });
+
+        let client_punch_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_addr_b = client_punch_b.local_addr().unwrap();
+        stash_punched_client_socket(expected_b, Arc::clone(&client_punch_b));
+
+        // Simulate Host sending `UDP_PKT_HOLE_PUNCH` (`0x15`) from `actual_b` to `client_addr_b`
+        let h_punch_sender = Arc::clone(&host_sock_b);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let pkt = build_hole_punch_probe(0xCAFE_BABE_1234_5678);
+            let _ = h_punch_sender.send_to(&pkt, client_addr_b).await;
+        });
+
+        let mut c_stream_b = connect_udp_reliable_stream(expected_b, Duration::from_secs(2))
+            .await
+            .expect("client must learn prflx port from incoming 0x15 hole-punch packet");
+        assert_eq!(c_stream_b.peer_addr, actual_b);
+        let (mut h_stream_b, accepted_peer_b) = accept_rx_b.recv().await.expect("accept prflx stream");
+        assert_eq!(accepted_peer_b, client_addr_b);
+
+        c_stream_b.write_all(b"prflx-ping").await.unwrap();
+        let mut got_b = [0u8; 10];
+        h_stream_b.read_exact(&mut got_b).await.unwrap();
+        assert_eq!(&got_b, b"prflx-ping");
+        h_stream_b.write_all(b"prflx-pong").await.unwrap();
+        h_stream_b.shutdown().await.unwrap();
+        let mut reply_b = Vec::new();
+        c_stream_b.read_to_end(&mut reply_b).await.unwrap();
+        assert_eq!(reply_b, b"prflx-pong");
+
+        drop(silent_b);
+        drop(c_stream_b);
+        drop(h_stream_b);
+        rx_task_b.abort();
     }
 }

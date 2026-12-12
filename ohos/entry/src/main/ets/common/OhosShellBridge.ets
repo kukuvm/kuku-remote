@@ -416,6 +416,55 @@ export class OhosShellBridge {
     } catch (_) {}
   }
 
+  /**
+   * Coordinates native HarmonyOS `window.Orientation` for phone/tablet controllers:
+   * - `auto`: `AUTO_ROTATION_RESTRICTED` (`0°` / `+90°` / `-90°` obeying Control Center Auto-Rotate)
+   * - `auto_landscape` / `manual_landscape`: `USER_ROTATION_LANDSCAPE` (temporarily enters landscape
+   *   and automatically yields back to Control Center Auto-Rotate across `0°` / `+90°` / `-90°`
+   *   upon physical device rotation; falls back to `AUTO_ROTATION_LANDSCAPE`)
+   * - `manual_portrait`: `USER_ROTATION_PORTRAIT` (temporarily snaps to portrait and yields back to
+   *   Control Center Auto-Rotate across `0°` / `+90°` / `-90°` upon physical rotation)
+   * - `landscape`: `AUTO_ROTATION_LANDSCAPE` (`+90°` and `-90°` sensor landscape)
+   * - `portrait`: `PORTRAIT`
+   */
+  setScreenOrientation(orientation: string): void {
+    const win = this.mainWin;
+    if (!win || detectHarmonyDeviceType() === '2in1') {
+      return;
+    }
+    const norm = (orientation ?? 'auto').trim().toLowerCase();
+    try {
+      let target: window.Orientation = window.Orientation.AUTO_ROTATION_RESTRICTED;
+      let fallbackTarget: window.Orientation = window.Orientation.AUTO_ROTATION_RESTRICTED;
+      if (norm === 'auto_landscape' || norm === 'manual_landscape') {
+        target = window.Orientation.USER_ROTATION_LANDSCAPE;
+        fallbackTarget = window.Orientation.AUTO_ROTATION_LANDSCAPE;
+      } else if (norm === 'manual_portrait') {
+        target = window.Orientation.USER_ROTATION_PORTRAIT;
+        fallbackTarget = window.Orientation.AUTO_ROTATION_RESTRICTED;
+      } else if (norm === 'landscape') {
+        target = window.Orientation.AUTO_ROTATION_LANDSCAPE;
+        fallbackTarget = window.Orientation.LANDSCAPE;
+      } else if (norm === 'portrait') {
+        target = window.Orientation.PORTRAIT;
+        fallbackTarget = window.Orientation.PORTRAIT;
+      }
+      void win
+        .setPreferredOrientation(target)
+        .then(() => {
+          this.refreshSafeAreaInsets();
+        })
+        .catch(() => {
+          void win
+            .setPreferredOrientation(fallbackTarget)
+            .then(() => {
+              this.refreshSafeAreaInsets();
+            })
+            .catch(() => {});
+        });
+    } catch (_) {}
+  }
+
   setKeepScreenOn(enabled: boolean): void {
     this.desiredKeepScreenOn = enabled;
     if (this.inForeground || !enabled) {

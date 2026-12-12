@@ -158,6 +158,18 @@ struct GUITHREADINFO {
     rc_caret: RECT,
 }
 
+pub(crate) fn query_gui_thread_active_and_focus_hwnds(tid: u32) -> (*mut c_void, *mut c_void) {
+    unsafe {
+        let mut gti: GUITHREADINFO = zeroed();
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(tid, &mut gti) != 0 {
+            (gti.hwnd_active, gti.hwnd_focus)
+        } else {
+            (ptr::null_mut(), ptr::null_mut())
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct WinLuid {
@@ -4736,11 +4748,13 @@ pub fn set_monitor_display_resolution(
     width: u32,
     height: u32,
     hi_dpi: Option<bool>,
+    permanent: bool,
 ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
     const ENUM_REGISTRY_MODE: u32 = 0xFFFF_FFFE;
+    const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
 
     if monitor.id == super::ALL_MONITORS_TARGET_ID {
         return Err(
@@ -4752,6 +4766,7 @@ pub fn set_monitor_display_resolution(
         .ok_or_else(|| "找不到指定的 Windows 显示器句柄".to_owned())?;
     let saved_lock =
         WIN_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let persist_os = permanent && !monitor.is_virtual;
 
     if (width == 0 || height == 0) && hi_dpi.is_none() {
         restore_windows_monitor_dpi_scale(&dev_key);
@@ -4762,7 +4777,42 @@ pub fn set_monitor_display_resolution(
         });
         unsafe {
             if let Some(saved) = saved_opt {
-                restore_single_saved_display_mode(&saved);
+                if persist_os {
+                    let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                        dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                        dmPelsWidth: saved.width,
+                        dmPelsHeight: saved.height,
+                        dmDisplayFrequency: saved.frequency,
+                        dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                            DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+                        ),
+                        ..Default::default()
+                    };
+                    if ChangeDisplaySettingsExW(
+                        saved.device_w.as_ptr(),
+                        &dm,
+                        ptr::null_mut(),
+                        CDS_UPDATEREGISTRY,
+                        ptr::null_mut(),
+                    ) != 0
+                    {
+                        dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                            DM_PELSWIDTH | DM_PELSHEIGHT,
+                        );
+                        if ChangeDisplaySettingsExW(
+                            saved.device_w.as_ptr(),
+                            &dm,
+                            ptr::null_mut(),
+                            CDS_UPDATEREGISTRY,
+                            ptr::null_mut(),
+                        ) != 0
+                        {
+                            restore_single_saved_display_mode(&saved);
+                        }
+                    }
+                } else {
+                    restore_single_saved_display_mode(&saved);
+                }
                 reset_win_capture_caches();
                 let hi_now = query_windows_monitor_dpi_scale(&dev_key)
                     .is_some_and(|d| d.cur_percent > 100);
@@ -4812,13 +4862,23 @@ pub fn set_monitor_display_resolution(
     if ((width == 0 || height == 0) || (width == cur_pels.0 && height == cur_pels.1))
         && let Some(explicit_hi) = hi_dpi
     {
+        if persist_os
+            && let Some(lk) = WIN_SAVED_DPI_SCALES.get()
+            && let Ok(mut g) = lk.lock()
+        {
+            g.remove(&dev_key);
+        }
         let hi_now = apply_windows_monitor_hidpi_scale(
             &dev_key,
             cur_pels.0,
             cur_pels.1,
             explicit_hi,
-            !monitor.is_virtual,
+            !monitor.is_virtual && !persist_os,
         );
+        if persist_os && let Ok(mut guard) = saved_lock.lock() {
+            guard.remove(&dev_key);
+            sync_display_override_crash_marker(&guard);
+        }
         reset_win_capture_caches();
         return Ok(kuku_proto::AppliedDisplayResolution {
             logical: cur_pels,
@@ -4827,9 +4887,11 @@ pub fn set_monitor_display_resolution(
         });
     }
 
-    // Save current native/registry baseline mode before first temporary resolution change
+    // Save current native/registry baseline mode before first temporary resolution change (`!persist_os`)
     let mut newly_saved = false;
-    if let Ok(mut guard) = saved_lock.lock()
+    if !persist_os
+        && !monitor.is_virtual
+        && let Ok(mut guard) = saved_lock.lock()
         && !guard.contains_key(&dev_key)
     {
         unsafe {
@@ -4939,14 +5001,15 @@ pub fn set_monitor_display_resolution(
             ..Default::default()
         };
 
-        // CRITICAL: `dwflags = 0` applies a dynamic session-only mode WITHOUT writing to the
-        // Windows Registry (`CDS_UPDATEREGISTRY` is NEVER set here!), so power loss, BSOD, or
-        // hard termination never permanently alters the user's display resolution.
+        // Temporary changes use `dwflags = 0` (session-only, never touching Windows Registry);
+        // explicit permanent changes (`persist_os == true`) use `CDS_UPDATEREGISTRY` (with `0`
+        // fallback) and clear `WIN_SAVED_MODES` so disconnecting will NOT revert the resolution.
+        let primary_flags = if persist_os { CDS_UPDATEREGISTRY } else { 0 };
         let mut rc = ChangeDisplaySettingsExW(
             sz_dev.as_ptr(),
             &target_dm,
             ptr::null_mut(),
-            0,
+            primary_flags,
             ptr::null_mut(),
         );
         if rc != 0 && best_hz >= 50 {
@@ -4957,9 +5020,32 @@ pub fn set_monitor_display_resolution(
                 sz_dev.as_ptr(),
                 &target_dm,
                 ptr::null_mut(),
+                primary_flags,
+                ptr::null_mut(),
+            );
+        }
+        if rc != 0 && persist_os {
+            // Fallback to live mode switch if Registry write is restricted in the current session
+            target_dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(fields);
+            rc = ChangeDisplaySettingsExW(
+                sz_dev.as_ptr(),
+                &target_dm,
+                ptr::null_mut(),
                 0,
                 ptr::null_mut(),
             );
+            if rc != 0 && best_hz >= 50 {
+                target_dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                    DM_PELSWIDTH | DM_PELSHEIGHT,
+                );
+                rc = ChangeDisplaySettingsExW(
+                    sz_dev.as_ptr(),
+                    &target_dm,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                );
+            }
         }
         if rc != 0 {
             if newly_saved && let Ok(mut guard) = saved_lock.lock() {
@@ -4971,13 +5057,24 @@ pub fn set_monitor_display_resolution(
             ));
         }
     }
+    if persist_os {
+        if let Ok(mut guard) = saved_lock.lock() {
+            guard.remove(&dev_key);
+            sync_display_override_crash_marker(&guard);
+        }
+        if let Some(lk) = WIN_SAVED_DPI_SCALES.get()
+            && let Ok(mut g) = lk.lock()
+        {
+            g.remove(&dev_key);
+        }
+    }
     let hi_now = if let Some(explicit_hi) = hi_dpi {
         apply_windows_monitor_hidpi_scale(
             &dev_key,
             chosen_w,
             chosen_h,
             explicit_hi,
-            !monitor.is_virtual,
+            !monitor.is_virtual && !persist_os,
         )
     } else {
         query_windows_monitor_dpi_scale(&dev_key).is_some_and(|d| d.cur_percent > 100)
@@ -6882,6 +6979,7 @@ impl WinThreadLocalCaptureEngine {
             self.dxgi.last_init_fail = None;
             self.dxgi.last_frame_ms = win_monotonic_ms();
             self.dxgi.last_stall_probe_ms = 0;
+            self.gdi.has_hash = false;
         }
         let Some(ref mut dup) = self.dxgi.duplicator else {
             return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
@@ -6893,6 +6991,7 @@ impl WinThreadLocalCaptureEngine {
                 if matches!(outcome, DxgiCaptureOutcome::Frame(..)) {
                     self.dxgi.last_frame_ms = win_monotonic_ms();
                     self.dxgi.silent_stall_streak = 0;
+                    self.gdi.has_hash = false;
                 }
                 let blocked = had_emitted && matches!(outcome, DxgiCaptureOutcome::Unchanged);
                 (outcome, DxgiLossReason::None, tenths, blocked)
@@ -7019,17 +7118,27 @@ impl WinThreadLocalCaptureEngine {
             if self.dxgi.duplicator.is_none() {
                 LAST_CAPTURE_EMBEDDED_CURSOR.store(false, Ordering::Release);
             }
-            if want_cursor {
-                draw_cursor_on_hdc(self.gdi.mem_dc, monitor.origin_x, monitor.origin_y, w, h);
-            }
             let total = (w as usize) * (h as usize) * 4;
-            let src = std::slice::from_raw_parts(self.gdi.bits as *const u8, total);
-            let hash = super::fast_hash_frame_u64(src);
-            if !force_emit && self.gdi.has_hash && self.gdi.last_hash == hash {
-                return None;
+            let hash = {
+                let raw_bgra = std::slice::from_raw_parts(self.gdi.bits as *const u8, total);
+                super::fast_hash_frame_u64(raw_bgra)
+            };
+            if !force_emit {
+                if !self.gdi.has_hash {
+                    self.gdi.last_hash = hash;
+                    self.gdi.has_hash = true;
+                    return None;
+                }
+                if self.gdi.last_hash == hash {
+                    return None;
+                }
             }
             self.gdi.last_hash = hash;
             self.gdi.has_hash = true;
+            if want_cursor {
+                draw_cursor_on_hdc(self.gdi.mem_dc, monitor.origin_x, monitor.origin_y, w, h);
+            }
+            let src = std::slice::from_raw_parts(self.gdi.bits as *const u8, total);
             let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
             let max_h = compute_win_capture_max_h(w as u32, h as u32, raw_max_h);
             let (out_w, out_h, rgba) = if let Some(scaled) = read_d3d11_mapped_to_rgba(
@@ -8549,9 +8658,9 @@ fn is_secure_desktop_active_cached() -> bool {
     is_secure_desktop_active()
 }
 
-fn send_inputs(inputs: &[INPUT]) {
-    if inputs.is_empty() {
-        return;
+fn send_inputs(inputs: &[INPUT]) -> bool {
+    if inputs.is_empty() || cfg!(test) {
+        return true;
     }
     unsafe {
         let sent = SendInput(
@@ -8561,12 +8670,13 @@ fn send_inputs(inputs: &[INPUT]) {
         );
         if sent == 0 && IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
             let _ = sync_calling_thread_to_input_desktop();
-            let _ = SendInput(
+            return SendInput(
                 inputs.len() as u32,
                 inputs.as_ptr(),
                 size_of::<INPUT>() as i32,
-            );
+            ) > 0;
         }
+        sent > 0
     }
 }
 
@@ -8582,7 +8692,7 @@ pub fn dispatch_input(
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
         if is_secure_desktop_active_cached() {
             if !WIN_INPUT_WAS_SECURE_DESKTOP.swap(true, Ordering::SeqCst) {
-                release_all_modifiers_with_state(None);
+                let _ = release_all_modifiers_with_state(None);
             }
             state.last_buttons = 0;
             state.held_modifier_mask = 0;
@@ -8592,11 +8702,12 @@ pub fn dispatch_input(
             return Ok(());
         } else if WIN_INPUT_WAS_SECURE_DESKTOP.swap(false, Ordering::SeqCst) {
             reset_win_capture_caches();
-            release_all_modifiers_with_state(None);
+            let _ = release_all_modifiers_with_state(None);
             state.last_buttons = 0;
             state.held_modifier_mask = 0;
         }
     }
+    let mut send_blocked = false;
     match packet {
         KrpInputPacket::PointerMouse {
             relative,
@@ -8797,7 +8908,9 @@ pub fn dispatch_input(
                     },
                 });
             }
-            send_inputs(&batch);
+            if !send_inputs(&batch) {
+                send_blocked = true;
+            }
         }
         KrpInputPacket::Multitouch { normalized, slots } => {
             if let Some(synthetic) =
@@ -8844,7 +8957,9 @@ pub fn dispatch_input(
                     },
                 });
             }
-            send_inputs(&batch);
+            if !send_inputs(&batch) {
+                send_blocked = true;
+            }
         }
         KrpInputPacket::TrackpadGesture {
             kind,
@@ -8893,7 +9008,9 @@ pub fn dispatch_input(
                             if need_ctrl {
                                 batch.push(make_vk_input(0xA2, 0xE0, false));
                             }
-                            send_inputs(&batch);
+                            if !send_inputs(&batch) {
+                                send_blocked = true;
+                            }
                         }
                     }
                     if matches!(
@@ -8905,33 +9022,43 @@ pub fn dispatch_input(
                 }
                 TrackpadGestureKind::Rotate => {}
                 TrackpadGestureKind::SmartMagnify => {
-                    send_vk_chord(&[0x11, 0x30]); // Ctrl+0 (Reset / Smart Zoom)
+                    if !send_vk_chord(&[0x11, 0x30]) {
+                        send_blocked = true;
+                    }
                 }
                 TrackpadGestureKind::SwipeNav => {
-                    if *value < -0.05 {
-                        send_vk_tap(0xA6); // VK_BROWSER_BACK
-                    } else if *value > 0.05 {
-                        send_vk_tap(0xA7); // VK_BROWSER_FORWARD
+                    if (*value < -0.05 && !send_vk_tap(0xA6))
+                        || (*value > 0.05 && !send_vk_tap(0xA7))
+                    {
+                        send_blocked = true;
                     }
                 }
                 TrackpadGestureKind::MissionControl | TrackpadGestureKind::AppExpose => {
-                    send_vk_chord(&[0x5B, 0x09]); // Win+Tab (Task View)
+                    if !send_vk_chord(&[0x5B, 0x09]) {
+                        send_blocked = true;
+                    }
                 }
                 TrackpadGestureKind::SwitchSpace => {
-                    if *value < -0.05 {
-                        send_vk_chord(&[0x11, 0x5B, 0x25]); // Ctrl+Win+Left
-                    } else if *value > 0.05 {
-                        send_vk_chord(&[0x11, 0x5B, 0x27]); // Ctrl+Win+Right
+                    if (*value < -0.05 && !send_vk_chord(&[0x11, 0x5B, 0x25]))
+                        || (*value > 0.05 && !send_vk_chord(&[0x11, 0x5B, 0x27]))
+                    {
+                        send_blocked = true;
                     }
                 }
                 TrackpadGestureKind::Launchpad => {
-                    send_vk_tap(0x5B); // Windows Start
+                    if !send_vk_tap(0x5B) {
+                        send_blocked = true;
+                    }
                 }
                 TrackpadGestureKind::ShowDesktop => {
-                    send_vk_chord(&[0x5B, 0x44]); // Win+D
+                    if !send_vk_chord(&[0x5B, 0x44]) {
+                        send_blocked = true;
+                    }
                 }
                 TrackpadGestureKind::LookupQuickLook => {
-                    send_vk_tap(0x20); // Space (QuickLook / preview conventions)
+                    if !send_vk_tap(0x20) {
+                        send_blocked = true;
+                    }
                 }
             }
         }
@@ -8978,8 +9105,8 @@ pub fn dispatch_input(
                     &mut state.pending_caps_sync,
                     &mut batch,
                 );
-                if !batch.is_empty() {
-                    send_inputs(&batch);
+                if !batch.is_empty() && !send_inputs(&batch) {
+                    send_blocked = true;
                 }
             } else if *usb_hid_usage == 0x53
                 && (*lock_flags & kuku_proto::HID_LOCK_FLAG_NUM_SYNC) != 0
@@ -8994,8 +9121,8 @@ pub fn dispatch_input(
                     &mut state.pending_num_sync,
                     &mut batch,
                 );
-                if !batch.is_empty() {
-                    send_inputs(&batch);
+                if !batch.is_empty() && !send_inputs(&batch) {
+                    send_blocked = true;
                 }
             } else if (0xE0..=0xE7).contains(usb_hid_usage) {
                 let bit = 1u8 << (*usb_hid_usage - 0xE0);
@@ -9004,8 +9131,10 @@ pub fn dispatch_input(
                 } else {
                     state.held_modifier_mask &= !bit;
                 }
-                if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
-                    send_inputs(&[make_vk_input(vk, *usb_hid_usage, *pressed)]);
+                if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage)
+                    && !send_inputs(&[make_vk_input(vk, *usb_hid_usage, *pressed)])
+                {
+                    send_blocked = true;
                 }
             } else if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
                 let mut batch: Vec<INPUT> = Vec::with_capacity(8);
@@ -9037,7 +9166,7 @@ pub fn dispatch_input(
                         );
                     }
                 }
-                if *pressed && *modifiers != 0 {
+                let ok = if *pressed && *modifiers != 0 {
                     const MOD_TABLE: [(u8, u8, u16, u16); 8] = [
                         (0x01, 0x01 | 0x10, 0xA2, 0xE0), // LCtrl
                         (0x02, 0x02 | 0x20, 0xA0, 0xE1), // LShift
@@ -9063,12 +9192,15 @@ pub fn dispatch_input(
                     for &(mod_vk, mod_hid) in transient.iter().rev() {
                         batch.push(make_vk_input(mod_vk, mod_hid, false));
                     }
-                    send_inputs(&batch);
+                    send_inputs(&batch)
                 } else if !batch.is_empty() {
                     batch.push(make_vk_input(vk, *usb_hid_usage, *pressed));
-                    send_inputs(&batch);
+                    send_inputs(&batch)
                 } else {
-                    send_inputs(&[make_vk_input(vk, *usb_hid_usage, *pressed)]);
+                    send_inputs(&[make_vk_input(vk, *usb_hid_usage, *pressed)])
+                };
+                if !ok {
+                    send_blocked = true;
                 }
             }
         }
@@ -9117,40 +9249,51 @@ pub fn dispatch_input(
                     }
                 }
             }
-            if !mod_release.is_empty() {
-                send_inputs(&mod_release);
-            }
+            let mut local_uipi_blocked =
+                !mod_release.is_empty() && !send_inputs(&mod_release);
 
-            // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK
-            //    and check if the target window (`mstsc.exe`, `conhost`, `WindowsTerminal`) requires pacing.
-            let (focus_hwnd, is_paced_wnd) = inspect_foreground_for_text_commit();
-            let _ime_guard = if has_ctrl_vk {
-                ScopedWinImeSuspend::try_suspend(focus_hwnd)
-            } else {
-                None
-            };
+            if !local_uipi_blocked {
+                // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK
+                //    and check if the target window (`mstsc.exe`, `conhost`, `WindowsTerminal`) requires pacing.
+                let (focus_hwnd, is_paced_wnd) = inspect_foreground_for_text_commit();
+                let _ime_guard = if has_ctrl_vk {
+                    ScopedWinImeSuspend::try_suspend(focus_hwnd)
+                } else {
+                    None
+                };
 
-            // 3. Chunked & paced `SendInput` (`<= 16` UTF-16 units / `<= 32` `INPUT`s per call, `3ms` sleep
-            //    when `total_u16 > 20` or targeting nested RDP `TscShellContainerClass` / Console hosts).
-            let pace = total_u16 > 20 || is_paced_wnd;
-            for (idx, chunk) in chunks.iter().enumerate() {
-                if idx > 0 && pace {
-                    std::thread::sleep(std::time::Duration::from_millis(3));
-                }
-                send_inputs(chunk);
-            }
-
-            // 4. Restore intentionally held modifiers in `state.held_modifier_mask`, if any.
-            if saved_mask != 0 {
-                let mut mod_restore = Vec::new();
-                for &(bit, vk, hid) in &HELD_MOD_VKS {
-                    if (saved_mask & bit) != 0 {
-                        mod_restore.push(make_vk_input(vk, hid, true));
+                // 3. Chunked & paced `SendInput` (`<= 16` UTF-16 units / `<= 32` `INPUT`s per call, `3ms` sleep
+                //    when `total_u16 > 20` or targeting nested RDP `TscShellContainerClass` / Console hosts).
+                let pace = total_u16 > 20 || is_paced_wnd;
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    if idx > 0 && pace {
+                        std::thread::sleep(std::time::Duration::from_millis(3));
+                    }
+                    if !send_inputs(chunk) {
+                        if idx == 0 {
+                            local_uipi_blocked = true;
+                        } else {
+                            WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Relaxed);
+                        }
+                        break;
                     }
                 }
-                if !mod_restore.is_empty() {
-                    send_inputs(&mod_restore);
+
+                // 4. Restore intentionally held modifiers in `state.held_modifier_mask`, if any.
+                if !local_uipi_blocked && saved_mask != 0 {
+                    let mut mod_restore = Vec::new();
+                    for &(bit, vk, hid) in &HELD_MOD_VKS {
+                        if (saved_mask & bit) != 0 {
+                            mod_restore.push(make_vk_input(vk, hid, true));
+                        }
+                    }
+                    if !mod_restore.is_empty() {
+                        let _ = send_inputs(&mod_restore);
+                    }
                 }
+            }
+            if local_uipi_blocked {
+                send_blocked = true;
             }
         }
         KrpInputPacket::NavAction(NavActionCode::LockScreen) => {
@@ -9159,17 +9302,23 @@ pub fn dispatch_input(
             }
         }
         KrpInputPacket::NavAction(NavActionCode::Back) => {
-            send_vk_tap(0x1B); // VK_ESCAPE
+            send_blocked |= !send_vk_tap(0x1B);
         }
         KrpInputPacket::ReleaseAll => {
-            release_all_modifiers_with_state(Some(state));
+            send_blocked |= !release_all_modifiers_with_state(Some(state));
         }
         _ => {}
+    }
+    if send_blocked && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Relaxed);
+        if !crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
+            crate::win_service::nudge_ensure_uac_service_async();
+        }
     }
     Ok(())
 }
 
-fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) {
+fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bool {
     if cfg!(test) {
         if let Some(st) = state {
             st.last_buttons = 0;
@@ -9178,7 +9327,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) {
             st.fn_globe_held = false;
             st.pinch_zoom_accum = 0.0;
         }
-        return;
+        return true;
     }
     const SPECIFIC_MOD_VKS: [(u16, u16); 8] = [
         (0xA2, 0xE0), // VK_LCONTROL
@@ -9331,21 +9480,30 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) {
             },
         });
     }
-    send_inputs(&batch);
+    send_inputs(&batch)
 }
 
 /// Unconditionally releases all held Win32 keyboard modifiers (`Ctrl`, `Shift`, `Alt`, `Win`)
 /// and mouse buttons (`docs/11` §8.4).
 pub fn release_all_modifiers() {
     enter_per_monitor_dpi_v2_thread();
-    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
-        && is_secure_desktop_active_cached()
-        && let Some(mon) = list_monitors().into_iter().next()
-    {
-        let _ =
-            crate::win_service::uac_bridge_dispatch_input(&mon, &KrpInputPacket::ReleaseAll);
+    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
+        if let Some(mon) = list_monitors().into_iter().next() {
+            let _ =
+                crate::win_service::uac_bridge_dispatch_input(&mon, &KrpInputPacket::ReleaseAll);
+        }
+        let _ = release_all_modifiers_with_state(None);
+        return;
     }
-    release_all_modifiers_with_state(None);
+    if !release_all_modifiers_with_state(None) && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+    {
+        WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Relaxed);
+        if let Some(mon) = list_monitors().into_iter().next()
+            && !crate::win_service::uac_bridge_dispatch_input(&mon, &KrpInputPacket::ReleaseAll)
+        {
+            crate::win_service::nudge_ensure_uac_service_async();
+        }
+    }
 }
 
 /// Converts KRP wheel scroll deltas into Win32 `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` `mouseData`:
@@ -9606,16 +9764,16 @@ fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
     }
 }
 
-fn send_vk_tap(vk: u16) {
+fn send_vk_tap(vk: u16) -> bool {
     if cfg!(test) {
-        return;
+        return true;
     }
-    send_inputs(&[make_vk_input(vk, 0, true), make_vk_input(vk, 0, false)]);
+    send_inputs(&[make_vk_input(vk, 0, true), make_vk_input(vk, 0, false)])
 }
 
-fn send_vk_chord(vks: &[u16]) {
+fn send_vk_chord(vks: &[u16]) -> bool {
     if cfg!(test) {
-        return;
+        return true;
     }
     let mut batch = Vec::with_capacity(vks.len() * 2);
     for &vk in vks {
@@ -9624,7 +9782,7 @@ fn send_vk_chord(vks: &[u16]) {
     for &vk in vks.iter().rev() {
         batch.push(make_vk_input(vk, 0, false));
     }
-    send_inputs(&batch);
+    send_inputs(&batch)
 }
 
 static WIN_STD_CURSORS: std::sync::OnceLock<[(usize, CursorShapeKind); 25]> =
@@ -10148,7 +10306,8 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
         return res;
     }
 
-    match parsed {
+    let mut send_blocked = false;
+    let res = match parsed {
         ParsedKeyAction::SystemMacro(macro_name) => match macro_name {
             "lock_screen" => {
                 if !cfg!(test) {
@@ -10159,35 +10318,51 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                 Ok("locked Windows workstation".into())
             }
             "mission_control" | "app_expose" => {
-                send_vk_chord(&[0x5B, 0x09]); // Win+Tab (Windows Task View)
+                if !send_vk_chord(&[0x5B, 0x09]) {
+                    send_blocked = true;
+                }
                 Ok("sent Win+Tab".into())
             }
             "launchpad" => {
-                send_vk_tap(0x5B); // Windows Start
+                if !send_vk_tap(0x5B) {
+                    send_blocked = true;
+                }
                 Ok("sent Windows Start".into())
             }
             "space_left" => {
-                send_vk_chord(&[0x11, 0x5B, 0x25]); // Ctrl+Win+Left
+                if !send_vk_chord(&[0x11, 0x5B, 0x25]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+Win+Left".into())
             }
             "space_right" => {
-                send_vk_chord(&[0x11, 0x5B, 0x27]); // Ctrl+Win+Right
+                if !send_vk_chord(&[0x11, 0x5B, 0x27]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+Win+Right".into())
             }
             "input_source_switch" => {
-                send_vk_chord(&[0x5B, 0x20]); // Win+Space
+                if !send_vk_chord(&[0x5B, 0x20]) {
+                    send_blocked = true;
+                }
                 Ok("sent Win+Space".into())
             }
             "emoji_picker" => {
-                send_vk_chord(&[0x5B, 0xBE]); // Win+.
+                if !send_vk_chord(&[0x5B, 0xBE]) {
+                    send_blocked = true;
+                }
                 Ok("sent Win+.".into())
             }
             "lookup_quicklook" => {
-                send_vk_tap(0x20); // Space
+                if !send_vk_tap(0x20) {
+                    send_blocked = true;
+                }
                 Ok("sent Space".into())
             }
             "show_desktop" => {
-                send_vk_chord(&[0x5B, 0x44]); // Win+D
+                if !send_vk_chord(&[0x5B, 0x44]) {
+                    send_blocked = true;
+                }
                 Ok("sent Win+D".into())
             }
             "ctrl_alt_del" => {
@@ -10216,79 +10391,111 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                     }
                     return Ok("sent Windows Secure Attention Sequence (Ctrl+Alt+Del)".into());
                 }
-                send_vk_chord(&[0x11, 0x10, 0x1B]);
+                if !send_vk_chord(&[0x11, 0x10, 0x1B]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+Shift+Esc fallback".into())
             }
             "task_manager" => {
-                send_vk_chord(&[0x11, 0x10, 0x1B]); // Ctrl+Shift+Esc
+                if !send_vk_chord(&[0x11, 0x10, 0x1B]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+Shift+Esc (Task Manager)".into())
             }
             "start_menu" => {
-                send_vk_tap(0x5B); // LWIN
+                if !send_vk_tap(0x5B) {
+                    send_blocked = true;
+                }
                 Ok("sent Windows Start".into())
             }
             "copy" => {
-                send_vk_chord(&[0x11, 0x43]);
+                if !send_vk_chord(&[0x11, 0x43]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+C".into())
             }
             "cut" => {
-                send_vk_chord(&[0x11, 0x58]);
+                if !send_vk_chord(&[0x11, 0x58]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+X".into())
             }
             "paste" => {
-                send_vk_chord(&[0x11, 0x56]);
+                if !send_vk_chord(&[0x11, 0x56]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+V".into())
             }
             "select_all" => {
-                send_vk_chord(&[0x11, 0x41]);
+                if !send_vk_chord(&[0x11, 0x41]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+A".into())
             }
             "undo" => {
-                send_vk_chord(&[0x11, 0x5A]);
+                if !send_vk_chord(&[0x11, 0x5A]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+Z".into())
             }
             "redo" => {
-                send_vk_chord(&[0x11, 0x59]);
+                if !send_vk_chord(&[0x11, 0x59]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+Y".into())
             }
             "save" => {
-                send_vk_chord(&[0x11, 0x53]);
+                if !send_vk_chord(&[0x11, 0x53]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+S".into())
             }
             "find" => {
-                send_vk_chord(&[0x11, 0x46]);
+                if !send_vk_chord(&[0x11, 0x46]) {
+                    send_blocked = true;
+                }
                 Ok("sent Ctrl+F".into())
             }
             "close_window" => {
-                send_vk_chord(&[0x12, 0x73]); // Alt+F4
+                if !send_vk_chord(&[0x12, 0x73]) {
+                    send_blocked = true;
+                }
                 Ok("sent Alt+F4".into())
             }
             "minimize_window" => {
-                send_vk_chord(&[0x5B, 0x28]); // Win+Down
+                if !send_vk_chord(&[0x5B, 0x28]) {
+                    send_blocked = true;
+                }
                 Ok("sent Win+Down".into())
             }
             "screenshot" => {
-                send_vk_chord(&[0x5B, 0x10, 0x53]); // Win+Shift+S
+                if !send_vk_chord(&[0x5B, 0x10, 0x53]) {
+                    send_blocked = true;
+                }
                 Ok("sent Win+Shift+S".into())
             }
             "notifications" => {
-                send_vk_chord(&[0x5B, 0x4E]); // Win+N (Notification Center)
+                if !send_vk_chord(&[0x5B, 0x4E]) {
+                    send_blocked = true;
+                }
                 Ok("sent Win+N (Notification Center)".into())
             }
             "host_mute_on" => {
-                if !cfg!(test) && !set_windows_endpoint_mute(true) {
-                    send_vk_tap(0xAD);
+                if !cfg!(test) && !set_windows_endpoint_mute(true) && !send_vk_tap(0xAD) {
+                    send_blocked = true;
                 }
                 Ok("muted Windows host output".into())
             }
             "host_mute_off" => {
-                if !cfg!(test) && !set_windows_endpoint_mute(false) {
-                    send_vk_tap(0xAD);
+                if !cfg!(test) && !set_windows_endpoint_mute(false) && !send_vk_tap(0xAD) {
+                    send_blocked = true;
                 }
                 Ok("unmuted Windows host output".into())
             }
             "wake_screen" => {
-                send_vk_tap(0x10);
+                if !send_vk_tap(0x10) {
+                    send_blocked = true;
+                }
                 Ok("woke Windows display".into())
             }
             "release_all_modifiers" => {
@@ -10336,12 +10543,20 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
             for &(mod_vk, mod_hid) in active_mods.iter().rev() {
                 batch.push(make_vk_input(mod_vk, mod_hid, false));
             }
-            if !cfg!(test) {
-                send_inputs(&batch);
+            if !cfg!(test) && !send_inputs(&batch) {
+                send_blocked = true;
             }
             Ok(format!("sent {canonical}"))
         }
+    };
+    if send_blocked && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Relaxed);
+        if let Some(uac_res) = crate::win_service::uac_bridge_send_key_combo(combo) {
+            return uac_res;
+        }
+        crate::win_service::nudge_ensure_uac_service_async();
     }
+    res
 }
 
 fn open_clipboard_with_retry() -> bool {

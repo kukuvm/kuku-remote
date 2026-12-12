@@ -29,6 +29,7 @@ import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
   formatStageConnectionMode,
+  isHostDirectWanP2p,
   isHostOnLan,
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
@@ -36,6 +37,10 @@ import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
 } from "./WirelessSecondDisplayModal";
+import type {
+  DisplayResolutionRequestSpec,
+  SavedDisplayResolutionPolicy,
+} from "../utils/displayResolutionPolicy";
 
 export interface DesktopStageBarProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -99,7 +104,7 @@ export interface DesktopStageBarProps {
   onToggleCaptureSystemShortcuts?: () => void;
   trackpadGesturePassthrough?: boolean;
   onToggleTrackpadGesturePassthrough?: () => void;
-  cssRotated90: boolean;
+  cssRotated90: boolean | 0 | 90 | -90;
   onToggleRotateScreen?: () => void;
   viewport: ViewportTransform;
   onResetViewport?: () => void;
@@ -135,6 +140,10 @@ export interface DesktopStageBarProps {
   onChangeFitWindowResolution?: (enabled: boolean, restoreHostResolution?: boolean) => void;
   hiDpiOverride?: boolean;
   onChangeHiDpiOverride?: (enabled: boolean) => void;
+  savedDisplayResPolicy?: SavedDisplayResolutionPolicy | null;
+  displayModesRefreshNonce?: number;
+  onRequestDisplayResolution?: (spec: DisplayResolutionRequestSpec) => void;
+  onClearDisplayResolutionPolicy?: () => void;
   hostCursorHidden?: boolean;
   onToggleHostCursorHidden?: () => void;
   onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
@@ -335,6 +344,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onChangeFitWindowResolution,
     hiDpiOverride,
     onChangeHiDpiOverride,
+    savedDisplayResPolicy = null,
+    displayModesRefreshNonce = 0,
+    onRequestDisplayResolution,
+    onClearDisplayResolutionPolicy,
     hostCursorHidden = false,
     onToggleHostCursorHidden,
     onTrackVirtualDisplay,
@@ -471,6 +484,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     activeTarget?.id,
     activeTarget?.resolution[0],
     activeTarget?.resolution[1],
+    displayModesRefreshNonce,
   ]);
 
   const effectiveHiDpiEnabled =
@@ -497,8 +511,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     const reqW = cur[0] || activeTarget.resolution[0] || 1920;
     const reqH = cur[1] || activeTarget.resolution[1] || 1080;
     setSwitchingDisplayRes(true);
+    const keepPerm = savedDisplayResPolicy?.scope === "permanent";
     void remoteApi
-      .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, reqW, reqH, nextHiDpi)
+      .setRemoteDisplayResolution(
+        activeHost.host_id,
+        activeTarget.id,
+        reqW,
+        reqH,
+        nextHiDpi,
+        keepPerm
+      )
       .then(() => remoteApi.listRemoteDisplayModes(activeHost.host_id, activeTarget.id).catch(() => null))
       .then((fresh) => {
         if (fresh) setDisplayModesInfo(fresh);
@@ -519,6 +541,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     if (!activeHost || !activeTarget || switchingDisplayRes || !isTargetRunning) return;
     const nextEnabled = !fitWindowResolution;
     if (nextEnabled) {
+      if (onRequestDisplayResolution) {
+        setOpenMenu("none");
+        onRequestDisplayResolution({
+          kind: "fit_window",
+          width: 0,
+          height: 0,
+          hiDpi: null,
+        });
+        return;
+      }
       onResetViewport?.();
       if (stageScaleMode !== "adaptive") {
         onChangeStageScaleMode?.("adaptive");
@@ -530,6 +562,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           res: `${cur[0]}×${cur[1]}`,
         })
       );
+    } else if (
+      onRequestDisplayResolution &&
+      savedDisplayResPolicy?.scope === "on_connect" &&
+      savedDisplayResPolicy.kind === "fit_window"
+    ) {
+      const orig = displayModesInfo?.original ?? activeTarget.resolution;
+      setOpenMenu("none");
+      onRequestDisplayResolution({
+        kind: "restore",
+        width: 0,
+        height: 0,
+        hiDpi: null,
+        displayLabel: t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] }),
+      });
     } else {
       onChangeFitWindowResolution?.(false, true);
     }
@@ -538,6 +584,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const handleSelectHostDisplayRes = (rawVal: string) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
     if (rawVal === "fit_window") {
+      if (onRequestDisplayResolution) {
+        setOpenMenu("none");
+        onRequestDisplayResolution({
+          kind: "fit_window",
+          width: 0,
+          height: 0,
+          hiDpi: null,
+        });
+        return;
+      }
       onResetViewport?.();
       if (stageScaleMode !== "adaptive") {
         onChangeStageScaleMode?.("adaptive");
@@ -550,9 +606,6 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         })
       );
       return;
-    }
-    if (fitWindowResolution) {
-      onChangeFitWindowResolution?.(false);
     }
     let reqW = 0;
     let reqH = 0;
@@ -569,6 +622,31 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       rawVal === "restore"
         ? null
         : hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null);
+    if (onRequestDisplayResolution) {
+      const orig = displayModesInfo?.original ?? activeTarget.resolution;
+      setOpenMenu("none");
+      onRequestDisplayResolution(
+        rawVal === "restore"
+          ? {
+              kind: "restore",
+              width: 0,
+              height: 0,
+              hiDpi: null,
+              displayLabel: t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] }),
+            }
+          : {
+              kind: "fixed",
+              width: reqW,
+              height: reqH,
+              hiDpi: reqHiDpi,
+              displayLabel: `${reqW}×${reqH}${reqHiDpi ? " (HiDPI)" : ""}`,
+            }
+      );
+      return;
+    }
+    if (fitWindowResolution) {
+      onChangeFitWindowResolution?.(false);
+    }
     setSwitchingDisplayRes(true);
     void remoteApi
       .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, reqW, reqH, reqHiDpi)
@@ -1442,6 +1520,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           <strong>{formatCleanPeerAddr(activeHost.addr)}</strong>
                         </div>
                       )}
+                      {isHostDirectWanP2p(activeHost) && formatCleanPeerAddr(activeHost.addr) && (
+                        <div className="kr-pro-state-row">
+                          <span>{t("proHome.telemP2pAddr")}</span>
+                          <strong>{formatCleanPeerAddr(activeHost.addr)}</strong>
+                        </div>
+                      )}
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemConnTime")}</span>
                         <strong>
@@ -1462,6 +1546,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         const lanAddrText = isHostOnLan(activeHost)
                           ? formatCleanPeerAddr(activeHost.addr)
                           : "";
+                        const p2pAddrText = isHostDirectWanP2p(activeHost)
+                          ? formatCleanPeerAddr(activeHost.addr)
+                          : "";
                         const report = [
                           `${t("proHome.telemTitle")} — ${activeHost.host_name}`,
                           `${t("proHome.telemLatency")}: ${effRtt}ms (avg ${avgRtt}ms / max ${maxRtt}ms)`,
@@ -1472,6 +1559,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
                           `${t("proHome.telemConnType")}: ${connModeText}`,
                           ...(lanAddrText ? [`${t("proHome.telemLanAddr")}: ${lanAddrText}`] : []),
+                          ...(p2pAddrText ? [`${t("proHome.telemP2pAddr")}: ${p2pAddrText}`] : []),
                           `${t("proHome.telemConnTime")}: ${formatHms(nowElapsedSecs)}`,
                         ].join("\n");
                         void copyTextSafe(report);
@@ -1569,7 +1657,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   {openMenu === "scale" && (
                     <div
                       className="kr-pro-popover"
-                      style={{ right: 0, top: 34, width: 286, display: "flex", flexDirection: "column", gap: 8 }}
+                      style={{
+                        right: 0,
+                        top: 34,
+                        width: 316,
+                        maxWidth: "calc(100vw - 24px)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
                     >
                       <div className="kr-pro-cc-head">
                         <span>{t("stage.scaleSectionTitle")}</span>
@@ -2075,6 +2171,48 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             })()}
                           </select>
                         </div>
+
+                        {savedDisplayResPolicy && (
+                          <div
+                            className="kr-pro-inline-row"
+                            style={{
+                              padding: "3px 8px",
+                              borderRadius: 8,
+                              background: "rgba(59, 130, 246, 0.1)",
+                              border: "1px solid rgba(59, 130, 246, 0.25)",
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: 11,
+                                color: "var(--accent, #60a5fa)",
+                                fontWeight: 550,
+                              }}
+                            >
+                              {(() => {
+                                const resLabel =
+                                  savedDisplayResPolicy.kind === "fit_window"
+                                    ? t("stage.proHostDisplayResFitWindow")
+                                    : `${savedDisplayResPolicy.width}×${savedDisplayResPolicy.height}${
+                                        savedDisplayResPolicy.hiDpi ? " (HiDPI)" : ""
+                                      }`;
+                                return savedDisplayResPolicy.scope === "on_connect"
+                                  ? t("stage.resScopePolicyAutoPill", { res: resLabel })
+                                  : t("stage.resScopePolicyPermPill", { res: resLabel });
+                              })()}
+                            </span>
+                            {onClearDisplayResolutionPolicy && (
+                              <button
+                                type="button"
+                                className="kr-pro-mini-toggle"
+                                onClick={onClearDisplayResolutionPolicy}
+                                style={{ height: 20, padding: "0 7px", fontSize: 10.5 }}
+                              >
+                                {t("stage.resScopeClearRuleBtn")}
+                              </button>
+                            )}
+                          </div>
+                        )}
 
                         {onChangeFitWindowResolution && (
                           <div className="kr-pro-inline-row">

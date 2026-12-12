@@ -1508,6 +1508,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn lock_screen_terminal_verification_and_virtual_display_rpc_roundtrip() {
+        #[derive(Clone, Copy)]
+        struct MockDisplayState {
+            current: (u32, u32),
+            original: (u32, u32),
+            hi_dpi: bool,
+        }
         struct LockedDesktopMockBackend {
             staging: PathBuf,
             pty_mgr: crate::pty::PtySessionManager,
@@ -1515,6 +1521,7 @@ mod tests {
             trusted: crate::e2ee::TrustedControllerVault,
             locked: std::sync::atomic::AtomicBool,
             virtual_count: std::sync::atomic::AtomicU32,
+            display_state: std::sync::Mutex<MockDisplayState>,
         }
         impl RemoteHostBackend for LockedDesktopMockBackend {
             fn host_identity(&self) -> (String, String, String) {
@@ -1654,6 +1661,65 @@ mod tests {
                     .store(0, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }
+            fn list_display_modes(
+                &self,
+                _target_id: &str,
+            ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
+                let st = *self.display_state.lock().unwrap();
+                Ok(kuku_proto::DisplayModesSnapshot {
+                    current: st.current,
+                    original: st.original,
+                    modes: vec![
+                        kuku_proto::DisplayResolutionOption {
+                            width: 2560,
+                            height: 1440,
+                            is_native: st.original == (2560, 1440),
+                            has_hi_dpi: true,
+                            has_lo_dpi: true,
+                        },
+                        kuku_proto::DisplayResolutionOption {
+                            width: 1920,
+                            height: 1080,
+                            is_native: st.original == (1920, 1080),
+                            has_hi_dpi: true,
+                            has_lo_dpi: true,
+                        },
+                    ],
+                    current_hi_dpi: st.hi_dpi,
+                    supports_hi_dpi: true,
+                })
+            }
+            fn set_display_resolution_with_scope(
+                &self,
+                _target_id: &str,
+                width: u32,
+                height: u32,
+                hi_dpi: Option<bool>,
+                permanent: bool,
+            ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
+                let mut st = self.display_state.lock().unwrap();
+                let next_hi = hi_dpi.unwrap_or(st.hi_dpi);
+                let next_res = if width == 0 || height == 0 {
+                    st.original
+                } else {
+                    (width, height)
+                };
+                st.current = next_res;
+                st.hi_dpi = next_hi;
+                if permanent {
+                    st.original = next_res;
+                }
+                let px = if next_hi {
+                    (next_res.0 * 2, next_res.1 * 2)
+                } else {
+                    next_res
+                };
+                Ok(kuku_proto::AppliedDisplayResolution {
+                    logical: next_res,
+                    pixel: px,
+                    hi_dpi: next_hi,
+                })
+            }
         }
 
         let scratch =
@@ -1676,6 +1742,11 @@ mod tests {
             trusted,
             locked: std::sync::atomic::AtomicBool::new(true),
             virtual_count: std::sync::atomic::AtomicU32::new(0),
+            display_state: std::sync::Mutex::new(MockDisplayState {
+                current: (2560, 1440),
+                original: (2560, 1440),
+                hi_dpi: true,
+            }),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let port = spawn_krp_host_server("127.0.0.1:0", backend.clone(), shutdown_rx).unwrap();
@@ -1751,6 +1822,26 @@ mod tests {
 
         let after_remove = cli.remove_virtual_display("display-1").await.unwrap();
         assert_eq!(after_remove.len(), 1);
+
+        // 5. Temporary vs Permanent display resolution roundtrip over E2EE KRP RPC
+        let temp_detail = cli
+            .set_display_resolution_with_scope("display-0", 1920, 1080, Some(true), false)
+            .await
+            .unwrap();
+        assert_eq!(temp_detail, "1920x1080 (HiDPI)");
+        let modes_temp = cli.list_display_modes("display-0").await.unwrap();
+        assert_eq!(modes_temp.current, (1920, 1080));
+        assert_eq!(modes_temp.original, (2560, 1440));
+
+        let perm_detail = cli
+            .set_display_resolution_with_scope("display-0", 1920, 1080, Some(false), true)
+            .await
+            .unwrap();
+        assert_eq!(perm_detail, "1920x1080 [permanent]");
+        let modes_perm = cli.list_display_modes("display-0").await.unwrap();
+        assert_eq!(modes_perm.current, (1920, 1080));
+        assert_eq!(modes_perm.original, (1920, 1080));
+        assert!(!modes_perm.current_hi_dpi);
 
         cli.disconnect();
         let _ = shutdown_tx.send(true);

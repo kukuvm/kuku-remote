@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent, RefObject } from "react";
 import { remoteApi } from "../api/remote";
 import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
+import { resolveHostTransportSummary } from "../utils/lanTransport";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -1383,24 +1384,40 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               {t("drawer.targetDeviceLabel")}
             </span>
             {connectedTargetEntries.length > 0 ? (
-              <select
-                className="kr-input"
-                style={{ height: 32, flex: 1, maxWidth: 380 }}
-                value={selectedPairValue}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  const idx = v.indexOf("::");
-                  if (idx > 0) {
-                    onSelectTransferTarget(v.slice(0, idx), v.slice(idx + 2));
-                  }
-                }}
-              >
-                {connectedTargetEntries.map(({ host, target }) => (
-                  <option key={`${host.host_id}::${target.id}`} value={`${host.host_id}::${target.id}`}>
-                    {host.host_name} · {target.name}
-                  </option>
-                ))}
-              </select>
+              <>
+                <select
+                  className="kr-input"
+                  style={{ height: 32, flex: 1, maxWidth: 380 }}
+                  value={selectedPairValue}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    const idx = v.indexOf("::");
+                    if (idx > 0) {
+                      onSelectTransferTarget(v.slice(0, idx), v.slice(idx + 2));
+                    }
+                  }}
+                >
+                  {connectedTargetEntries.map(({ host, target }) => {
+                    const chip = resolveHostTransportSummary(t, host, { compact: true });
+                    return (
+                      <option key={`${host.host_id}::${target.id}`} value={`${host.host_id}::${target.id}`}>
+                        [{chip.shortLabel}] {host.host_name} · {target.name}
+                      </option>
+                    );
+                  })}
+                </select>
+                {activeHost && (() => {
+                  const chip = resolveHostTransportSummary(t, activeHost, {
+                    compact: false,
+                    includeRtt: true,
+                  });
+                  return (
+                    <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                      {chip.label}
+                    </span>
+                  );
+                })()}
+              </>
             ) : (
               <button className="kr-btn" style={{ height: 30 }} onClick={onGoDevices}>
                 {t("mobile.toolsGoDevicesBtn")}

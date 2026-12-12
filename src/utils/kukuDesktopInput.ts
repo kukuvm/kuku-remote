@@ -314,7 +314,7 @@ export function panViewportByPixels(
   boxHeight: number,
   wrapWidth = 0,
   wrapHeight = 0,
-  rotated90 = false,
+  rotated90: boolean | 0 | 90 | -90 = false,
   bottomObstaclePx = 0,
   rightObstaclePx = 0
 ): ViewportTransform {
@@ -330,8 +330,9 @@ export function panViewportByPixels(
   const zoom = bounds.normZoom;
   const safeDx = Number.isFinite(dxPx) ? dxPx : 0;
   const safeDy = Number.isFinite(dyPx) ? dyPx : 0;
-  const localDx = rotated90 ? safeDy : safeDx;
-  const localDy = rotated90 ? -safeDx : safeDy;
+  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
+  const localDx = rotDeg === 90 ? safeDy : rotDeg === -90 ? -safeDy : safeDx;
+  const localDy = rotDeg === 90 ? -safeDx : rotDeg === -90 ? safeDx : safeDy;
 
   const prevPanX = Number.isFinite(prev.panX) ? prev.panX : 0;
   const prevPanY = Number.isFinite(prev.panY) ? prev.panY : 0;
@@ -496,14 +497,19 @@ export function clientToRemoteNorm(
   clientY: number,
   stageRect: DOMRect,
   vp: ViewportTransform,
-  rotated90 = false
+  rotated90: boolean | 0 | 90 | -90 = false
 ): { nx: number; ny: number } {
+  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
   let sx: number;
   let sy: number;
-  if (rotated90) {
+  if (rotDeg === 90) {
     // Under CSS `rotate(90deg)`, visual +X maps along screen +Y and visual +Y maps along screen -X (right-to-left)
     sx = (clientY - stageRect.top) / Math.max(1, stageRect.height);
     sy = (stageRect.right - clientX) / Math.max(1, stageRect.width);
+  } else if (rotDeg === -90) {
+    // Under CSS `rotate(-90deg)`, visual +X maps along screen -Y (bottom-to-top) and visual +Y maps along screen +X
+    sx = (stageRect.bottom - clientY) / Math.max(1, stageRect.height);
+    sy = (clientX - stageRect.left) / Math.max(1, stageRect.width);
   } else {
     sx = (clientX - stageRect.left) / Math.max(1, stageRect.width);
     sy = (clientY - stageRect.top) / Math.max(1, stageRect.height);
@@ -529,16 +535,17 @@ export function computeTrackpadDelta(
   stageHeight: number,
   zoom: number,
   sensitivity = 1.28,
-  rotated90 = false,
+  rotated90: boolean | 0 | 90 | -90 = false,
   remoteAspect = 16 / 9
 ): { dnx: number; dny: number } {
-  const lx = rotated90 ? dyPx : dxPx;
-  const ly = rotated90 ? -dxPx : dyPx;
+  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
+  const lx = rotDeg === 90 ? dyPx : rotDeg === -90 ? -dyPx : dxPx;
+  const ly = rotDeg === 90 ? -dxPx : rotDeg === -90 ? dxPx : dyPx;
   const speed = Math.hypot(lx, ly);
   const accel = 0.96 + Math.min(2.55, speed * 0.092);
   const effScale = (sensitivity * accel) / Math.max(1, zoom * 0.85);
-  const viewW = Math.max(240, rotated90 ? stageHeight : stageWidth);
-  const viewH = Math.max(240, rotated90 ? stageWidth : stageHeight);
+  const viewW = Math.max(240, rotDeg !== 0 ? stageHeight : stageWidth);
+  const viewH = Math.max(240, rotDeg !== 0 ? stageWidth : stageHeight);
   const baseSpan = Math.min(viewW, viewH);
   const aspect = Math.min(3.5, Math.max(0.4, remoteAspect || 16 / 9));
   const sqrtAspect = Math.sqrt(aspect);

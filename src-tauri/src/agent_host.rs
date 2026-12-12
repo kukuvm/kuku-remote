@@ -3297,6 +3297,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         height: u32,
         hi_dpi: Option<bool>,
     ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
+        self.set_display_resolution_with_scope(target_id, width, height, hi_dpi, false)
+    }
+
+    fn set_display_resolution_with_scope(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        permanent: bool,
+    ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
         if !self.is_desktop_host() {
             return Err("移动端被控设备不支持修改物理屏幕分辨率，请使用画质档位调节清晰度".into());
         }
@@ -3306,7 +3317,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let mon = self
             .resolve_desktop_monitor(target_id)
             .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
-        let applied = desktop_host::set_monitor_display_resolution(&mon, width, height, hi_dpi)?;
+        let applied =
+            desktop_host::set_monitor_display_resolution(&mon, width, height, hi_dpi, permanent)?;
         // Force fresh capture pipeline re-sync at the newly applied resolution
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -3380,7 +3392,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         is_relay: bool,
     ) {
         let now = now_epoch_ms();
-        let is_lan = !is_relay && kuku_remote::is_lan_or_private_peer_desc(peer_desc);
+        let is_lan = kuku_remote::is_endpoint_on_local_lan(peer_desc, is_relay);
         let entry = ActiveControllerSessionView {
             session_id: session_id.to_owned(),
             client_name: if client_name.trim().is_empty() {

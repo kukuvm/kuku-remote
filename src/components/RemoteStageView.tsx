@@ -47,6 +47,7 @@ import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
   formatStageConnectionMode,
+  isHostDirectWanP2p,
   isHostOnLan,
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
@@ -56,6 +57,18 @@ import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
+import { DisplayResolutionScopeModal } from "./DisplayResolutionScopeModal";
+import {
+  clearSavedDisplayResolutionPolicy,
+  commitDisplayResolutionPolicyChoice,
+  didHostAckPermanentResolution,
+  loadAllDisplayResolutionPolicies,
+  shouldAutoApplyPolicyOnConnect,
+  subscribeDisplayResolutionPolicyChanges,
+  type DisplayResolutionRequestSpec,
+  type DisplayResolutionScope,
+  type SavedDisplayResolutionPolicy,
+} from "../utils/displayResolutionPolicy";
 import {
   loadTouchVirtualMouseEnabled,
   resetZoom1EdgePan,
@@ -140,7 +153,7 @@ interface RemoteStageViewProps {
   onToggleAutoHideCursor?: () => void;
   viewOnlyMode?: boolean;
   onToggleViewOnlyMode?: () => void;
-  cssRotated90?: boolean;
+  cssRotated90?: boolean | 0 | 90 | -90;
   onToggleRotateScreen?: () => void;
   rightClickModeHeld?: boolean;
   onRightClickModeHold?: (held: boolean) => void;
@@ -181,6 +194,7 @@ interface RemoteStageViewProps {
   onStartTarget: (hostId: string, targetId: string) => void;
   onStopTarget?: (hostId: string, targetId: string) => void;
   onReconnect: () => void;
+  streamReconnectNonce?: number;
   reconnectStatus?: {
     active: boolean;
     attempt: number;
@@ -655,6 +669,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onStartTarget,
     onStopTarget,
     onReconnect,
+    streamReconnectNonce = 0,
     reconnectStatus = null,
     onRetryReconnectNow,
     onSendNav,
@@ -851,12 +866,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       });
       ro.observe(el);
     }
+    const onOrientChange = () => {
+      measure();
+      window.requestAnimationFrame(measure);
+    };
     window.addEventListener("resize", measure, { passive: true });
+    window.addEventListener("orientationchange", onOrientChange);
+    window.screen?.orientation?.addEventListener?.("change", onOrientChange);
     window.visualViewport?.addEventListener("resize", measure, { passive: true });
     return () => {
       if (measureRaf) window.cancelAnimationFrame(measureRaf);
       ro?.disconnect();
       window.removeEventListener("resize", measure);
+      window.removeEventListener("orientationchange", onOrientChange);
+      window.screen?.orientation?.removeEventListener?.("change", onOrientChange);
       window.visualViewport?.removeEventListener("resize", measure);
     };
   }, [
@@ -889,6 +912,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [signalPopupOpen, setSignalPopupOpen] = useState(false);
   const [lagPopupOpen, setLagPopupOpen] = useState(false);
   const [fitWindowMap, setFitWindowMap] = useState<Record<string, boolean>>({});
+  const [fitWindowPermanentMap, setFitWindowPermanentMap] = useState<Record<string, boolean>>({});
+  const [sessionPinnedResShortMap, setSessionPinnedResShortMap] = useState<Record<string, number>>({});
+  const [savedResPolicies, setSavedResPolicies] = useState<
+    Record<string, SavedDisplayResolutionPolicy>
+  >(() => loadAllDisplayResolutionPolicies());
+  const [pendingResScopeSpec, setPendingResScopeSpec] =
+    useState<DisplayResolutionRequestSpec | null>(null);
+  const [applyingResScope, setApplyingResScope] = useState(false);
+  const [displayModesRefreshNonce, setDisplayModesRefreshNonce] = useState(0);
+  const appliedConnEpochRef = useRef<string>("");
   const lastFitReqRef = useRef<{ key: string; w: number; h: number }>({ key: "", w: 0, h: 0 });
   const [oneToOneFullscreenActive, setOneToOneFullscreenActive] = useState(false);
   const [mobileNative1To1Forced, setMobileNative1To1Forced] = useState(false);
@@ -936,8 +969,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   }, []);
 
   useEffect(() => {
+    return subscribeDisplayResolutionPolicyChanges(() => {
+      setSavedResPolicies(loadAllDisplayResolutionPolicies());
+    });
+  }, []);
+
+  useEffect(() => {
     if (!stageBackHandlerRef) return;
     stageBackHandlerRef.current = () => {
+      if (pendingResScopeSpec) {
+        if (!applyingResScope) {
+          setPendingResScopeSpec(null);
+        }
+        return true;
+      }
       if (signalPopupOpen || lagPopupOpen) {
         setSignalPopupOpen(false);
         setLagPopupOpen(false);
@@ -966,6 +1011,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
   }, [
     stageBackHandlerRef,
+    pendingResScopeSpec,
+    applyingResScope,
     signalPopupOpen,
     lagPopupOpen,
     gestureGuideOpen,
@@ -1011,12 +1058,32 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   });
 
   useEffect(() => {
-    const onResize = () => {
+    let settleRaf = 0;
+    const syncNativeOrient = () => {
       setIsNativeLandscape(window.innerWidth > window.innerHeight);
     };
-    window.addEventListener("resize", onResize, { passive: true });
-    return () => window.removeEventListener("resize", onResize);
+    const onOrientChange = () => {
+      syncNativeOrient();
+      if (settleRaf) window.cancelAnimationFrame(settleRaf);
+      settleRaf = window.requestAnimationFrame(() => {
+        settleRaf = 0;
+        syncNativeOrient();
+      });
+    };
+    window.addEventListener("resize", syncNativeOrient, { passive: true });
+    window.addEventListener("orientationchange", onOrientChange);
+    window.screen?.orientation?.addEventListener?.("change", onOrientChange);
+    return () => {
+      if (settleRaf) window.cancelAnimationFrame(settleRaf);
+      window.removeEventListener("resize", syncNativeOrient);
+      window.removeEventListener("orientationchange", onOrientChange);
+      window.screen?.orientation?.removeEventListener?.("change", onOrientChange);
+    };
   }, []);
+
+  const cssRotDeg: 0 | 90 | -90 =
+    cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
+  const isCssRotated = cssRotDeg !== 0;
 
   const isTargetRunning =
     activeTarget?.status === "running" || activeTarget?.status === "online";
@@ -1028,7 +1095,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         activeTarget.capabilities.node_kind === "linux_desktop")
   );
   const isMacTarget = activeTarget?.capabilities.node_kind === "mac_os_desktop";
-  const isLandscapeStage = isNativeLandscape || cssRotated90;
+  const isLandscapeStage = isNativeLandscape || isCssRotated;
 
   // Show interactive 3-step KuKu Gesture Guide once on first mobile desktop session
   useEffect(() => {
@@ -1068,6 +1135,165 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     setHiDpiOverrideMap((prev) => ({ ...prev, [activeDesktopTargetKey]: enabled }));
   };
 
+  const activeSavedResPolicy: SavedDisplayResolutionPolicy | null = activeDesktopTargetKey
+    ? savedResPolicies[activeDesktopTargetKey] ?? null
+    : null;
+
+  // Clear session-only temporary resolution / fit-window overrides on disconnect so temporary
+  // adjustments never leak into subsequent connections ("临时调整仅本次生效，下次连接不影响").
+  useEffect(() => {
+    if (!activeHost?.connected) {
+      appliedConnEpochRef.current = "";
+      if (activeDesktopTargetKey) {
+        autoHiDpiProbedRef.current.delete(activeDesktopTargetKey);
+        setFitWindowMap((prev) =>
+          prev[activeDesktopTargetKey] ? { ...prev, [activeDesktopTargetKey]: false } : prev
+        );
+        setFitWindowPermanentMap((prev) =>
+          prev[activeDesktopTargetKey] ? { ...prev, [activeDesktopTargetKey]: false } : prev
+        );
+        setSessionPinnedResShortMap((prev) =>
+          prev[activeDesktopTargetKey] ? { ...prev, [activeDesktopTargetKey]: 0 } : prev
+        );
+      } else {
+        autoHiDpiProbedRef.current.clear();
+        setFitWindowMap({});
+        setFitWindowPermanentMap({});
+        setSessionPinnedResShortMap({});
+      }
+    }
+  }, [activeHost?.connected, activeDesktopTargetKey]);
+
+  // Automatic resolution policy application on every connect / reconnect:
+  // - `on_connect`: Automatically switches the controlled display to the saved resolution (or `fit_window` / `match_mobile`).
+  // - `permanent`: Protects HiDPI & stream resolution ceiling (and re-applies on legacy un-upgraded hosts).
+  useEffect(() => {
+    if (
+      !activeDesktopTargetKey ||
+      !activeHost?.connected ||
+      !activeTarget ||
+      !isTargetRunning ||
+      reconnectStatus?.active ||
+      handoffHold
+    ) {
+      return;
+    }
+    const epochKey = `${activeDesktopTargetKey}::${streamReconnectNonce}`;
+    if (appliedConnEpochRef.current === epochKey) {
+      return;
+    }
+    appliedConnEpochRef.current = epochKey;
+
+    const policy = savedResPolicies[activeDesktopTargetKey] ?? null;
+    if (!policy) {
+      return;
+    }
+    if (typeof policy.hiDpi === "boolean") {
+      setHiDpiOverrideMap((prev) => ({ ...prev, [activeDesktopTargetKey]: policy.hiDpi! }));
+    }
+    if (policy.hiDpi === false || shouldAutoApplyPolicyOnConnect(policy)) {
+      autoHiDpiProbedRef.current.add(activeDesktopTargetKey);
+    }
+
+    if (policy.kind !== "fit_window" && policy.width > 0 && policy.height > 0) {
+      const backingFactor = isMacTarget && policy.hiDpi ? 2 : 1;
+      const minShort = Math.min(
+        2160,
+        Math.min(policy.width, policy.height) * backingFactor
+      );
+      setSessionPinnedResShortMap((prev) => ({ ...prev, [activeDesktopTargetKey]: minShort }));
+    }
+
+    if (!shouldAutoApplyPolicyOnConnect(policy)) {
+      return;
+    }
+
+    const hostId = activeHost.host_id;
+    const targetId = activeTarget.id;
+
+    if (policy.kind === "fit_window") {
+      if (!isMobile && activeDesktopSessionKey) {
+        setFitWindowPermanentMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
+        setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: true }));
+        lastFitReqRef.current = { key: "", w: 0, h: 0 };
+        if (stageViewportState.scaleMode !== "adaptive") {
+          onChangeStageScaleMode?.("adaptive");
+        }
+      }
+      return;
+    }
+
+    if (activeDesktopSessionKey) {
+      setFitWindowMap((prev) =>
+        prev[activeDesktopSessionKey] ? { ...prev, [activeDesktopSessionKey]: false } : prev
+      );
+      setFitWindowPermanentMap((prev) =>
+        prev[activeDesktopSessionKey] ? { ...prev, [activeDesktopSessionKey]: false } : prev
+      );
+    }
+
+    let cancelled = false;
+    const isPermWire = policy.scope === "permanent";
+    void remoteApi
+      .setRemoteDisplayResolution(
+        hostId,
+        targetId,
+        policy.width,
+        policy.height,
+        policy.hiDpi,
+        isPermWire
+      )
+      .then((detail) =>
+        remoteApi
+          .listRemoteDisplayModes(hostId, targetId)
+          .catch(() => null)
+          .then((fresh) => ({ detail, fresh }))
+      )
+      .then(({ detail, fresh }) => {
+        if (cancelled) return;
+        if (
+          isPermWire &&
+          policy.legacyHostFallback &&
+          didHostAckPermanentResolution(detail, fresh?.original ?? null, fresh?.current ?? null)
+        ) {
+          commitDisplayResolutionPolicyChoice({
+            hostId,
+            targetId,
+            scope: "permanent",
+            spec: {
+              kind: policy.kind,
+              width: policy.width,
+              height: policy.height,
+              hiDpi: policy.hiDpi,
+            },
+            hostAckPermanent: true,
+          });
+        }
+        setDisplayModesRefreshNonce((n) => n + 1);
+        void remoteApi.refreshHostTargets(hostId).catch(() => {});
+        void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeDesktopTargetKey,
+    activeDesktopSessionKey,
+    activeHost?.host_id,
+    activeHost?.connected,
+    activeTarget?.id,
+    isTargetRunning,
+    isMacTarget,
+    isMobile,
+    reconnectStatus?.active,
+    handoffHold,
+    streamReconnectNonce,
+    savedResPolicies,
+    stageViewportState.scaleMode,
+    onChangeStageScaleMode,
+  ]);
+
   // RustDesk-style automatic Retina HiDPI upgrade on connect:
   // When connecting to a macOS display (or any virtual display) currently operating in `1x` Low-DPI
   // where a matching `2x` Retina HiDPI mode exists at the exact same logical workspace resolution,
@@ -1078,7 +1304,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       !activeHost?.connected ||
       !activeTarget ||
       !isTargetRunning ||
-      activeHiDpiOverride === false
+      activeHiDpiOverride === false ||
+      shouldAutoApplyPolicyOnConnect(activeSavedResPolicy) ||
+      activeSavedResPolicy?.hiDpi === false
     ) {
       return;
     }
@@ -1127,6 +1355,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     isTargetRunning,
     isMacTarget,
     activeHiDpiOverride,
+    activeSavedResPolicy,
   ]);
 
   const fitWindowResolution = Boolean(
@@ -1194,7 +1423,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       const padY =
         (parseFloat(cs.paddingTop || "0") || 0) +
         (parseFloat(cs.paddingBottom || "0") || 0);
-      const rect = !cssRotated90 ? wrapEl.getBoundingClientRect() : null;
+      const rect = !isCssRotated ? wrapEl.getBoundingClientRect() : null;
       const rawWrapW = Math.max(
         0,
         (rect && rect.width > 0 ? rect.width : wrapEl.clientWidth) - padX
@@ -1203,13 +1432,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         0,
         (rect && rect.height > 0 ? rect.height : wrapEl.clientHeight) - padY
       );
-      let wrapW = cssRotated90 ? rawWrapH : rawWrapW;
-      let wrapH = cssRotated90 ? rawWrapW : rawWrapH;
+      let wrapW = isCssRotated ? rawWrapH : rawWrapW;
+      let wrapH = isCssRotated ? rawWrapW : rawWrapH;
       if (isFullscreen && typeof window !== "undefined" && window.screen) {
         const rawScrW = window.screen.width || 0;
         const rawScrH = window.screen.height || 0;
-        const scrW = cssRotated90 ? rawScrH : rawScrW;
-        const scrH = cssRotated90 ? rawScrW : rawScrH;
+        const scrW = isCssRotated ? rawScrH : rawScrW;
+        const scrH = isCssRotated ? rawScrW : rawScrH;
         if (
           scrW > 0 &&
           scrH > 0 &&
@@ -1287,8 +1516,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       }
       lastFitReqRef.current = { key: activeDesktopSessionKey, w: reqW, h: reqH };
 
+      const fitPermanent = Boolean(
+        activeDesktopSessionKey && fitWindowPermanentMap[activeDesktopSessionKey]
+      );
       void remoteApi
-        .setRemoteDisplayResolution(hostId, targetId, reqW, reqH, fitHiDpiPref)
+        .setRemoteDisplayResolution(hostId, targetId, reqW, reqH, fitHiDpiPref, fitPermanent)
         .then(() => {
           if (cancelled) return;
           void remoteApi.refreshHostTargets(hostId).catch(() => {});
@@ -1341,6 +1573,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
   }, [
     fitWindowResolution,
+    fitWindowPermanentMap,
     activeDesktopSessionKey,
     activeHiDpiOverride,
     activeHost?.host_id,
@@ -1371,9 +1604,28 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       autoFitFrom1To1FullscreenRef.current = null;
       setFitWindowMap((prev) => ({ ...prev, [autoFit.sessionKey]: false }));
       lastFitReqRef.current = { key: "", w: 0, h: 0 };
+      const savedForSession = savedResPolicies[autoFit.sessionKey] ?? null;
+      const restoreW =
+        savedForSession && savedForSession.kind !== "fit_window" && savedForSession.width > 0
+          ? savedForSession.width
+          : 0;
+      const restoreH =
+        savedForSession && savedForSession.kind !== "fit_window" && savedForSession.height > 0
+          ? savedForSession.height
+          : 0;
+      const restoreHi =
+        restoreW > 0 && restoreH > 0 ? savedForSession?.hiDpi ?? null : null;
       void remoteApi
-        .setRemoteDisplayResolution(autoFit.hostId, autoFit.targetId, 0, 0, null)
+        .setRemoteDisplayResolution(
+          autoFit.hostId,
+          autoFit.targetId,
+          restoreW,
+          restoreH,
+          restoreHi,
+          false
+        )
         .then(() => {
+          setDisplayModesRefreshNonce((n) => n + 1);
           void remoteApi.refreshHostTargets(autoFit.hostId).catch(() => {});
           void remoteApi.requestRemoteKeyframe(autoFit.hostId).catch(() => {});
         })
@@ -1451,11 +1703,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     streamStats.h || activeTarget?.resolution[1] || 1080
   );
   const effDisplayW =
-    cssRotated90
+    isCssRotated
       ? displayFrameSize.height || (typeof window !== "undefined" ? window.innerHeight : 900)
       : displayFrameSize.width || (typeof window !== "undefined" ? window.innerWidth : 1440);
   const effDisplayH =
-    cssRotated90
+    isCssRotated
       ? displayFrameSize.width || (typeof window !== "undefined" ? window.innerWidth : 1440)
       : displayFrameSize.height ||
         (typeof window !== "undefined" ? Math.max(240, window.innerHeight - 38) : 862);
@@ -1534,7 +1786,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   // In landscape on mobile, never crush the 16:9 desktop into a tiny postage stamp above the IME;
   // instead keep its full un-occluded landscape width/height and overlay + auto-pan above the IME.
   const useLandscapeOverlayIme = Boolean(
-    isMobileKeyboardOccluding && isLandscapeStage && !cssRotated90
+    isMobileKeyboardOccluding && isLandscapeStage && !isCssRotated
   );
   const activeFitBox = (() => {
     if (displayFrameSize.width > 0 && displayFrameSize.height > 0) {
@@ -1572,8 +1824,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeFitBox?.width ??
     (() => {
       if (typeof window === "undefined") return 390;
-      const fbW = Math.max(1, cssRotated90 ? window.innerHeight : window.innerWidth);
-      const fbH = Math.max(1, cssRotated90 ? window.innerWidth : window.innerHeight);
+      const fbW = Math.max(1, isCssRotated ? window.innerHeight : window.innerWidth);
+      const fbH = Math.max(1, isCssRotated ? window.innerWidth : window.innerHeight);
       const fitScale = Math.min(fbW / activeFrameW, fbH / activeFrameH);
       return Math.max(1, Math.round(activeFrameW * fitScale));
     })();
@@ -1593,7 +1845,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     ? Math.max(0, effMobileWrapH - rawLandscapeVisibleH)
     : 0;
   const normalizedRightObstaclePx =
-    isMobileKeyboardOccluding && cssRotated90 ? keyboardInsetPx : 0;
+    isMobileKeyboardOccluding && cssRotDeg === 90 ? keyboardInsetPx : 0;
 
   useEffect(() => {
     onMobileObstacleMetricsChange?.({
@@ -1780,6 +2032,190 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   })();
   const mobileMatchedScreenLabel = `${mobileMatchedPhysDims.physLong}×${mobileMatchedPhysDims.physShort}`;
 
+  const executeDisplayResolutionWithScope = async (
+    spec: DisplayResolutionRequestSpec,
+    scope: DisplayResolutionScope
+  ) => {
+    if (!isDesktopTarget || !activeHost?.connected || !activeTarget) {
+      setPendingResScopeSpec(null);
+      return;
+    }
+    const hostId = activeHost.host_id;
+    const targetId = activeTarget.id;
+    const wirePermanent = scope === "permanent";
+
+    if (spec.kind === "fit_window") {
+      commitDisplayResolutionPolicyChoice({
+        hostId,
+        targetId,
+        scope,
+        spec,
+        hostAckPermanent: true,
+      });
+      if (activeDesktopSessionKey) {
+        setFitWindowPermanentMap((prev) => ({
+          ...prev,
+          [activeDesktopSessionKey]: wirePermanent,
+        }));
+      }
+      setPendingResScopeSpec(null);
+      handleChangeFitWindowResolution(true, false);
+      const fitLabel = t("stage.proHostDisplayResFitWindow");
+      onShowToast?.(
+        t(
+          scope === "permanent"
+            ? "stage.resScopeToastPermanent"
+            : scope === "on_connect"
+            ? "stage.resScopeToastOnConnect"
+            : "stage.resScopeToastTemp",
+          { res: fitLabel }
+        )
+      );
+      return;
+    }
+
+    setApplyingResScope(true);
+    try {
+      if (activeDesktopSessionKey) {
+        setFitWindowMap((prev) =>
+          prev[activeDesktopSessionKey] ? { ...prev, [activeDesktopSessionKey]: false } : prev
+        );
+        setFitWindowPermanentMap((prev) =>
+          prev[activeDesktopSessionKey] ? { ...prev, [activeDesktopSessionKey]: false } : prev
+        );
+      }
+
+      if (spec.kind === "restore") {
+        if (activeDesktopTargetKey) {
+          setSessionPinnedResShortMap((prev) => ({ ...prev, [activeDesktopTargetKey]: 0 }));
+        }
+        await remoteApi.setRemoteDisplayResolution(
+          hostId,
+          targetId,
+          0,
+          0,
+          null,
+          wirePermanent
+        );
+        commitDisplayResolutionPolicyChoice({
+          hostId,
+          targetId,
+          scope,
+          spec,
+          hostAckPermanent: true,
+        });
+        const fresh = await remoteApi.listRemoteDisplayModes(hostId, targetId).catch(() => null);
+        setDisplayModesRefreshNonce((n) => n + 1);
+        void remoteApi.refreshHostTargets(hostId).catch(() => {});
+        void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+        const applied = fresh?.current ?? activeTarget.resolution;
+        onShowToast?.(
+          scope !== "temporary" && activeSavedResPolicy
+            ? t("stage.resScopeToastRuleCleared")
+            : t("stage.proHostDisplayResRestoredToast", {
+                res: `${applied[0]}×${applied[1]}`,
+              })
+        );
+        setPendingResScopeSpec(null);
+        return;
+      }
+
+      if (spec.kind === "match_mobile") {
+        if (isMacTarget) {
+          handleChangeHiDpiOverride(true);
+        }
+        setMobileNative1To1Forced(false);
+        if (onApplyMobileViewportPan) {
+          onApplyMobileViewportPan({ zoom: 1, panX: 0, panY: 0 }, true);
+        } else {
+          onResetViewport?.();
+        }
+      } else if (typeof spec.hiDpi === "boolean") {
+        handleChangeHiDpiOverride(spec.hiDpi);
+      }
+
+      if (activeDesktopTargetKey && spec.width > 0 && spec.height > 0) {
+        const backingFactor = isMacTarget && spec.hiDpi ? 2 : 1;
+        const minShort = Math.min(2160, Math.min(spec.width, spec.height) * backingFactor);
+        setSessionPinnedResShortMap((prev) => ({ ...prev, [activeDesktopTargetKey]: minShort }));
+      }
+
+      const detail = await remoteApi.setRemoteDisplayResolution(
+        hostId,
+        targetId,
+        spec.width,
+        spec.height,
+        spec.hiDpi,
+        wirePermanent
+      );
+      const fresh = await remoteApi.listRemoteDisplayModes(hostId, targetId).catch(() => null);
+      const ackPerm = wirePermanent
+        ? didHostAckPermanentResolution(detail, fresh?.original ?? null, fresh?.current ?? null)
+        : undefined;
+      commitDisplayResolutionPolicyChoice({
+        hostId,
+        targetId,
+        scope,
+        spec,
+        hostAckPermanent: ackPerm,
+      });
+      setDisplayModesRefreshNonce((n) => n + 1);
+      void remoteApi.refreshHostTargets(hostId).catch(() => {});
+      void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+
+      const applied = fresh?.current ?? [spec.width, spec.height];
+      const hiApplied = fresh?.current_hi_dpi ?? Boolean(spec.hiDpi);
+      const resLabel =
+        spec.kind === "match_mobile" && isMacTarget
+          ? `${applied[0] * 2}×${applied[1] * 2} (HiDPI)`
+          : `${applied[0]}×${applied[1]}${hiApplied ? " (HiDPI)" : ""}`;
+      onShowToast?.(
+        t(
+          scope === "permanent"
+            ? "stage.resScopeToastPermanent"
+            : scope === "on_connect"
+            ? "stage.resScopeToastOnConnect"
+            : "stage.resScopeToastTemp",
+          { res: resLabel }
+        )
+      );
+      setPendingResScopeSpec(null);
+    } catch (err) {
+      if (spec.width > 0 && spec.height > 0) {
+        const shortEdge = Math.min(2160, Math.min(spec.width, spec.height));
+        void remoteApi
+          .setRemoteStreamQuality(
+            hostId,
+            targetId,
+            "ultra",
+            targetFps,
+            shortEdge,
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
+          )
+          .catch(() => {});
+      }
+      onShowToast?.(localizeRemoteError(err, t));
+      setPendingResScopeSpec(null);
+    } finally {
+      setApplyingResScope(false);
+    }
+  };
+
+  const handleRequestDisplayResolution = (spec: DisplayResolutionRequestSpec) => {
+    if (!isDesktopTarget || !activeHost?.connected || !activeTarget) return;
+    if (spec.kind === "restore" && activeSavedResPolicy?.scope !== "on_connect") {
+      void executeDisplayResolutionWithScope(spec, "temporary");
+      return;
+    }
+    setPendingResScopeSpec(spec);
+  };
+
+  const handleClearDisplayResolutionPolicy = () => {
+    if (!activeHost || !activeTarget) return;
+    clearSavedDisplayResolutionPolicy(activeHost.host_id, activeTarget.id);
+    onShowToast?.(t("stage.resScopeToastRuleCleared"));
+  };
+
   const handleMatchMobileScreenResolution = async () => {
     if (!isDesktopTarget || !activeHost?.connected || !activeTarget) return;
     const { physLong, physShort } = mobileMatchedPhysDims;
@@ -1790,33 +2226,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       ? Math.min(2400, Math.max(600, Math.round(physShort / 2) & ~1))
       : Math.min(2560, Math.max(600, physShort));
     const reqHiDpi = isMacTarget ? true : null;
-    if (isMacTarget) {
-      handleChangeHiDpiOverride(true);
-    }
-    setMobileNative1To1Forced(false);
-    if (onApplyMobileViewportPan) {
-      onApplyMobileViewportPan({ zoom: 1, panX: 0, panY: 0 }, true);
-    } else {
-      onResetViewport?.();
-    }
-    try {
-      await remoteApi.setRemoteDisplayResolution(
-        activeHost.host_id,
-        activeTarget.id,
-        reqW,
-        reqH,
-        reqHiDpi
-      );
-      void remoteApi.refreshHostTargets(activeHost.host_id).catch(() => {});
-      void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
-      onShowToast?.(
-        t("stage.proHostDisplayResAppliedToast", {
-          res: isMacTarget ? `${reqW * 2}×${reqH * 2} (HiDPI)` : `${reqW}×${reqH}`,
-        })
-      );
-    } catch (err) {
-      onShowToast?.(localizeRemoteError(err, t));
-    }
+    handleRequestDisplayResolution({
+      kind: "match_mobile",
+      width: reqW,
+      height: reqH,
+      hiDpi: reqHiDpi,
+      displayLabel: isMacTarget ? `${reqW * 2}×${reqH * 2} (HiDPI)` : `${reqW}×${reqH}`,
+    });
   };
 
   const stageForceNative1To1 = isMobile
@@ -1831,10 +2247,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           (stageViewportState.scaleMode === "custom" &&
             stageViewportState.customPhysicalScale >= 0.95)
       );
+  const pinnedSessionShortPx = activeDesktopTargetKey
+    ? sessionPinnedResShortMap[activeDesktopTargetKey] ?? 0
+    : 0;
   const stageMinAutoShortPx =
     !isMobile && fitWindowResolution
       ? Math.round(Math.min(effDisplayW, effDisplayH) * realDpr)
-      : 0;
+      : pinnedSessionShortPx;
 
   useEffect(() => {
     onStageStreamHintChange?.({
@@ -1888,7 +2307,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     <main
       className={`kr-stage-main${!isMobile ? " kr-desktop-pro-stage" : ""}${
         isLandscapeStage ? " kr-landscape-mode" : ""
-      }${cssRotated90 ? " kr-css-rotated-90" : ""}`}
+      }${
+        cssRotDeg === 90
+          ? " kr-css-rotated-90"
+          : cssRotDeg === -90
+          ? " kr-css-rotated-neg-90"
+          : ""
+      }`}
       style={{
         flex: 1,
         minWidth: 0,
@@ -2077,6 +2502,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
           hiDpiOverride={activeHiDpiOverride}
           onChangeHiDpiOverride={handleChangeHiDpiOverride}
+          savedDisplayResPolicy={activeSavedResPolicy}
+          displayModesRefreshNonce={displayModesRefreshNonce}
+          onRequestDisplayResolution={handleRequestDisplayResolution}
+          onClearDisplayResolutionPolicy={handleClearDisplayResolutionPolicy}
           hostCursorHidden={hostCursorHidden}
           onToggleHostCursorHidden={onToggleHostCursorHidden}
           onTrackVirtualDisplay={onTrackVirtualDisplay}
@@ -2135,13 +2564,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     ? "none"
                     : undefined,
                   paddingBottom:
-                    !useLandscapeOverlayIme && effectiveObstaclePx > 0 && !cssRotated90
+                    !useLandscapeOverlayIme && effectiveObstaclePx > 0 && !isCssRotated
                       ? `${effectiveObstaclePx}px`
-                      : mobileKeyboardOpen && cssRotated90 && effectiveObstaclePx > keyboardInsetPx
+                      : mobileKeyboardOpen && isCssRotated && effectiveObstaclePx > keyboardInsetPx
                       ? `${effectiveObstaclePx - keyboardInsetPx}px`
                       : undefined,
+                  paddingLeft:
+                    keyboardInsetPx > 0 && cssRotDeg === -90 ? `${keyboardInsetPx}px` : undefined,
                   paddingRight:
-                    keyboardInsetPx > 0 && cssRotated90 ? `${keyboardInsetPx}px` : undefined,
+                    keyboardInsetPx > 0 && cssRotDeg === 90 ? `${keyboardInsetPx}px` : undefined,
                   transition: useLandscapeOverlayIme
                     ? undefined
                     : "padding 0.18s cubic-bezier(0.22, 1, 0.36, 1)",
@@ -2191,8 +2622,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     if (desktopStageMetrics && onChangeStagePanOffset) {
                       const rawDx = e.clientX - handDragRef.current.startClientX;
                       const rawDy = e.clientY - handDragRef.current.startClientY;
-                      const dx = cssRotated90 ? rawDy : rawDx;
-                      const dy = cssRotated90 ? -rawDx : rawDy;
+                      const dx =
+                        cssRotDeg === 90 ? rawDy : cssRotDeg === -90 ? -rawDy : rawDx;
+                      const dy =
+                        cssRotDeg === 90 ? -rawDx : cssRotDeg === -90 ? rawDx : rawDy;
                       const clamped = clampStagePanOffset(
                         {
                           x: handDragRef.current.startPanX + dx,
@@ -2275,6 +2708,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   const cleanLanAddr = isHostOnLan(activeHost)
                     ? formatCleanPeerAddr(activeHost.addr)
                     : "";
+                  const cleanP2pAddr = isHostDirectWanP2p(activeHost)
+                    ? formatCleanPeerAddr(activeHost.addr)
+                    : "";
 
                   return (
                     <div className="kr-kuku-top-hud" style={{ alignItems: "flex-start" }}>
@@ -2337,6 +2773,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           <button
                             type="button"
                             aria-label="Network Signal"
+                            title={transportBadge.tooltip}
                             className="kr-kuku-floating-ctl"
                             onClick={() => {
                               setLagPopupOpen(false);
@@ -2344,49 +2781,59 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             }}
                             style={{
                               pointerEvents: "auto",
-                              width: 28,
                               height: 28,
-                              padding: 0,
+                              padding: "0 8px",
                               borderRadius: 7,
                               border: signalPopupOpen
                                 ? "1px solid rgba(103, 232, 249, 0.55)"
                                 : "1px solid rgba(255, 255, 255, 0.14)",
-                              background: "rgba(24, 26, 34, 0.8)",
+                              background: "rgba(24, 26, 34, 0.84)",
                               backdropFilter: "blur(10px)",
                               WebkitBackdropFilter: "blur(10px)",
                               display: "inline-flex",
-                              alignItems: "flex-end",
+                              alignItems: "center",
                               justifyContent: "center",
-                              gap: 2.5,
-                              paddingBottom: 6,
+                              gap: 6,
                               cursor: "pointer",
                               flexShrink: 0,
                             }}
                           >
                             <span
                               style={{
-                                width: 3.5,
-                                height: 6,
-                                borderRadius: 1.5,
-                                background: signalBars >= 1 ? signalColor : "rgba(255,255,255,0.22)",
-                              }}
-                            />
-                            <span
-                              style={{
-                                width: 3.5,
-                                height: 10,
-                                borderRadius: 1.5,
-                                background: signalBars >= 2 ? signalColor : "rgba(255,255,255,0.22)",
-                              }}
-                            />
-                            <span
-                              style={{
-                                width: 3.5,
+                                display: "inline-flex",
+                                alignItems: "flex-end",
+                                gap: 2,
                                 height: 14,
-                                borderRadius: 1.5,
-                                background: signalBars >= 3 ? signalColor : "rgba(255,255,255,0.22)",
                               }}
-                            />
+                            >
+                              <span
+                                style={{
+                                  width: 3,
+                                  height: 6,
+                                  borderRadius: 1.5,
+                                  background: signalBars >= 1 ? signalColor : "rgba(255,255,255,0.22)",
+                                }}
+                              />
+                              <span
+                                style={{
+                                  width: 3,
+                                  height: 10,
+                                  borderRadius: 1.5,
+                                  background: signalBars >= 2 ? signalColor : "rgba(255,255,255,0.22)",
+                                }}
+                              />
+                              <span
+                                style={{
+                                  width: 3,
+                                  height: 14,
+                                  borderRadius: 1.5,
+                                  background: signalBars >= 3 ? signalColor : "rgba(255,255,255,0.22)",
+                                }}
+                              />
+                            </span>
+                            <span className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}>
+                              {transportBadge.label}
+                            </span>
                           </button>
 
                           {onToggleRotateScreen && (
@@ -2580,7 +3027,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 {t("proHome.telemTitle")}
                               </span>
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                                <span className={`kr-pro-transport-chip ${transportBadge.tone}`}>
+                                <span className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}>
                                   {transportBadge.label}
                                 </span>
                                 <span style={{ fontSize: 11.5, color: "rgba(161, 161, 170, 0.9)", fontVariantNumeric: "tabular-nums" }}>
@@ -2628,6 +3075,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <span>{cleanLanAddr}</span>
                               </div>
                             )}
+                            {cleanP2pAddr && (
+                              <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between", gap: 8, fontVariantNumeric: "tabular-nums" }}>
+                                <span>{t("proHome.telemP2pAddr")}</span>
+                                <span>{cleanP2pAddr}</span>
+                              </div>
+                            )}
                             <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
                               <button
                                 type="button"
@@ -2638,6 +3091,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                     `Codec: ${activeCodecLabel} | Speed: ${liveSpeedText}`,
                                     `Channel: ${transportText}`,
                                     ...(cleanLanAddr ? [`LAN: ${cleanLanAddr}`] : []),
+                                    ...(cleanP2pAddr ? [`P2P: ${cleanP2pAddr}`] : []),
                                   ].join("\n");
                                   void navigator.clipboard?.writeText(txt).catch(() => {});
                                   setSignalPopupOpen(false);
@@ -3765,10 +4219,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       const layerEl = floatingLayerRef.current;
                       if (!layerEl) return;
                       const rect = layerEl.getBoundingClientRect();
-                      const spanW = Math.max(1, cssRotated90 ? rect.height : rect.width);
-                      const spanH = Math.max(1, cssRotated90 ? rect.width : rect.height);
-                      const effDx = cssRotated90 ? rawDy : rawDx;
-                      const effDy = cssRotated90 ? -rawDx : rawDy;
+                      const spanW = Math.max(1, isCssRotated ? rect.height : rect.width);
+                      const spanH = Math.max(1, isCssRotated ? rect.width : rect.height);
+                      const effDx =
+                        cssRotDeg === 90 ? rawDy : cssRotDeg === -90 ? -rawDy : rawDx;
+                      const effDy =
+                        cssRotDeg === 90 ? -rawDx : cssRotDeg === -90 ? rawDx : rawDy;
                       const maxYPct = isLandscapeStage ? 84 : 85;
                       const maxXPct = isLandscapeStage ? 78 : 92;
                       const nextXPct = Math.min(
@@ -3864,7 +4320,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             onPointerDown={(e) => {
                               e.stopPropagation();
                               capturePointerSafe(e.currentTarget, e.pointerId);
-                              const coord = cssRotated90 ? -e.clientX : e.clientY;
+                              const coord =
+                                cssRotDeg === 90
+                                  ? -e.clientX
+                                  : cssRotDeg === -90
+                                  ? e.clientX
+                                  : e.clientY;
                               wheelDragRef.current = {
                                 active: true,
                                 lastY: coord,
@@ -3874,7 +4335,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             onPointerMove={(e) => {
                               e.stopPropagation();
                               if (!wheelDragRef.current.active) return;
-                              const coord = cssRotated90 ? -e.clientX : e.clientY;
+                              const coord =
+                                cssRotDeg === 90
+                                  ? -e.clientX
+                                  : cssRotDeg === -90
+                                  ? e.clientX
+                                  : e.clientY;
                               const dy = coord - wheelDragRef.current.lastY;
                               wheelDragRef.current.lastY = coord;
                               const offset = Math.max(
@@ -4427,6 +4893,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleHostCursorHidden={onToggleHostCursorHidden}
                     hiDpiOverride={activeHiDpiOverride}
                     onChangeHiDpiOverride={handleChangeHiDpiOverride}
+                    savedDisplayResPolicy={activeSavedResPolicy}
+                    displayModesRefreshNonce={displayModesRefreshNonce}
+                    onRequestDisplayResolution={handleRequestDisplayResolution}
+                    onClearDisplayResolutionPolicy={handleClearDisplayResolutionPolicy}
                     onTrackVirtualDisplay={onTrackVirtualDisplay}
                     onUntrackVirtualDisplay={onUntrackVirtualDisplay}
                     onSendKeyCombo={onSendKeyCombo}
@@ -4556,6 +5026,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           </button>
         </div>
       )}
+      <DisplayResolutionScopeModal
+        t={t}
+        open={pendingResScopeSpec != null}
+        spec={pendingResScopeSpec}
+        currentSavedPolicy={activeSavedResPolicy}
+        busy={applyingResScope}
+        onSelectScope={(scope) => {
+          if (pendingResScopeSpec) {
+            void executeDisplayResolutionWithScope(pendingResScopeSpec, scope);
+          }
+        }}
+        onCancel={() => {
+          if (!applyingResScope) {
+            setPendingResScopeSpec(null);
+          }
+        }}
+      />
       <StageCanvasRecorderOverlay
         t={t}
         canvasRef={canvasRef}
