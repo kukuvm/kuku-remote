@@ -145,6 +145,25 @@ pub fn route_point_to_portal_stream<'a>(
     Some((chosen, lx, ly))
 }
 
+// A monitor selected before Portal Start may still identify a node only
+// by its original reported rectangle. Reuse that identity, not its old size.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn route_point_to_current_portal_stream<'a>(
+    streams: &'a [PortalStreamInfo],
+    original: &[PortalStreamInfo],
+    monitor: &DesktopMonitorInfo,
+    x: i32,
+    y: i32,
+) -> Option<(&'a PortalStreamInfo, f64, f64)> {
+    if monitor.id == crate::desktop_host::ALL_MONITORS_TARGET_ID {
+        return route_point_to_portal_stream(streams, monitor, x, y);
+    }
+    let selected = select_portal_stream_for_monitor(original, monitor)?;
+    let stream = streams.iter().find(|s| s.node_id == selected.node_id)?;
+    let (lx, ly) = map_monitor_point_to_portal_logical(stream, x, y);
+    Some((stream, lx, ly))
+}
+
 // ============================================================================
 // Dynamic `libei.so.1` Bindings (`#[cfg(target_os = "linux")]`)
 // ============================================================================
@@ -589,8 +608,8 @@ impl EisClientInner {
     fn find_abs_target(
         &self,
         stream: &PortalStreamInfo,
-        lx: f64,
-        ly: f64,
+        original: Option<&PortalStreamInfo>,
+        (lx, ly): (f64, f64),
     ) -> Option<(*mut c_void, f64, f64)> {
         let scale_to_region = |reg: &EiRegionBox| -> (f64, f64) {
             let rx =
@@ -613,15 +632,19 @@ impl EisClientInner {
             }
         }
 
-        for dev in self.devices.iter().filter(|d| d.resumed && d.has_abs_ptr) {
-            if let Some(reg) = dev.regions.iter().find(|r| {
-                i64::from(r.x) == i64::from(stream.logical_x)
-                    && i64::from(r.y) == i64::from(stream.logical_y)
-                    && r.w == stream.logical_w
-                    && r.h == stream.logical_h
-            }) {
-                let (rx, ry) = scale_to_region(reg);
-                return Some((dev.ptr, rx, ry));
+        // EIS can still expose the previous region while PipeWire has already
+        // switched format. Keep the same stream identity in that transition.
+        for bounds in std::iter::once(stream).chain(original.filter(|s| *s != stream)) {
+            for dev in self.devices.iter().filter(|d| d.resumed && d.has_abs_ptr) {
+                if let Some(reg) = dev.regions.iter().find(|r| {
+                    i64::from(r.x) == i64::from(bounds.logical_x)
+                        && i64::from(r.y) == i64::from(bounds.logical_y)
+                        && r.w == bounds.logical_w
+                        && r.h == bounds.logical_h
+                }) {
+                    let (rx, ry) = scale_to_region(reg);
+                    return Some((dev.ptr, rx, ry));
+                }
             }
         }
 
@@ -643,13 +666,13 @@ impl EisClientInner {
     fn inject_abs_and_buttons(
         &mut self,
         stream: &PortalStreamInfo,
-        lx: f64,
-        ly: f64,
+        original: Option<&PortalStreamInfo>,
+        (lx, ly): (f64, f64),
         prev_btns: u8,
         cur_btns: u8,
     ) -> bool {
         self.pump_events(0);
-        let Some((dev_ptr, ax, ay)) = self.find_abs_target(stream, lx, ly) else {
+        let Some((dev_ptr, ax, ay)) = self.find_abs_target(stream, original, (lx, ly)) else {
             return false;
         };
         let ts = self.now_us();
@@ -1002,6 +1025,7 @@ impl PortalInputDispatcher {
     pub fn dispatch_packet(
         &self,
         monitor: &DesktopMonitorInfo,
+        current_streams: &[PortalStreamInfo],
         state: &mut DesktopInputState,
         packet: &KrpInputPacket,
         wheel_clicks: (i32, i32),
@@ -1050,14 +1074,15 @@ impl PortalInputDispatcher {
                     }
                     ok
                 } else {
-                    let Some((stream, lx, ly)) =
-                        route_point_to_portal_stream(&self.streams, monitor, *x_or_dx, *y_or_dy)
-                    else {
+                    let Some((stream, lx, ly)) = route_point_to_current_portal_stream(
+                        current_streams, &self.streams, monitor, *x_or_dx, *y_or_dy,
+                    ) else {
                         return false;
                     };
+                    let original = self.streams.iter().find(|s| s.node_id == stream.node_id);
                     let ok = if let Ok(mut g) = self.eis.lock()
                         && let Some(ref mut eis) = *g
-                        && eis.inject_abs_and_buttons(stream, lx, ly, prev_btns, cur_btns)
+                        && eis.inject_abs_and_buttons(stream, original, (lx, ly), prev_btns, cur_btns)
                     {
                         true
                     } else if self.eis_connected {
@@ -1083,9 +1108,8 @@ impl PortalInputDispatcher {
                         ok
                     };
                     if ok {
-                        let (gx, gy) = map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
-                        state.last_abs_x = gx;
-                        state.last_abs_y = gy;
+                        state.last_abs_x = f64::from(stream.logical_x) + lx;
+                        state.last_abs_y = f64::from(stream.logical_y) + ly;
                         state.seeded_abs = true;
                         state.last_buttons = cur_btns;
                     }

@@ -17,7 +17,7 @@ use std::ptr;
 #[cfg(any(target_os = "linux", test))]
 use std::sync::Mutex;
 #[cfg(any(target_os = "linux", test))]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Condvar, OnceLock};
 #[cfg(any(target_os = "linux", test))]
@@ -167,13 +167,61 @@ fn handle_unfixated_modifier_format(
     }
 }
 
+// Keep width/height coherent while publishing a live format from the PipeWire
+// callback. The first concrete format is the reference for the session's
+// Portal-reported logical size, not itself a logical size.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct NegotiatedDimensions {
+    initial: AtomicU64,
+    current: AtomicU64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl NegotiatedDimensions {
+    fn record(&self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let packed = (u64::from(width) << 32) | u64::from(height);
+        let _ = self.initial.compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire);
+        self.current.swap(packed, Ordering::AcqRel) != packed
+    }
+
+    fn update_logical_size(&self, stream: &mut PortalStreamInfo) {
+        let current = self.current.load(Ordering::Acquire);
+        if current == 0 {
+            return;
+        }
+        let unpack = |packed: u64| ((packed >> 32) as u32, packed as u32);
+        let (width, height) = unpack(current);
+        if !stream.size_reported {
+            (stream.logical_w, stream.logical_h) = (width, height);
+            return;
+        }
+        let initial = self.initial.load(Ordering::Acquire);
+        if current == initial || initial == 0 {
+            return;
+        }
+        // Estimate the changed logical dimensions at the initial scale. Do
+        // not invent a new scale or position from a PipeWire frame size.
+        let (initial_w, initial_h) = unpack(initial);
+        let scale = |logical: u32, physical: u32, initial: u32| {
+            let rounded = (u64::from(logical) * u64::from(physical) + u64::from(initial) / 2)
+                / u64::from(initial);
+            rounded.clamp(1, u64::from(u32::MAX)) as u32
+        };
+        stream.logical_w = scale(stream.logical_w, width, initial_w);
+        stream.logical_h = scale(stream.logical_h, height, initial_h);
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn apply_concrete_negotiated_format(
     negotiated: &Mutex<Option<NegotiatedVideoFormat>>,
     unfixated_since: &Mutex<Option<Instant>>,
     renegotiating_since: &Mutex<Option<Instant>>,
-    negotiated_width: &AtomicU32,
-    negotiated_height: &AtomicU32,
+    dimensions: &NegotiatedDimensions,
     fmt: NegotiatedVideoFormat,
 ) -> bool {
     if let Ok(mut u) = unfixated_since.lock() {
@@ -182,14 +230,7 @@ fn apply_concrete_negotiated_format(
     if let Ok(mut r) = renegotiating_since.lock() {
         *r = None;
     }
-    let mut dims_changed = false;
-    if fmt.width > 0 && fmt.height > 0 {
-        let prev_w = negotiated_width.swap(fmt.width, Ordering::AcqRel);
-        let prev_h = negotiated_height.swap(fmt.height, Ordering::AcqRel);
-        if (prev_w > 0 && prev_w != fmt.width) || (prev_h > 0 && prev_h != fmt.height) {
-            dims_changed = true;
-        }
-    }
+    let dims_changed = dimensions.record(fmt.width, fmt.height);
     if let Ok(mut g) = negotiated.lock() {
         *g = Some(fmt);
     }
@@ -283,8 +324,7 @@ struct StreamCallbackCtx {
     shm_fallback_sent: AtomicBool,
     idle_paused: AtomicBool,
     unexpected_pause_since: Mutex<Option<Instant>>,
-    negotiated_width: AtomicU32,
-    negotiated_height: AtomicU32,
+    dimensions: NegotiatedDimensions,
     cursor_cache: Mutex<CachedCursorBitmap>,
     latest_frame: Mutex<Option<StreamFrameSlot>>,
     frame_cond: Condvar,
@@ -518,8 +558,7 @@ unsafe extern "C" fn on_pw_param_changed(
         &ctx.negotiated,
         &ctx.unfixated_since,
         &ctx.renegotiating_since,
-        &ctx.negotiated_width,
-        &ctx.negotiated_height,
+        &ctx.dimensions,
         fmt,
     );
     if dims_changed {
@@ -1059,8 +1098,7 @@ impl ActivePortalContext {
                 shm_fallback_sent: AtomicBool::new(false),
                 idle_paused: AtomicBool::new(false),
                 unexpected_pause_since: Mutex::new(None),
-                negotiated_width: AtomicU32::new(0),
-                negotiated_height: AtomicU32::new(0),
+                dimensions: NegotiatedDimensions::default(),
                 cursor_cache: Mutex::new(CachedCursorBitmap::default()),
                 latest_frame: Mutex::new(None),
                 frame_cond: Condvar::new(),
@@ -1209,24 +1247,18 @@ impl ActivePortalContext {
         unsafe { (self.lib.pw_thread_loop_unlock)(self.pw_loop) };
     }
 
-    fn current_monitors(&self) -> Vec<DesktopMonitorInfo> {
-        let mut mons = portal_streams_to_monitors(&self.portal.streams);
-        for (mon, s) in mons.iter_mut().zip(self.portal.streams.iter()) {
-            // The compositor's reported logical rectangle also drives input;
-            // PipeWire supplies physical frame size, not a replacement layout.
-            if s.size_reported {
-                continue;
-            }
-            if let Some(slot) = self.streams.get(&s.node_id) {
-                let nw = slot.ctx.negotiated_width.load(Ordering::Acquire);
-                let nh = slot.ctx.negotiated_height.load(Ordering::Acquire);
-                if nw > 0 && nh > 0 {
-                    mon.width = nw;
-                    mon.height = nh;
-                }
+    fn current_streams(&self) -> Vec<PortalStreamInfo> {
+        let mut streams = self.portal.streams.clone();
+        for stream in &mut streams {
+            if let Some(slot) = self.streams.get(&stream.node_id) {
+                slot.ctx.dimensions.update_logical_size(stream);
             }
         }
-        mons
+        streams
+    }
+
+    fn current_monitors(&self) -> Vec<DesktopMonitorInfo> {
+        portal_streams_to_monitors(&self.current_streams())
     }
 
     fn is_healthy(&self) -> bool {
@@ -1643,7 +1675,7 @@ pub fn try_dispatch_portal_input(
     packet: &KrpInputPacket,
     wheel_clicks: (i32, i32),
 ) -> bool {
-    let disp = {
+    let (disp, streams) = {
         let Ok(g) = portal_mgr().lock() else {
             return false;
         };
@@ -1653,12 +1685,22 @@ pub fn try_dispatch_portal_input(
         if !ctx.is_healthy() {
             return false;
         }
-        ctx.input_dispatcher.clone()
+        let Some(disp) = ctx.input_dispatcher.clone() else {
+            return false;
+        };
+        let streams = if matches!(packet, KrpInputPacket::PointerMouse { relative: false, .. }) {
+            ctx.current_streams()
+        } else {
+            Vec::new()
+        };
+        (disp, streams)
     };
-    let Some(disp) = disp else {
-        return false;
-    };
-    disp.dispatch_packet(monitor, state, packet, wheel_clicks)
+    // Route against the same geometry as the composite, including immediately
+    // after a format change if the caller still has the previous canvas bounds.
+    let live_all = (monitor.id == crate::desktop_host::ALL_MONITORS_TARGET_ID && !streams.is_empty())
+        .then(|| compute_virtual_desktop_bounds(&portal_streams_to_monitors(&streams)))
+        .flatten();
+    disp.dispatch_packet(live_all.as_ref().unwrap_or(monitor), &streams, state, packet, wheel_clicks)
 }
 
 #[cfg(target_os = "linux")]
@@ -1726,6 +1768,82 @@ mod tests {
     }
 
     #[test]
+    fn live_portal_resize_keeps_fractional_scale_and_original_position() {
+        let original = super::super::portal_dbus::build_portal_stream_info(
+            7, Some((-1706, 80)), Some((1706, 960)), None, Some("DP-1".into()),
+        );
+        let geometry = NegotiatedDimensions::default();
+        assert!(geometry.record(2560, 1440));
+        assert!(!geometry.record(2560, 1440));
+        let mut current = original.clone();
+        geometry.update_logical_size(&mut current);
+        assert_eq!(current, original);
+
+        assert!(!geometry.record(1920, 0));
+        assert!(geometry.record(1920, 1080));
+        geometry.update_logical_size(&mut current);
+        assert_eq!((current.logical_w, current.logical_h), (1280, 720));
+        assert_eq!((current.logical_x, current.logical_y), (-1706, 80));
+        assert_eq!(current.mapping_id.as_deref(), Some("DP-1"));
+
+        let mut restored = original.clone();
+        assert!(geometry.record(2560, 1440));
+        geometry.update_logical_size(&mut restored);
+        assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn portal_without_reported_size_follows_each_concrete_format() {
+        let original = super::super::portal_dbus::build_portal_stream_info(
+            8, None, None, None, None,
+        );
+        let geometry = NegotiatedDimensions::default();
+        let mut initial = original.clone();
+        geometry.update_logical_size(&mut initial);
+        assert_eq!(initial, original);
+        assert!(geometry.record(1024, 600));
+        geometry.update_logical_size(&mut initial);
+        assert_eq!((initial.logical_w, initial.logical_h), (1024, 600));
+        assert!(geometry.record(1920, 1080));
+        let mut latest = original;
+        geometry.update_logical_size(&mut latest);
+        assert_eq!((latest.logical_w, latest.logical_h), (1920, 1080));
+        assert!(!latest.size_reported);
+    }
+
+    #[test]
+    fn resized_stream_drives_both_desktop_canvas_and_absolute_input() {
+        use super::super::portal_dbus::build_portal_stream_info;
+        use super::super::portal_input::route_point_to_current_portal_stream;
+        let original = [
+            build_portal_stream_info(77, Some((-100, 0)), Some((100, 100)), None, None),
+            build_portal_stream_info(88, Some((0, 0)), Some((100, 100)), None, None),
+        ];
+        let geometry = NegotiatedDimensions::default();
+        assert!(geometry.record(150, 150));
+        assert!(geometry.record(300, 180));
+        let mut current = original.clone();
+        geometry.update_logical_size(&mut current[1]);
+        let monitors = portal_streams_to_monitors(&current);
+        let canvas = crate::desktop_host::compute_virtual_desktop_bounds(&monitors).unwrap();
+        assert_eq!((canvas.origin_x, canvas.width, canvas.height), (-100, 300, 120));
+        let (stream, x, y) = route_point_to_current_portal_stream(
+            &current, &original, &canvas, 65_535, 65_535,
+        ).unwrap();
+        assert_eq!((stream.node_id, x, y), (88, 199.0, 119.0));
+
+        // Legacy pre-Portal selection uses the old rectangle to identify the
+        // connector, yet the last pixel must map to the live logical size.
+        let mut preportal = portal_streams_to_monitors(&original).remove(1);
+        preportal.native_id = 12345;
+        preportal.name = "Display 2 · eDP-1 [niri]".into();
+        let (stream, x, y) = route_point_to_current_portal_stream(
+            &current, &original, &preportal, 65_535, 65_535,
+        ).unwrap();
+        assert_eq!((stream.node_id, x, y), (88, 199.0, 119.0));
+    }
+
+    #[test]
     fn param_null_and_unfixated_renegotiation_reset_state_and_allow_shm_fallback() {
         let now = Instant::now();
         let old_fmt = NegotiatedVideoFormat {
@@ -1741,8 +1859,8 @@ mod tests {
         let shm_fallback_sent = AtomicBool::new(true);
         let dmabuf_fail_streak = AtomicU32::new(2);
         let renegotiating_since = Mutex::new(None);
-        let negotiated_width = AtomicU32::new(1024);
-        let negotiated_height = AtomicU32::new(600);
+        let dimensions = NegotiatedDimensions::default();
+        assert!(dimensions.record(1024, 600));
 
         // 1. PipeWire clears SPA_PARAM_FORMAT on mode switch (1024x600 -> 1920x1080)
         reset_stream_format_on_param_null(
@@ -1798,13 +1916,15 @@ mod tests {
             &negotiated,
             &unfixated_since,
             &renegotiating_since,
-            &negotiated_width,
-            &negotiated_height,
+            &dimensions,
             new_fmt.clone(),
         );
         assert!(changed);
-        assert_eq!(negotiated_width.load(Ordering::Acquire), 1920);
-        assert_eq!(negotiated_height.load(Ordering::Acquire), 1080);
+        let mut portal = super::super::portal_dbus::build_portal_stream_info(
+            10, None, Some((1024, 600)), None, None,
+        );
+        dimensions.update_logical_size(&mut portal);
+        assert_eq!((portal.logical_w, portal.logical_h), (1920, 1080));
         assert!(unfixated_since.lock().unwrap().is_none());
         assert!(renegotiating_since.lock().unwrap().is_none());
         assert_eq!(negotiated.lock().unwrap().as_ref(), Some(&new_fmt));
