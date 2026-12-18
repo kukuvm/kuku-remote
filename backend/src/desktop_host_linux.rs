@@ -15,6 +15,9 @@
 use super::*;
 
 #[cfg(any(target_os = "linux", test))]
+use crate::linux::portal_input::extract_connector_from_monitor_name;
+
+#[cfg(any(target_os = "linux", test))]
 use kuku_proto::CursorShapeKind;
 #[cfg(target_os = "linux")]
 use kuku_proto::NavActionCode;
@@ -1807,6 +1810,11 @@ pub fn invalidate_monitor_cache() {
     {
         g.fetched_at = None;
     }
+    if let Some(cache) = NIRI_LAYOUT_CACHE.get()
+        && let Ok(mut snapshot) = cache.lock()
+    {
+        *snapshot = None;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2020,6 +2028,92 @@ pub fn parse_sway_outputs_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
     out
 }
 
+/// niri's IPC rectangles already include fractional scale and output transforms.
+#[cfg(any(target_os = "linux", test))]
+fn parse_niri_outputs_json(raw: &[u8]) -> Vec<DesktopMonitorInfo> {
+    // The IPC object order is not guaranteed. Keep display ordinals stable across polls.
+    let Ok(outputs) = serde_json::from_slice::<std::collections::BTreeMap<String, serde_json::Value>>(raw)
+    else {
+        return Vec::new();
+    };
+    let mut monitors = Vec::new();
+    for (connector, output) in outputs {
+        let Some(logical) = output.get("logical").filter(|it| it.is_object()) else {
+            continue; // disabled output
+        };
+        let dim = |key: &str| u32::try_from(logical.get(key)?.as_u64()?).ok().filter(|&v| v > 0);
+        let pos = |key: &str| i32::try_from(logical.get(key)?.as_i64()?).ok();
+        let (Some(width), Some(height), Some(origin_x), Some(origin_y)) =
+            (dim("width"), dim("height"), pos("x"), pos("y"))
+        else {
+            continue;
+        };
+        if connector.is_empty() || connector.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let refresh_rate = output
+            .get("current_mode")
+            .and_then(|v| usize::try_from(v.as_u64()?).ok())
+            .and_then(|mode| output.get("modes")?.get(mode)?.get("refresh_rate")?.as_u64())
+            .map(|mhz| ((mhz as f64) / 1000.0).round().clamp(1.0, 500.0) as u32)
+            .unwrap_or(60);
+        let idx = monitors.len();
+        let primary = idx == 0;
+        let suffix = if primary { " (Primary)" } else { "" };
+        monitors.push(DesktopMonitorInfo {
+            id: format!("display-{idx}"),
+            name: format!("Display {} · {connector} [niri]{suffix}", idx + 1),
+            width,
+            height,
+            origin_x,
+            origin_y,
+            refresh_rate,
+            is_primary: primary,
+            is_virtual: connector.starts_with("HEADLESS-") || connector.starts_with("Virtual-"),
+            native_id: fnv1a_str_id(&connector),
+        });
+    }
+    monitors
+}
+
+#[cfg(target_os = "linux")]
+struct NiriLayoutSnapshot {
+    checked_at: Instant,
+    monitors: Vec<DesktopMonitorInfo>,
+}
+
+#[cfg(target_os = "linux")]
+static NIRI_LAYOUT_CACHE: OnceLock<Mutex<Option<NiriLayoutSnapshot>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn niri_logical_monitors() -> Vec<DesktopMonitorInfo> {
+    if non_empty_env("NIRI_SOCKET").is_none()
+        && !non_empty_env("XDG_CURRENT_DESKTOP").is_some_and(|value| {
+            value.split(':').any(|desktop| desktop.eq_ignore_ascii_case("niri"))
+        })
+    {
+        return Vec::new();
+    }
+    let Ok(mut cached) = NIRI_LAYOUT_CACHE.get_or_init(|| Mutex::new(None)).lock() else {
+        return Vec::new();
+    };
+    if let Some(snapshot) = cached.as_ref()
+        && snapshot.checked_at.elapsed() < Duration::from_secs(5)
+    {
+        return snapshot.monitors.clone();
+    }
+    let monitors = run_command_stdout_strict_max(
+        "niri", &["msg", "--json", "outputs"], Duration::from_millis(650), 256 * 1024,
+    )
+    .map(|bytes| parse_niri_outputs_json(&bytes))
+    .unwrap_or_default();
+    *cached = Some(NiriLayoutSnapshot {
+        checked_at: Instant::now(),
+        monitors: monitors.clone(),
+    });
+    monitors
+}
+
 #[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     if crate::linux_service::is_linux_prelogin_service_mode() {
@@ -2042,6 +2136,10 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
         let portal_mons = crate::linux::pipewire_capture::list_portal_monitors();
         if !portal_mons.is_empty() {
             return portal_mons;
+        }
+        let niri_mons = niri_logical_monitors();
+        if !niri_mons.is_empty() {
+            return niri_mons;
         }
         if (non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some() || command_exists("hyprctl"))
             && let Some(stdout) =
@@ -3316,16 +3414,6 @@ impl Drop for X11CaptureSession {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn extract_connector_from_monitor_name(name: &str) -> Option<&str> {
-    let after_dot = name.split("·").nth(1)?.trim();
-    let conn = after_dot.split_whitespace().next()?.trim();
-    if conn.is_empty() || conn.eq_ignore_ascii_case("X11") || conn.eq_ignore_ascii_case("Wayland") {
-        None
-    } else {
-        Some(conn)
-    }
-}
 
 #[cfg(target_os = "linux")]
 fn capture_wayland_grim_ppm(mon: &DesktopMonitorInfo) -> Option<(u32, u32, Vec<u8>)> {
@@ -5491,6 +5579,35 @@ fn dispatch_input_cli_fallback(
     }
 }
 
+/// A portal session may capture only one screen; the uinput device still spans
+/// every niri output. Identify the captured monitor before converting to EV_ABS.
+#[cfg(any(target_os = "linux", test))]
+fn niri_uinput_target<'a>(
+    monitor: &'a DesktopMonitorInfo,
+    outputs: &'a [DesktopMonitorInfo],
+) -> Option<&'a DesktopMonitorInfo> {
+    if outputs.is_empty() {
+        return None;
+    }
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        // Retain the selected canvas bounds; the mapping denominator spans all outputs.
+        return Some(monitor);
+    }
+    let connector = extract_connector_from_monitor_name(&monitor.name);
+    if let Some(output) = outputs.iter().find(|m| {
+        (monitor.name.contains(" [niri]") && m.native_id == monitor.native_id)
+            || connector.is_some_and(|name| extract_connector_from_monitor_name(&m.name) == Some(name))
+    }) {
+        return Some(output);
+    }
+    let mut matches = outputs.iter().filter(|m| {
+        (m.origin_x, m.origin_y, m.width, m.height)
+            == (monitor.origin_x, monitor.origin_y, monitor.width, monitor.height)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() { None } else { Some(first) }
+}
+
 #[cfg(target_os = "linux")]
 fn try_dispatch_via_uinput(
     monitor: &DesktopMonitorInfo,
@@ -5520,9 +5637,22 @@ fn try_dispatch_via_uinput(
                 }
                 ok
             } else {
-                let all_mons = list_monitors();
+                let compositor = if is_wayland_session()
+                    && !crate::linux_service::is_linux_prelogin_service_mode()
+                {
+                    niri_logical_monitors()
+                } else {
+                    Vec::new()
+                };
+                let fallback;
+                let (target, outputs) = if let Some(target) = niri_uinput_target(monitor, &compositor) {
+                    (target, compositor.as_slice())
+                } else {
+                    fallback = list_monitors();
+                    (monitor, fallback.as_slice())
+                };
                 let (abs_x, abs_y) =
-                    map_monitor_point_to_uinput_abs(monitor, &all_mons, *x_or_dx, *y_or_dy);
+                    map_monitor_point_to_uinput_abs(target, outputs, *x_or_dx, *y_or_dy);
                 let ok = with_uinput_injector(|inj| {
                     if inj.inject_pointer_abs(abs_x, abs_y, cur_btns) {
                         Ok(())
@@ -5532,7 +5662,7 @@ fn try_dispatch_via_uinput(
                 })
                 .is_some();
                 if ok {
-                    let (gx, gy) = super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                    let (gx, gy) = super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
                     state.last_abs_x = gx;
                     state.last_abs_y = gy;
                     state.seeded_abs = true;
@@ -8822,6 +8952,44 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert_eq!((mons[2].width, mons[2].height), (1600, 900));
         assert_eq!((mons[2].origin_x, mons[2].origin_y), (4480, -120));
         assert_eq!(mons[2].refresh_rate, 90);
+    }
+
+    #[test]
+    fn niri_layout_maps_rotated_and_fractionally_scaled_outputs() {
+        let raw = br#"{
+          "eDP-1":{"logical":{"x":1200,"y":1067,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"},"current_mode":0,"modes":[{"width":2560,"height":1600,"refresh_rate":165002}]},
+          "HDMI-A-1":{"logical":{"x":1200,"y":0,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"}},
+          "DP-1":{"logical":{"x":0,"y":0,"width":1200,"height":1920,"scale":1.0,"transform":"90"},"current_mode":0,"modes":[{"width":1920,"height":1200,"refresh_rate":60002}]},
+          "DP-2":{"logical":null},
+          "DP-3":{"logical":{"x":2147483648,"y":0,"width":1,"height":1}}
+        }"#;
+        let out = parse_niri_outputs_json(raw);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].width, out[0].height), (1200, 1920));
+        assert_eq!((out[2].origin_x, out[2].origin_y, out[2].width, out[2].height), (1200, 1067, 1706, 1066));
+        assert_eq!(out[2].refresh_rate, 165);
+        assert_eq!(out[2].native_id, fnv1a_str_id("eDP-1"));
+
+        // Even a portal with only one captured output must normalize against all three.
+        let mut capture = out[2].clone();
+        capture.native_id = 4321; // PipeWire node id, not connector hash
+        capture.name = "Display 1 · eDP-1 [Portal] (Primary)".into();
+        let target = niri_uinput_target(&capture, &out).unwrap();
+        let abs = map_monitor_point_to_uinput_abs(target, &out, 0, 0);
+        assert_eq!(abs, (27071, 32798));
+        assert_ne!(abs, map_monitor_point_to_uinput_abs(&capture, &[capture.clone()], 0, 0));
+        assert_eq!(map_monitor_point_to_uinput_abs(target, &out, 65535, 65535), (65535, 65535));
+    }
+
+    #[test]
+    fn niri_layout_retains_signed_origins_and_skips_invalid_output() {
+        let raw = br#"{"Virtual-1":{"logical":{"x":-1280,"y":-720,"width":1280,"height":720}},
+            "DP-2":{"logical":{"x":0,"y":0,"width":0,"height":1080}}}"#;
+        let out = parse_niri_outputs_json(raw);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].origin_x, out[0].origin_y), (-1280, -720));
+        assert!(out[0].is_virtual);
+        assert!(parse_niri_outputs_json(b"not json").is_empty());
     }
 
     #[test]

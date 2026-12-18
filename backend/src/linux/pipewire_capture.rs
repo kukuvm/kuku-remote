@@ -1212,6 +1212,11 @@ impl ActivePortalContext {
     fn current_monitors(&self) -> Vec<DesktopMonitorInfo> {
         let mut mons = portal_streams_to_monitors(&self.portal.streams);
         for (mon, s) in mons.iter_mut().zip(self.portal.streams.iter()) {
+            // The compositor's reported logical rectangle also drives input;
+            // PipeWire supplies physical frame size, not a replacement layout.
+            if s.size_reported {
+                continue;
+            }
             if let Some(slot) = self.streams.get(&s.node_id) {
                 let nw = slot.ctx.negotiated_width.load(Ordering::Acquire);
                 let nh = slot.ctx.negotiated_height.load(Ordering::Acquire);
@@ -1566,13 +1571,9 @@ pub fn capture_portal_monitor_arc(
             return None;
         }
 
-        let stream_info = ctx
-            .portal
-            .streams
-            .iter()
-            .find(|s| u64::from(s.node_id) == monitor.native_id)
-            .or_else(|| ctx.portal.streams.first())?
-            .clone();
+        let stream_info =
+            super::portal_input::select_portal_stream_for_monitor(&ctx.portal.streams, monitor)?
+                .clone();
         ctx.set_active_streams(&[stream_info.node_id]);
 
         let cursor_is_metadata = ctx.portal.cursor_mode_used == PORTAL_CURSOR_METADATA;
@@ -1712,6 +1713,8 @@ mod tests {
             logical_y: 0,
             logical_w: 2560,
             logical_h: 1440,
+            position_reported: true,
+            size_reported: true,
             source_type: 1,
             mapping_id: Some("eDP-1".into()),
         }];

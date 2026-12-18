@@ -67,6 +67,45 @@ pub fn map_monitor_point_to_portal_logical(
     (lx, ly)
 }
 
+pub(crate) fn extract_connector_from_monitor_name(name: &str) -> Option<&str> {
+    let after_dot = name.split("·").nth(1)?.trim();
+    let conn = after_dot.split_whitespace().next()?.trim();
+    if conn.is_empty() || conn.eq_ignore_ascii_case("X11") || conn.eq_ignore_ascii_case("Wayland") {
+        None
+    } else {
+        Some(conn)
+    }
+}
+
+/// Keep capture and input on the same portal stream. During niri startup a
+/// selected connector can predate the PipeWire node assignment.
+pub(super) fn select_portal_stream_for_monitor<'a>(
+    streams: &'a [PortalStreamInfo],
+    monitor: &DesktopMonitorInfo,
+) -> Option<&'a PortalStreamInfo> {
+    if let Some(stream) = streams.iter().find(|s| u64::from(s.node_id) == monitor.native_id) {
+        return Some(stream);
+    }
+    if !monitor.name.contains(" [niri]") {
+        return streams.first();
+    }
+    let connector = extract_connector_from_monitor_name(&monitor.name)?;
+    let uniquely = |match_id: bool| {
+        let mut matches = streams.iter().filter(|s| {
+            if match_id {
+                s.mapping_id.as_deref() == Some(connector)
+            } else {
+                s.position_reported && s.size_reported
+                    && (s.logical_x, s.logical_y, s.logical_w, s.logical_h)
+                        == (monitor.origin_x, monitor.origin_y, monitor.width, monitor.height)
+            }
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() { None } else { Some(first) }
+    };
+    uniquely(true).or_else(|| uniquely(false))
+}
+
 /// Maps normalized `[0..=65535]` KRP coordinates (single monitor or `"desktop-all"`) into the
 /// matching `PortalStreamInfo` and its local logical `(x, y)`.
 pub fn route_point_to_portal_stream<'a>(
@@ -79,10 +118,7 @@ pub fn route_point_to_portal_stream<'a>(
         return None;
     }
     if monitor.id != crate::desktop_host::ALL_MONITORS_TARGET_ID {
-        let stream = streams
-            .iter()
-            .find(|s| u64::from(s.node_id) == monitor.native_id)
-            .or_else(|| streams.first())?;
+        let stream = select_portal_stream_for_monitor(streams, monitor)?;
         let (lx, ly) = map_monitor_point_to_portal_logical(stream, raw_x, raw_y);
         return Some((stream, lx, ly));
     }
@@ -1180,6 +1216,8 @@ mod tests {
             logical_y: 0,
             logical_w: 2560,
             logical_h: 1440,
+            position_reported: true,
+            size_reported: true,
             source_type: 1,
             mapping_id: Some("DP-1".into()),
         };
@@ -1194,6 +1232,33 @@ mod tests {
     }
 
     #[test]
+    fn niri_capture_and_input_choose_the_matching_portal_stream() {
+        use crate::linux::portal_dbus::build_portal_stream_info;
+        let screen = DesktopMonitorInfo {
+            id: "display-2".into(),
+            name: "Display 3 · eDP-1 [niri]".into(),
+            width: 1706,
+            height: 1066,
+            origin_x: 1200,
+            origin_y: 1067,
+            refresh_rate: 165,
+            is_primary: false,
+            is_virtual: false,
+            native_id: u64::MAX,
+        };
+        let other = build_portal_stream_info(40, Some((0, 0)), Some((1200, 1920)), None, None);
+        let selected = build_portal_stream_info(41, Some((1200, 1067)), Some((1706, 1066)), None, Some("opaque-eis-id".into()));
+        let by_id = build_portal_stream_info(42, None, None, None, Some("eDP-1".into()));
+        let mixed = [other.clone(), selected.clone(), by_id];
+        assert_eq!(select_portal_stream_for_monitor(&mixed, &screen).unwrap().node_id, 42);
+        let by_rectangle = [other.clone(), selected.clone()];
+        let (stream, x, y) = route_point_to_portal_stream(&by_rectangle, &screen, 65_535, 65_535).unwrap();
+        assert_eq!((stream.node_id, x, y), (41, 1705.0, 1065.0));
+        assert!(select_portal_stream_for_monitor(std::slice::from_ref(&other), &screen).is_none());
+        assert!(select_portal_stream_for_monitor(&[other, selected.clone(), selected], &screen).is_none());
+    }
+
+    #[test]
     fn desktop_all_routes_normalized_krp_clicks_to_correct_portal_stream() {
         let streams = vec![
             PortalStreamInfo {
@@ -1202,6 +1267,8 @@ mod tests {
                 logical_y: 0,
                 logical_w: 1920,
                 logical_h: 1080,
+                position_reported: true,
+                size_reported: true,
                 source_type: 1,
                 mapping_id: None,
             },
@@ -1211,6 +1278,8 @@ mod tests {
                 logical_y: 0,
                 logical_w: 2560,
                 logical_h: 1440,
+                position_reported: true,
+                size_reported: true,
                 source_type: 1,
                 mapping_id: None,
             },

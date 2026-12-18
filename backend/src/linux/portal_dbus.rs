@@ -71,6 +71,8 @@ pub struct PortalStreamInfo {
     pub logical_y: i32,
     pub logical_w: u32,
     pub logical_h: u32,
+    pub position_reported: bool,
+    pub size_reported: bool,
     pub source_type: u32,
     pub mapping_id: Option<String>,
 }
@@ -232,6 +234,8 @@ pub fn build_portal_stream_info(
         logical_y,
         logical_w: u32::try_from(raw_w.max(1)).unwrap_or(1920),
         logical_h: u32::try_from(raw_h.max(1)).unwrap_or(1080),
+        position_reported: pos.is_some(),
+        size_reported: size.is_some_and(|(w, h)| w > 0 && h > 0),
         source_type: source_type.unwrap_or(PORTAL_SOURCE_MONITOR),
         mapping_id: mapping_id.filter(|s| !s.trim().is_empty()),
     }
