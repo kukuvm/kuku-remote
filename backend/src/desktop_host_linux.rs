@@ -1794,6 +1794,7 @@ static LINUX_TOPOLOGY_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(target_os = "linux")]
 struct MonitorCacheState {
+    generation: u64,
     fetched_at: Option<Instant>,
     has_initial_snapshot: bool,
     topology_sig: u64,
@@ -1805,15 +1806,16 @@ static LINUX_MONITOR_CACHE: OnceLock<Mutex<MonitorCacheState>> = OnceLock::new()
 
 #[cfg(target_os = "linux")]
 pub fn invalidate_monitor_cache() {
+    if let Some(cache) = NIRI_LAYOUT_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.invalidate();
+    }
     if let Some(lk) = LINUX_MONITOR_CACHE.get()
         && let Ok(mut g) = lk.lock()
     {
+        g.generation = g.generation.wrapping_add(1);
         g.fetched_at = None;
-    }
-    if let Some(cache) = NIRI_LAYOUT_CACHE.get()
-        && let Ok(mut snapshot) = cache.lock()
-    {
-        *snapshot = None;
     }
 }
 
@@ -2077,41 +2079,94 @@ fn parse_niri_outputs_json(raw: &[u8]) -> Vec<DesktopMonitorInfo> {
 }
 
 #[cfg(target_os = "linux")]
-struct NiriLayoutSnapshot {
-    checked_at: Instant,
-    monitors: Vec<DesktopMonitorInfo>,
+const NIRI_PROBE_RETRY: Duration = Duration::from_millis(250);
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct NiriLayoutCache {
+    generation: u64,
+    probing: bool,
+    snapshot: Option<(Instant, Vec<DesktopMonitorInfo>)>,
+    retry_after: Option<Instant>,
 }
 
 #[cfg(target_os = "linux")]
-static NIRI_LAYOUT_CACHE: OnceLock<Mutex<Option<NiriLayoutSnapshot>>> = OnceLock::new();
+impl NiriLayoutCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.snapshot = None;
+        self.retry_after = None;
+    }
+
+    fn get_or_probe(
+        cache: &Mutex<Self>,
+        probe: impl FnOnce() -> Vec<DesktopMonitorInfo>,
+    ) -> Vec<DesktopMonitorInfo> {
+        let generation = {
+            let Ok(mut cached) = cache.lock() else {
+                return Vec::new();
+            };
+            let now = Instant::now();
+            if let Some((checked_at, monitors)) = &cached.snapshot
+                && now.saturating_duration_since(*checked_at) < Duration::from_secs(5)
+            {
+                return monitors.clone();
+            }
+            if cached.probing || cached.retry_after.is_some_and(|retry| now < retry) {
+                return Vec::new();
+            }
+            cached.probing = true;
+            cached.generation
+        };
+
+        // Never hold the cache mutex while waiting for a compositor subprocess.
+        let monitors = probe();
+        let Ok(mut cached) = cache.lock() else {
+            return Vec::new();
+        };
+        cached.probing = false;
+        if cached.generation != generation {
+            return Vec::new(); // The result belongs to the invalidated topology.
+        }
+        let now = Instant::now();
+        if monitors.is_empty() {
+            cached.snapshot = None;
+            // A slow/missing compositor is not an authoritative empty layout.
+            cached.retry_after = Some(now + NIRI_PROBE_RETRY);
+        } else {
+            cached.snapshot = Some((now, monitors.clone()));
+            cached.retry_after = None;
+        }
+        monitors
+    }
+}
+
+#[cfg(target_os = "linux")]
+static NIRI_LAYOUT_CACHE: OnceLock<Mutex<NiriLayoutCache>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn is_niri_session() -> bool {
+    non_empty_env("NIRI_SOCKET").is_some()
+        || non_empty_env("XDG_CURRENT_DESKTOP").is_some_and(|value| {
+            value.split(':').any(|desktop| desktop.eq_ignore_ascii_case("niri"))
+        })
+}
 
 #[cfg(target_os = "linux")]
 fn niri_logical_monitors() -> Vec<DesktopMonitorInfo> {
-    if non_empty_env("NIRI_SOCKET").is_none()
-        && !non_empty_env("XDG_CURRENT_DESKTOP").is_some_and(|value| {
-            value.split(':').any(|desktop| desktop.eq_ignore_ascii_case("niri"))
-        })
-    {
+    if !is_niri_session() {
         return Vec::new();
     }
-    let Ok(mut cached) = NIRI_LAYOUT_CACHE.get_or_init(|| Mutex::new(None)).lock() else {
-        return Vec::new();
-    };
-    if let Some(snapshot) = cached.as_ref()
-        && snapshot.checked_at.elapsed() < Duration::from_secs(5)
-    {
-        return snapshot.monitors.clone();
-    }
-    let monitors = run_command_stdout_strict_max(
-        "niri", &["msg", "--json", "outputs"], Duration::from_millis(650), 256 * 1024,
+    NiriLayoutCache::get_or_probe(
+        NIRI_LAYOUT_CACHE.get_or_init(|| Mutex::new(NiriLayoutCache::default())),
+        || {
+            run_command_stdout_strict_max(
+                "niri", &["msg", "--json", "outputs"], Duration::from_millis(60), 256 * 1024,
+            )
+            .map(|bytes| parse_niri_outputs_json(&bytes))
+            .unwrap_or_default()
+        },
     )
-    .map(|bytes| parse_niri_outputs_json(&bytes))
-    .unwrap_or_default();
-    *cached = Some(NiriLayoutSnapshot {
-        checked_at: Instant::now(),
-        monitors: monitors.clone(),
-    });
-    monitors
 }
 
 #[cfg(target_os = "linux")]
@@ -2219,6 +2274,7 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         if !has_gui_session() {
             let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
                 Mutex::new(MonitorCacheState {
+                    generation: 0,
                     fetched_at: None,
                     has_initial_snapshot: false,
                     topology_sig: 0,
@@ -2239,22 +2295,36 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
 
         let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
             Mutex::new(MonitorCacheState {
+                generation: 0,
                 fetched_at: None,
                 has_initial_snapshot: false,
                 topology_sig: 0,
                 monitors: Vec::new(),
             })
         });
-        if let Ok(g) = lk.lock()
-            && let Some(ts) = g.fetched_at
-            && ts.elapsed() < Duration::from_millis(5000)
-        {
-            return g.monitors.clone();
-        }
+        // A Wayland/DRM fallback during a transient niri probe failure must not
+        // outlive the retry window. Positive niri layouts are cached separately.
+        let ttl = if is_niri_session() {
+            NIRI_PROBE_RETRY
+        } else {
+            Duration::from_secs(5)
+        };
+        let generation = if let Ok(g) = lk.lock() {
+            if let Some(ts) = g.fetched_at
+                && ts.elapsed() < ttl
+            {
+                return g.monitors.clone();
+            }
+            Some(g.generation)
+        } else {
+            None
+        };
 
         let fresh = query_monitors_uncached();
         let sig = super::hash_monitor_topology(&fresh);
-        if let Ok(mut g) = lk.lock() {
+        if let Ok(mut g) = lk.lock()
+            && generation == Some(g.generation)
+        {
             if g.has_initial_snapshot && g.topology_sig != sig {
                 LINUX_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
             }
@@ -8911,6 +8981,49 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn niri_cache_probe_does_not_hold_mutex_or_publish_invalidated_result() {
+        let cache = Mutex::new(NiriLayoutCache::default());
+        let result = NiriLayoutCache::get_or_probe(&cache, || {
+            // This callback stands in for a slow IPC read. An invalidator can
+            // take the lock, and a second caller does not queue behind the IPC.
+            cache
+                .try_lock()
+                .expect("probe must not hold cache lock")
+                .invalidate();
+            assert!(NiriLayoutCache::get_or_probe(&cache, || panic!("duplicate probe")).is_empty());
+            parse_niri_outputs_json(br#"{"DP-1":{"logical":{"x":0,"y":0,"width":1280,"height":720}}}"#)
+        });
+        assert!(result.is_empty());
+        let result = NiriLayoutCache::get_or_probe(&cache, || {
+            parse_niri_outputs_json(br#"{"DP-2":{"logical":{"x":-50,"y":0,"width":1920,"height":1080}}}"#)
+        });
+        assert_eq!(result[0].origin_x, -50);
+        assert_eq!(
+            NiriLayoutCache::get_or_probe(&cache, || panic!("fresh snapshot should be reused"))[0].width,
+            1920
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn niri_cache_failed_probe_retries_without_positive_ttl() {
+        let cache = Mutex::new(NiriLayoutCache::default());
+        assert!(NiriLayoutCache::get_or_probe(&cache, Vec::new).is_empty());
+        {
+            let mut state = cache.lock().unwrap();
+            assert!(state.snapshot.is_none());
+            let now = Instant::now();
+            assert!(state.retry_after.unwrap() <= now + NIRI_PROBE_RETRY);
+            state.retry_after = Some(now);
+        }
+        let found = NiriLayoutCache::get_or_probe(&cache, || {
+            parse_niri_outputs_json(br#"{"DP-1":{"logical":{"x":0,"y":0,"width":1280,"height":720}}}"#)
+        });
+        assert_eq!(found[0].width, 1280);
+    }
 
     #[test]
     fn parses_xrandr_multi_monitor_primary_first_and_skips_lid_closed_outputs() {
