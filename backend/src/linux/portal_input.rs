@@ -363,6 +363,39 @@ struct EiDeviceEntry {
 #[cfg(target_os = "linux")]
 unsafe impl Send for EiDeviceEntry {}
 
+// A stale EIS region must never redirect a click to the first unrelated
+// display after resize. Require a unique mapping ID or exact live geometry.
+#[cfg(target_os = "linux")]
+fn select_resized_eis_region<'a>(
+    devices: &'a [EiDeviceEntry],
+    stream: &PortalStreamInfo,
+) -> Option<(*mut c_void, &'a EiRegionBox)> {
+    let regions = || {
+        devices
+            .iter()
+            .filter(|dev| dev.resumed && dev.has_abs_ptr)
+            .flat_map(|dev| dev.regions.iter().map(move |reg| (dev.ptr, reg)))
+    };
+    if let Some(mapping_id) = stream.mapping_id.as_deref() {
+        let mut matches = regions().filter(|(_, region)| region.mapping_id.as_deref() == Some(mapping_id));
+        if let Some(found) = matches.next() {
+            return matches.next().is_none().then_some(found);
+        }
+    }
+    if !stream.position_reported {
+        return None;
+    }
+    let mut matches = regions().filter(|(_, region)| {
+        i64::from(region.x) == i64::from(stream.logical_x)
+            && i64::from(region.y) == i64::from(stream.logical_y)
+            && region.w == stream.logical_w
+            && region.h == stream.logical_h
+            && !matches!((&stream.mapping_id, &region.mapping_id), (Some(expected), Some(actual)) if expected != actual)
+    });
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
 #[cfg(target_os = "linux")]
 struct EisClientInner {
     lib: &'static EiLib,
@@ -638,6 +671,14 @@ impl EisClientInner {
             (rx, ry)
         };
 
+        if original.is_some_and(|original| {
+            (original.logical_w, original.logical_h) != (stream.logical_w, stream.logical_h)
+        }) {
+            let (device, region) = select_resized_eis_region(&self.devices, stream)?;
+            let (x, y) = scale_to_region(region);
+            return Some((device, x, y));
+        }
+
         if let Some(ref map_id) = stream.mapping_id {
             for dev in self.devices.iter().filter(|d| d.resumed && d.has_abs_ptr) {
                 if let Some(reg) = dev
@@ -651,19 +692,15 @@ impl EisClientInner {
             }
         }
 
-        // EIS can still expose the previous region while PipeWire has already
-        // switched format. Keep the same stream identity in that transition.
-        for bounds in std::iter::once(stream).chain(original.filter(|s| *s != stream)) {
-            for dev in self.devices.iter().filter(|d| d.resumed && d.has_abs_ptr) {
-                if let Some(reg) = dev.regions.iter().find(|r| {
-                    i64::from(r.x) == i64::from(bounds.logical_x)
-                        && i64::from(r.y) == i64::from(bounds.logical_y)
-                        && r.w == bounds.logical_w
-                        && r.h == bounds.logical_h
-                }) {
-                    let (rx, ry) = scale_to_region(reg);
-                    return Some((dev.ptr, rx, ry));
-                }
+        for dev in self.devices.iter().filter(|d| d.resumed && d.has_abs_ptr) {
+            if let Some(reg) = dev.regions.iter().find(|r| {
+                i64::from(r.x) == i64::from(stream.logical_x)
+                    && i64::from(r.y) == i64::from(stream.logical_y)
+                    && r.w == stream.logical_w
+                    && r.h == stream.logical_h
+            }) {
+                let (rx, ry) = scale_to_region(reg);
+                return Some((dev.ptr, rx, ry));
             }
         }
 
@@ -1247,6 +1284,45 @@ impl PortalInputDispatcher {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resized_eis_stream_never_falls_back_to_an_unrelated_region() {
+        use super::super::portal_dbus::build_portal_stream_info;
+        let mut stream = build_portal_stream_info(
+            77, Some((1920, 0)), Some((1280, 720)), None, Some("right".into()),
+        );
+        let region = |x, w, h, mapping: Option<&str>| EiRegionBox {
+            x, y: 0, w, h, mapping_id: mapping.map(str::to_owned),
+        };
+        let mut devices = [EiDeviceEntry {
+            ptr: std::ptr::null_mut(),
+            resumed: true,
+            emulating: true,
+            has_rel_ptr: false,
+            has_abs_ptr: true,
+            has_kbd: false,
+            has_btn: false,
+            has_scroll: false,
+            regions: vec![region(0, 1280, 720, Some("left")), region(1920, 1024, 600, None)],
+        }];
+        assert!(select_resized_eis_region(&devices, &stream).is_none());
+
+        // A proven mapping remains usable while the EIS region is still old.
+        devices[0].regions[1].mapping_id = Some("right".into());
+        assert_eq!(select_resized_eis_region(&devices, &stream).unwrap().1.x, 1920);
+        devices[0].regions[0].mapping_id = Some("right".into());
+        assert!(select_resized_eis_region(&devices, &stream).is_none());
+
+        // Without a mapping ID, only the unique current rectangle is safe.
+        devices[0].regions[0].mapping_id = Some("left".into());
+        devices[0].regions[1] = region(1920, 1280, 720, None);
+        stream.mapping_id = None;
+        assert_eq!(select_resized_eis_region(&devices, &stream).unwrap().1.x, 1920);
+        let duplicate = devices[0].regions[1].clone();
+        devices[0].regions.push(duplicate);
+        assert!(select_resized_eis_region(&devices, &stream).is_none());
+    }
+
     use super::*;
 
     #[test]
