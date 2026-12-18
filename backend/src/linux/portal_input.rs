@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 #[cfg(target_os = "linux")]
 use zbus::zvariant::Value;
 
-use super::portal_dbus::PortalStreamInfo;
+use super::portal_dbus::{PORTAL_SOURCE_MONITOR, PortalStreamInfo};
 #[cfg(target_os = "linux")]
 use super::portal_dbus::{IFACE_REMOTE_DESKTOP, PORTAL_OBJECT_PATH, build_uncached_portal_proxy};
 use crate::desktop_host::{DesktopMonitorInfo, map_pointer_to_monitor};
@@ -77,33 +77,52 @@ pub(crate) fn extract_connector_from_monitor_name(name: &str) -> Option<&str> {
     }
 }
 
+// Portal mapping IDs can be opaque (for example libei region names). Do not let a
+// rectangle override an ID that explicitly names a different DRM connector.
+fn is_drm_connector_mapping(mapping_id: &str) -> bool {
+    [
+        "DP-", "eDP-", "HDMI-A-", "HDMI-B-", "DVI-I-", "DVI-D-", "DVI-A-", "VGA-", "LVDS-",
+        "DSI-", "DIN-", "TV-", "SVIDEO-", "Composite-", "Component-", "Writeback-", "SPI-",
+        "USB-", "Virtual-", "HEADLESS-",
+    ]
+    .iter()
+    .any(|p| {
+        mapping_id.strip_prefix(p).is_some_and(|indices| {
+            indices.split('-').all(|index| {
+                !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+    })
+}
+
 /// Keep capture and input on the same portal stream. During niri startup a
 /// selected connector can predate the PipeWire node assignment.
 pub(super) fn select_portal_stream_for_monitor<'a>(
     streams: &'a [PortalStreamInfo],
     monitor: &DesktopMonitorInfo,
 ) -> Option<&'a PortalStreamInfo> {
-    if let Some(stream) = streams.iter().find(|s| u64::from(s.node_id) == monitor.native_id) {
-        return Some(stream);
-    }
     if !monitor.name.contains(" [niri]") {
-        return streams.first();
+        return streams
+            .iter()
+            .find(|s| u64::from(s.node_id) == monitor.native_id)
+            .or_else(|| streams.first());
     }
     let connector = extract_connector_from_monitor_name(&monitor.name)?;
-    let uniquely = |match_id: bool| {
-        let mut matches = streams.iter().filter(|s| {
-            if match_id {
-                s.mapping_id.as_deref() == Some(connector)
-            } else {
-                s.position_reported && s.size_reported
-                    && (s.logical_x, s.logical_y, s.logical_w, s.logical_h)
-                        == (monitor.origin_x, monitor.origin_y, monitor.width, monitor.height)
-            }
-        });
-        let first = matches.next()?;
-        if matches.next().is_some() { None } else { Some(first) }
-    };
-    uniquely(true).or_else(|| uniquely(false))
+    let monitor_streams = || streams.iter().filter(|s| s.source_type == PORTAL_SOURCE_MONITOR);
+    // The pre-Portal niri native_id is a connector hash, not a PipeWire node.
+    let mut by_connector = monitor_streams().filter(|s| s.mapping_id.as_deref() == Some(connector));
+    if let Some(stream) = by_connector.next() {
+        return by_connector.next().is_none().then_some(stream);
+    }
+    let mut by_rect = monitor_streams().filter(|s| {
+        !s.mapping_id.as_deref().is_some_and(is_drm_connector_mapping)
+            && s.position_reported
+            && s.size_reported
+            && (s.logical_x, s.logical_y, s.logical_w, s.logical_h)
+                == (monitor.origin_x, monitor.origin_y, monitor.width, monitor.height)
+    });
+    let stream = by_rect.next()?;
+    by_rect.next().is_none().then_some(stream)
 }
 
 /// Maps normalized `[0..=65535]` KRP coordinates (single monitor or `"desktop-all"`) into the
@@ -1280,6 +1299,61 @@ mod tests {
         assert_eq!((stream.node_id, x, y), (41, 1705.0, 1065.0));
         assert!(select_portal_stream_for_monitor(std::slice::from_ref(&other), &screen).is_none());
         assert!(select_portal_stream_for_monitor(&[other, selected.clone(), selected], &screen).is_none());
+    }
+
+    #[test]
+    fn niri_stale_target_does_not_retarget_to_single_unidentified_or_conflicting_stream() {
+        use crate::linux::pipewire_capture::portal_streams_to_monitors;
+        use crate::linux::portal_dbus::build_portal_stream_info;
+
+        let screen = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Display 1 · eDP-1 [niri]".into(),
+            width: 1706,
+            height: 1066,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: u64::MAX,
+        };
+        let unidentified = build_portal_stream_info(70, None, None, None, None);
+        let streams = std::slice::from_ref(&unidentified);
+        assert!(select_portal_stream_for_monitor(streams, &screen).is_none());
+        assert!(route_point_to_portal_stream(streams, &screen, 32768, 32768).is_none());
+
+        // A fresh Portal target obtained after listing the authorized session
+        // uses the actual node instead of guessing from an old display ordinal.
+        let other = build_portal_stream_info(69, None, None, None, Some("DP-1".into()));
+        let active_streams = [other, unidentified];
+        let displays = portal_streams_to_monitors(&active_streams);
+        assert_eq!(
+            select_portal_stream_for_monitor(&active_streams, &displays[1])
+                .unwrap()
+                .node_id,
+            70,
+        );
+
+        let conflicting = build_portal_stream_info(
+            71,
+            Some((0, 0)),
+            Some((1706, 1066)),
+            None,
+            Some("DP-1".into()),
+        );
+        let streams = std::slice::from_ref(&conflicting);
+        assert!(select_portal_stream_for_monitor(streams, &screen).is_none());
+        assert!(route_point_to_portal_stream(streams, &screen, 32768, 32768).is_none());
+
+        let window = build_portal_stream_info(
+            72,
+            Some((0, 0)),
+            Some((1706, 1066)),
+            Some(2),
+            Some("eDP-1".into()),
+        );
+        assert!(select_portal_stream_for_monitor(&[window], &screen).is_none());
     }
 
     #[test]

@@ -1334,8 +1334,13 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
     let mut g = portal_mgr()
         .lock()
         .map_err(|_| "portal manager mutex poisoned".to_owned())?;
-    PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
     *g = Some(ctx);
+    PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
+    drop(g);
+    // The ready session's PipeWire nodes replace pre-Portal monitor identities.
+    // Invalidate only after publishing the session and releasing its lock; a
+    // concurrent list_portal_monitors() must be able to see the new nodes.
+    crate::desktop_host::platform::invalidate_monitor_cache();
     Ok(())
 }
 
