@@ -35,6 +35,7 @@ body:
       options:
         - Windows Desktop
         - macOS Desktop
+        - Linux Desktop
         - Linux Headless Server (kuku-remote-agent)
         - Android Phone (full / agent)
         - KuKuVM Android Instance
