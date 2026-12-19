@@ -11694,6 +11694,78 @@ pub async fn set_agent_port_mapping_options(
     }
 }
 
+#[tauri::command]
+pub async fn get_local_emulator_hosting_status(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::emulator::types::EmulatorHostingStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        Ok(kuku_remote_backend::emulator::types::EmulatorHostingStatusView {
+            supported: false,
+            enabled: false,
+            allow_guest_control: false,
+            detected_providers: Vec::new(),
+            adb_available: false,
+            instances: Vec::new(),
+            last_scan_at_ms: 0,
+            last_error: None,
+        })
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let backend = Arc::clone(&state.agent_backend);
+        tokio::task::spawn_blocking(move || backend.emulator_hosting_status())
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn set_local_emulator_hosting_settings(
+    enabled: Option<bool>,
+    allow_guest_control: Option<bool>,
+    hidden_target_ids: Option<Vec<String>>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::emulator::types::EmulatorHostingStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (enabled, allow_guest_control, hidden_target_ids, state);
+        Err("agent host role is not enabled in this edition".into())
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let backend = Arc::clone(&state.agent_backend);
+        let view = tokio::task::spawn_blocking(move || {
+            backend.set_emulator_hosting_settings(enabled, allow_guest_control, hidden_target_ids)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        sync_cloud_mesh_registration_inner(&state);
+        Ok(view)
+    }
+}
+
+#[tauri::command]
+pub async fn rescan_local_emulators(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::emulator::types::EmulatorHostingStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        Err("agent host role is not enabled in this edition".into())
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let backend = Arc::clone(&state.agent_backend);
+        let view = tokio::task::spawn_blocking(move || backend.rescan_local_emulators())
+            .await
+            .map_err(|e| e.to_string())?;
+        sync_cloud_mesh_registration_inner(&state);
+        Ok(view)
+    }
+}
+
 pub(crate) fn relaunch_clean_main_executable() {
     #[cfg(not(mobile))]
     if let Ok(exe) = std::env::current_exe() {

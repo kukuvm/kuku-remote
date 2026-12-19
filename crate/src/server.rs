@@ -1357,6 +1357,16 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     }
     /// Lifecycle hook fired unconditionally when the controller's KRP session disconnects.
     fn on_controller_disconnected(&self, _session_id: &str) {}
+    /// Whether non-same-account guest sessions are allowed to discover, start, stop, or control
+    /// host-managed local Android emulators (`emu:*`). Defaults to `false` (same-account only).
+    fn allows_guest_emulator_control(&self) -> bool {
+        false
+    }
+    /// Lifecycle hook fired when a KRP session subscribes to `target_id` (used to lazily activate
+    /// per-emulator capture/control pipelines on demand).
+    fn on_target_subscribed(&self, _session_id: &str, _target_id: &str) {}
+    /// Lifecycle hook fired when a KRP session unsubscribes or switches away from `target_id`.
+    fn on_target_unsubscribed(&self, _session_id: &str, _target_id: &str) {}
     /// Configures whether an abrupt disconnect of `session_id` should lock the host OS screen.
     fn set_session_lock_on_disconnect(&self, _session_id: &str, _enabled: bool) {}
     /// Optional persistent `Ed25519` host identity keypair (`docs/11` §4.1).
@@ -2478,6 +2488,48 @@ pub(crate) fn apply_session_port_mapping_policy_to_targets(
             term.tcp_tunnel_scope = "disabled".into();
         }
     }
+}
+
+pub(crate) fn is_emulator_target_id_str(target_id: &str) -> bool {
+    target_id.trim().starts_with("emu:")
+}
+
+pub(crate) fn filter_emulator_targets_for_session(
+    targets: &mut Vec<RemoteTargetSummary>,
+    is_guest: bool,
+    allow_guest_emulators: bool,
+) {
+    if is_guest && !allow_guest_emulators {
+        targets.retain(|t| !is_emulator_target_id_str(&t.id));
+    }
+}
+
+fn check_emulator_guest_gate(
+    backend: &Arc<dyn RemoteHostBackend>,
+    authenticated_account_user_id: Option<&str>,
+    target_id: &str,
+    session_id: &str,
+    action: &str,
+) -> Option<KrpRpcMessage> {
+    if !is_emulator_target_id_str(target_id) {
+        return None;
+    }
+    let is_guest = is_cross_account_guest(
+        authenticated_account_user_id,
+        backend.bound_account_user_id(),
+    );
+    if is_guest && !backend.allows_guest_emulator_control() {
+        backend.on_security_event(
+            "guest_emulator_control_denied",
+            session_id,
+            Some(&format!("action={action} target={target_id}")),
+        );
+        return Some(KrpRpcMessage::Error {
+            code: "PERM_EMULATOR_GUEST_DENIED".into(),
+            message: "PERM_EMULATOR_GUEST_DENIED: external guest sessions are not authorized to access local emulators on this host".into(),
+        });
+    }
+    None
 }
 
 fn is_loopback_or_mapped(ip: IpAddr) -> bool {
@@ -7889,6 +7941,11 @@ async fn serve_krp_ws_stream(
                 );
                 let mut fresh_targets = backend.list_targets();
                 apply_session_port_mapping_policy_to_targets(&mut fresh_targets, is_guest);
+                filter_emulator_targets_for_session(
+                    &mut fresh_targets,
+                    is_guest,
+                    backend.allows_guest_emulator_control(),
+                );
                 if let Some(ref cur_tid) = subscribed_target
                     && !fresh_targets.iter().any(|t| &t.id == cur_tid)
                 {
@@ -9406,9 +9463,12 @@ fn build_welcome_message(
     let host_identity_pubkey_hex = Some(id_kp.pubkey_hex());
     let host_transcript_sig_hex = Some(id_kp.sign_transcript(tid));
     let mut targets = backend.list_targets();
-    apply_session_port_mapping_policy_to_targets(
+    let welcome_is_guest = is_cross_account_guest(account_user_id, backend.bound_account_user_id());
+    apply_session_port_mapping_policy_to_targets(&mut targets, welcome_is_guest);
+    filter_emulator_targets_for_session(
         &mut targets,
-        is_cross_account_guest(account_user_id, backend.bound_account_user_id()),
+        welcome_is_guest,
+        backend.allows_guest_emulator_control(),
     );
     let mut candidate_addrs = backend.advertised_candidate_addrs();
     if backend.is_lan_only_mode() && !backend.allow_overlay_lan_direct() {
@@ -10990,16 +11050,28 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::ListTargets => {
             let mut targets = backend.list_targets();
-            apply_session_port_mapping_policy_to_targets(
+            let is_guest = is_cross_account_guest(
+                authenticated_account_user_id.as_deref(),
+                backend.bound_account_user_id(),
+            );
+            apply_session_port_mapping_policy_to_targets(&mut targets, is_guest);
+            filter_emulator_targets_for_session(
                 &mut targets,
-                is_cross_account_guest(
-                    authenticated_account_user_id.as_deref(),
-                    backend.bound_account_user_id(),
-                ),
+                is_guest,
+                backend.allows_guest_emulator_control(),
             );
             vec![KrpRpcMessage::TargetsSnapshot { targets }]
         }
         KrpRpcRequest::StartTarget { target_id } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "start_target",
+            ) {
+                return (vec![err], false);
+            }
             let b = Arc::clone(backend);
             let is_guest = is_cross_account_guest(
                 authenticated_account_user_id.as_deref(),
@@ -11009,6 +11081,11 @@ async fn handle_rpc_text(
                 Ok(Ok(())) => {
                     let mut targets = backend.list_targets();
                     apply_session_port_mapping_policy_to_targets(&mut targets, is_guest);
+                    filter_emulator_targets_for_session(
+                        &mut targets,
+                        is_guest,
+                        backend.allows_guest_emulator_control(),
+                    );
                     vec![KrpRpcMessage::TargetsSnapshot { targets }]
                 }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
@@ -11022,6 +11099,15 @@ async fn handle_rpc_text(
             }
         }
         KrpRpcRequest::StopTarget { target_id } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "stop_target",
+            ) {
+                return (vec![err], false);
+            }
             let b = Arc::clone(backend);
             let is_guest = is_cross_account_guest(
                 authenticated_account_user_id.as_deref(),
@@ -11031,6 +11117,11 @@ async fn handle_rpc_text(
                 Ok(Ok(())) => {
                     let mut targets = backend.list_targets();
                     apply_session_port_mapping_policy_to_targets(&mut targets, is_guest);
+                    filter_emulator_targets_for_session(
+                        &mut targets,
+                        is_guest,
+                        backend.allows_guest_emulator_control(),
+                    );
                     vec![KrpRpcMessage::TargetsSnapshot { targets }]
                 }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
@@ -11056,6 +11147,11 @@ async fn handle_rpc_text(
                 Ok(Ok(_new_id)) => {
                     let mut targets = backend.list_targets();
                     apply_session_port_mapping_policy_to_targets(&mut targets, is_guest);
+                    filter_emulator_targets_for_session(
+                        &mut targets,
+                        is_guest,
+                        backend.allows_guest_emulator_control(),
+                    );
                     vec![KrpRpcMessage::TargetsSnapshot { targets }]
                 }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
@@ -11074,6 +11170,15 @@ async fn handle_rpc_text(
             accepted_codecs,
             stream_slot,
         } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "subscribe_stream",
+            ) {
+                return (vec![err], false);
+            }
             let policy_is_lan = matches!(
                 qos.link_profile(),
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
@@ -11098,8 +11203,14 @@ async fn handle_rpc_text(
                     qos.set_fps_cap(*target_stream_fps);
                     *frame_interval =
                         Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
+                    if let Some(prev_tid) = subscribed_target.as_deref()
+                        && prev_tid != target_id.as_str()
+                    {
+                        backend.on_target_unsubscribed(session_id, prev_tid);
+                    }
                     *subscribed_target = Some(target_id.clone());
                     *active_input_target = Some(target_id.clone());
+                    backend.on_target_subscribed(session_id, &target_id);
                     if *auto_clipboard_enabled && backend.supports_passive_clipboard_poll() {
                         let b_seed = Arc::clone(backend);
                         let tid_seed = target_id.clone();
@@ -11272,6 +11383,7 @@ async fn handle_rpc_text(
                         &target_id,
                         max_fps.max(1).min(clamped_fps),
                     );
+                    backend.on_target_subscribed(&hub_sub_id, &target_id);
                     backend.on_controller_activity(session_id, "stream_view", Some(&target_id));
                     vec![KrpRpcMessage::ActionOk {
                         action: "subscribe_stream_slot".into(),
@@ -11287,7 +11399,9 @@ async fn handle_rpc_text(
             }
         }
         KrpRpcRequest::UnsubscribeStream => {
-            *subscribed_target = None;
+            if let Some(prev_tid) = subscribed_target.take() {
+                backend.on_target_unsubscribed(session_id, &prev_tid);
+            }
             stream_hub.remove_subscriber_key(session_id);
             if extra_stream_slots.is_empty() {
                 backend.on_controller_activity(session_id, "idle_connected", None);
@@ -11299,11 +11413,16 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::UnsubscribeStreamSlot { stream_slot } => {
             if stream_slot == 0 {
-                *subscribed_target = None;
+                if let Some(prev_tid) = subscribed_target.take() {
+                    backend.on_target_unsubscribed(session_id, &prev_tid);
+                }
                 stream_hub.remove_subscriber_key(session_id);
             } else {
-                extra_stream_slots.remove(&stream_slot);
-                stream_hub.remove_subscriber_key(&format!("{session_id}#slot{stream_slot}"));
+                let slot_key = format!("{session_id}#slot{stream_slot}");
+                if let Some(prev_slot) = extra_stream_slots.remove(&stream_slot) {
+                    backend.on_target_unsubscribed(&slot_key, &prev_slot.target_id);
+                }
+                stream_hub.remove_subscriber_key(&slot_key);
             }
             if subscribed_target.is_none() && extra_stream_slots.is_empty() {
                 backend.on_controller_activity(session_id, "idle_connected", None);
@@ -11314,6 +11433,15 @@ async fn handle_rpc_text(
             }]
         }
         KrpRpcRequest::ListApps { target_id } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "list_apps",
+            ) {
+                return (vec![err], false);
+            }
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             match tokio::task::spawn_blocking(move || b.list_apps(&tid)).await {
@@ -11334,6 +11462,15 @@ async fn handle_rpc_text(
             auto_start,
             orientation,
         } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "launch_app",
+            ) {
+                return (vec![err], false);
+            }
             backend.on_controller_activity(session_id, "launch_app", Some(&package_name));
             let b = Arc::clone(backend);
             let tid = target_id.clone();
@@ -11362,6 +11499,15 @@ async fn handle_rpc_text(
             package_name,
             orientation,
         } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "ensure_app_ready",
+            ) {
+                return (vec![err], false);
+            }
             let policy_is_lan = matches!(
                 qos.link_profile(),
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
@@ -11369,7 +11515,13 @@ async fn handle_rpc_text(
             let eff_fps = effective_policy.effective_fps(120, policy_is_lan);
             *frame_interval =
                 Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
+            if let Some(prev_tid) = subscribed_target.as_deref()
+                && prev_tid != target_id.as_str()
+            {
+                backend.on_target_unsubscribed(session_id, prev_tid);
+            }
             *subscribed_target = Some(target_id.clone());
+            backend.on_target_subscribed(session_id, &target_id);
             *last_sent_seq = 0;
             let b = Arc::clone(backend);
             let tx = async_rpc_tx.clone();
@@ -11416,6 +11568,15 @@ async fn handle_rpc_text(
             dest_dir,
             mcp_origin,
         } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "upload_package_init",
+            ) {
+                return (vec![err], false);
+            }
             if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
                 backend,
                 &target_id,
@@ -11819,6 +11980,15 @@ async fn handle_rpc_text(
             Vec::new()
         }
         KrpRpcRequest::SetClipboard { target_id, text } => {
+            if let Some(err) = check_emulator_guest_gate(
+                backend,
+                authenticated_account_user_id.as_deref(),
+                &target_id,
+                session_id,
+                "set_clipboard",
+            ) {
+                return (vec![err], false);
+            }
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             if let Ok(mut g) = last_pushed_clipboard.lock() {
                 g.write_in_flight = g.write_in_flight.saturating_add(1);
@@ -12601,15 +12771,30 @@ async fn handle_rpc_text(
                 (Some(c_uid), Some(h_uid)) => !h_uid.starts_with("private:") && c_uid == h_uid,
                 _ => false,
             };
-            if !same_account && !backend.allow_guest_power_control() {
+            let is_emu_target = is_emulator_target_id_str(&target_id);
+            let allowed_power = same_account
+                || if is_emu_target {
+                    backend.allows_guest_emulator_control()
+                } else {
+                    backend.allow_guest_power_control()
+                };
+            if !allowed_power {
                 backend.on_security_event(
-                    "guest_power_control_denied",
+                    if is_emu_target {
+                        "guest_emulator_power_denied"
+                    } else {
+                        "guest_power_control_denied"
+                    },
                     session_id,
                     Some(&action),
                 );
                 vec![KrpRpcMessage::Error {
-                    code: "PERM_POWER_CONTROL_DENIED".into(),
-                    message: "PERM_POWER_CONTROL_DENIED: external guest sessions are not authorized to reboot or shut down this host".into(),
+                    code: if is_emu_target {
+                        "PERM_EMULATOR_GUEST_DENIED".into()
+                    } else {
+                        "PERM_POWER_CONTROL_DENIED".into()
+                    },
+                    message: "PERM_POWER_CONTROL_DENIED: external guest sessions are not authorized to reboot or shut down this target".into(),
                 }]
             } else {
                 backend.on_controller_activity(session_id, "host_power", Some(&action));
@@ -12761,12 +12946,15 @@ async fn handle_rpc_text(
                     let b_read = Arc::clone(&b);
                     let targets = tokio::task::spawn_blocking(move || {
                         let mut targets = b_read.list_targets();
-                        apply_session_port_mapping_policy_to_targets(
+                        let guest = is_cross_account_guest(
+                            auth_uid.as_deref(),
+                            b_read.bound_account_user_id(),
+                        );
+                        apply_session_port_mapping_policy_to_targets(&mut targets, guest);
+                        filter_emulator_targets_for_session(
                             &mut targets,
-                            is_cross_account_guest(
-                                auth_uid.as_deref(),
-                                b_read.bound_account_user_id(),
-                            ),
+                            guest,
+                            b_read.allows_guest_emulator_control(),
                         );
                         targets
                     })
@@ -12796,9 +12984,12 @@ async fn handle_rpc_text(
                         scale_percent,
                     )?;
                     let mut targets = b.list_targets();
-                    apply_session_port_mapping_policy_to_targets(
+                    let guest = is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id());
+                    apply_session_port_mapping_policy_to_targets(&mut targets, guest);
+                    filter_emulator_targets_for_session(
                         &mut targets,
-                        is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id()),
+                        guest,
+                        b.allows_guest_emulator_control(),
                     );
                     Ok::<_, String>((applied, targets))
                 })
@@ -12878,9 +13069,12 @@ async fn handle_rpc_text(
                     )?;
                     b.on_session_virtual_display_created(&sid, &created_id);
                     let mut targets = b.list_targets();
-                    apply_session_port_mapping_policy_to_targets(
+                    let guest = is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id());
+                    apply_session_port_mapping_policy_to_targets(&mut targets, guest);
+                    filter_emulator_targets_for_session(
                         &mut targets,
-                        is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id()),
+                        guest,
+                        b.allows_guest_emulator_control(),
                     );
                     Ok::<_, String>(targets)
                 })
@@ -12930,9 +13124,12 @@ async fn handle_rpc_text(
                     b.remove_virtual_display(&target_id)?;
                     b.on_session_virtual_display_removed(&sid, &target_id);
                     let mut targets = b.list_targets();
-                    apply_session_port_mapping_policy_to_targets(
+                    let guest = is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id());
+                    apply_session_port_mapping_policy_to_targets(&mut targets, guest);
+                    filter_emulator_targets_for_session(
                         &mut targets,
-                        is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id()),
+                        guest,
+                        b.allows_guest_emulator_control(),
                     );
                     Ok::<_, String>(targets)
                 })
@@ -26418,5 +26615,52 @@ mod tests {
         assert!(!temp_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emulator_guest_policy_hides_and_denies_emulators_by_default_without_affecting_desktop() {
+        let desktop_target = RemoteTargetSummary {
+            id: "display-0".into(),
+            name: "Primary Display".into(),
+            status: "online".into(),
+            resolution: (1920, 1080),
+            refresh_rate: 60,
+            android_api: None,
+            capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                kuku_proto::RemoteNodeKind::WindowsDesktop,
+                1,
+                60,
+            ),
+            battery_percent: None,
+        };
+        let emu_target = RemoteTargetSummary {
+            id: "emu:ldplayer:0".into(),
+            name: "LDPlayer 0".into(),
+            status: "online".into(),
+            resolution: (1280, 720),
+            refresh_rate: 60,
+            android_api: Some(30),
+            capabilities: kuku_proto::TargetCapabilities::for_physical_android_phone(60),
+            battery_percent: None,
+        };
+
+        // 1. Cross-account guest with default allow_guest_emulators=false sees ONLY desktop targets.
+        let mut guest_targets = vec![desktop_target.clone(), emu_target.clone()];
+        filter_emulator_targets_for_session(&mut guest_targets, true, false);
+        assert_eq!(guest_targets.len(), 1);
+        assert_eq!(guest_targets[0].id, "display-0");
+
+        // 2. Same-account owner sees desktop first, then emulator target.
+        let mut owner_targets = vec![desktop_target.clone(), emu_target.clone()];
+        filter_emulator_targets_for_session(&mut owner_targets, false, false);
+        assert_eq!(owner_targets.len(), 2);
+        assert_eq!(owner_targets[0].id, "display-0");
+        assert_eq!(owner_targets[1].id, "emu:ldplayer:0");
+
+        // 3. Cross-account guest with explicit host opt-in sees both.
+        let mut opted_in_guest_targets = vec![desktop_target, emu_target];
+        filter_emulator_targets_for_session(&mut opted_in_guest_targets, true, true);
+        assert_eq!(opted_in_guest_targets.len(), 2);
+        assert_eq!(opted_in_guest_targets[1].id, "emu:ldplayer:0");
     }
 }

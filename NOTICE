@@ -20,3 +20,12 @@ Public License v3.0 only (`SPDX-License-Identifier: AGPL-3.0-only`, see
   per `./CLA.md`) are distributed under their respective store terms.
 - For closed-source OEM / white-label commercial licensing inquiries,
   contact the maintainers via https://remote.kukuvm.com.
+
+Third-Party Open-Source Components
+==================================
+
+- scrcpy-server (v3.3.4) — Copyright (C) 2018-2026 Genymobile / Romain Vimont
+  Licensed under the Apache License, Version 2.0
+  Source: https://github.com/Genymobile/scrcpy (tag v3.3.4)
+  Pinned SHA-256 (`backend/assets/scrcpy-server.jar`):
+  8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e

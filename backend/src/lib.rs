@@ -18,6 +18,7 @@ pub mod app_sso;
 pub mod autostart;
 pub mod cloud_account;
 pub mod desktop_host;
+pub mod emulator;
 pub mod frame_ws;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux;

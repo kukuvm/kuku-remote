@@ -3961,6 +3961,9 @@ pub fn run() {
             commands::lock_piv_session,
             cloud_commands::provision_portable_usb,
             cloud_commands::trigger_two_plane_sync,
+            commands::get_local_emulator_hosting_status,
+            commands::set_local_emulator_hosting_settings,
+            commands::rescan_local_emulators,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");

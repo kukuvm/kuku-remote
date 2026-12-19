@@ -219,6 +219,12 @@ pub struct PersistedHostSecuritySettings {
     /// local virtual microphone (`docs/29` §2.1, defaults to `false`).
     #[serde(default)]
     pub allow_mic_uplink: bool,
+    #[serde(default = "default_true")]
+    pub enable_emulator_hosting: bool,
+    #[serde(default)]
+    pub allow_guest_emulator_control: bool,
+    #[serde(default)]
+    pub hidden_emulator_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,6 +350,9 @@ impl Default for PersistedHostSecuritySettings {
             agent_only_mode_enabled: false,
             sensitive_app_privacy_shield: true,
             allow_mic_uplink: false,
+            enable_emulator_hosting: true,
+            allow_guest_emulator_control: false,
+            hidden_emulator_ids: Vec::new(),
         }
     }
 }
@@ -680,6 +689,9 @@ pub struct LocalAgentHostBackend {
     #[cfg(target_os = "android")]
     last_pointer_norm: Mutex<(f32, f32)>,
     cached_desktop_caps: Mutex<(u64, bool, bool)>,
+    emulator_topology_epoch: Arc<AtomicU64>,
+    emulator_mgr: Arc<crate::emulator::EmulatorManager>,
+    session_emulator_targets: Mutex<HashMap<String, String>>,
 }
 
 fn load_persisted_host_security_and_pin(
@@ -880,6 +892,27 @@ impl LocalAgentHostBackend {
             saved_sec.external_wan_port,
             saved_sec.enable_local_upnp,
         );
+        let shared_frame_notify = Arc::new(tokio::sync::Notify::new());
+        let emulator_topology_epoch = Arc::new(AtomicU64::new(0));
+        let initial_emu_settings = crate::emulator::types::EmulatorHostingSettings {
+            enabled: saved_sec.enable_emulator_hosting,
+            allow_guest_control: saved_sec.allow_guest_emulator_control,
+            hidden_target_ids: saved_sec.hidden_emulator_ids.clone(),
+        };
+        let emu_epoch_for_cb = Arc::clone(&emulator_topology_epoch);
+        let emu_notify_for_cb = Arc::clone(&shared_frame_notify);
+        let emulator_mgr = crate::emulator::EmulatorManager::new(
+            host_data_dir.clone(),
+            initial_emu_settings,
+            Arc::clone(&shared_frame_notify),
+            Arc::new(move || {
+                emu_epoch_for_cb.fetch_add(1, Ordering::SeqCst);
+                emu_notify_for_cb.notify_waiters();
+            }),
+        );
+        if !cfg!(test) && matches!(os_platform.as_str(), "windows") {
+            emulator_mgr.start_background_poller();
+        }
         Self {
             host_id,
             host_name: RwLock::new(initial_host_name),
@@ -999,7 +1032,7 @@ impl LocalAgentHostBackend {
             )),
             h264_queue: Mutex::new(VecDeque::with_capacity(64)),
             latest_idr_unit: Mutex::new(None),
-            frame_notify: Arc::new(tokio::sync::Notify::new()),
+            frame_notify: shared_frame_notify,
             identity_epoch: AtomicU64::new(0),
             identity_notify: Arc::new(tokio::sync::Notify::new()),
             audio_encoder: Mutex::new(kuku_proto::ImaAdpcmStereoEncoder::new(24_000)),
@@ -1026,7 +1059,46 @@ impl LocalAgentHostBackend {
             #[cfg(target_os = "android")]
             last_pointer_norm: Mutex::new((0.5, 0.5)),
             cached_desktop_caps: Mutex::new((0, false, false)),
+            emulator_topology_epoch,
+            emulator_mgr,
+            session_emulator_targets: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn emulator_hosting_status(&self) -> crate::emulator::types::EmulatorHostingStatusView {
+        self.emulator_mgr.status_view()
+    }
+
+    pub fn rescan_local_emulators(&self) -> crate::emulator::types::EmulatorHostingStatusView {
+        if self.is_desktop_host() {
+            self.emulator_mgr.scan_now();
+        }
+        self.emulator_mgr.status_view()
+    }
+
+    pub fn set_emulator_hosting_settings(
+        &self,
+        enabled: Option<bool>,
+        allow_guest_control: Option<bool>,
+        hidden_target_ids: Option<Vec<String>>,
+    ) -> crate::emulator::types::EmulatorHostingStatusView {
+        let mut cur = self.emulator_mgr.current_settings();
+        if let Some(v) = enabled {
+            cur.enabled = v;
+        }
+        if let Some(v) = allow_guest_control {
+            cur.allow_guest_control = v;
+        }
+        if let Some(list) = hidden_target_ids {
+            cur.hidden_target_ids = list
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| crate::emulator::is_emulator_target_id(s))
+                .collect();
+        }
+        self.emulator_mgr.update_settings(cur);
+        self.persist_security_settings();
+        self.emulator_mgr.status_view()
     }
 
     pub fn refresh_capabilities(&self) -> (bool, bool) {
@@ -1570,6 +1642,9 @@ impl LocalAgentHostBackend {
             wol_verified_macs: wol_state.verified_macs,
             wol_verified_os_ready: wol_state.verified_os_ready,
             agent_only_mode_enabled: self.agent_only_mode_enabled.load(Ordering::SeqCst),
+            enable_emulator_hosting: self.emulator_mgr.current_settings().enabled,
+            allow_guest_emulator_control: self.emulator_mgr.current_settings().allow_guest_control,
+            hidden_emulator_ids: self.emulator_mgr.current_settings().hidden_target_ids,
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
@@ -1710,6 +1785,12 @@ impl LocalAgentHostBackend {
             if let Ok(mut g) = self.wol_config.write() {
                 *g = HostWolConfigState::from_persisted(&saved_sec);
             }
+            self.emulator_mgr
+                .update_settings(crate::emulator::types::EmulatorHostingSettings {
+                    enabled: saved_sec.enable_emulator_hosting,
+                    allow_guest_control: saved_sec.allow_guest_emulator_control,
+                    hidden_target_ids: saved_sec.hidden_emulator_ids.clone(),
+                });
             self.targets_policy_epoch.fetch_add(1, Ordering::Relaxed);
         }
         if let Ok(reloaded_vault) =
@@ -4250,12 +4331,31 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn execute_host_power_control(
         &self,
-        _target_id: &str,
+        target_id: &str,
         action: &str,
         same_account: bool,
     ) -> Result<String, String> {
         if self.is_shield_paused() {
             return Err("AGENT_SHIELD_PAUSED: remote hosting is paused".into());
+        }
+        if crate::emulator::is_emulator_target_id(target_id) {
+            if !same_account && !self.emulator_mgr.allow_guest_control() {
+                return Err(
+                    "PERM_EMULATOR_GUEST_DENIED: external guest sessions are not authorized to control emulators"
+                        .into(),
+                );
+            }
+            let clean = action.trim().to_ascii_lowercase();
+            return match clean.as_str() {
+                "reboot" | "restart" => self.emulator_mgr.restart_target(target_id),
+                "shutdown" | "poweroff" | "stop" => {
+                    self.emulator_mgr.stop_target(target_id)?;
+                    Ok(format!("stopped {target_id}"))
+                }
+                _ => Err(format!(
+                    "INVALID_ARGUMENT: unsupported emulator power action '{action}'"
+                )),
+            };
         }
         if !self.is_desktop_host() {
             return Err(
@@ -5339,6 +5439,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn on_controller_disconnected(&self, session_id: &str) {
         self.mic_uplink.on_controller_disconnected(session_id);
+        if let Ok(mut emu_map) = self.session_emulator_targets.lock() {
+            let prefix = format!("{session_id}#");
+            let removed: Vec<String> = emu_map
+                .keys()
+                .filter(|k| k.as_str() == session_id || k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for k in removed {
+                if let Some(tid) = emu_map.remove(&k) {
+                    self.emulator_mgr.on_target_unsubscribed(&tid);
+                }
+            }
+        }
         let mut became_empty = false;
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|s| s.session_id != session_id);
@@ -5468,6 +5581,47 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.bound_user_id.read().ok().and_then(|g| g.clone())
     }
 
+    fn allows_guest_emulator_control(&self) -> bool {
+        self.emulator_mgr.allow_guest_control()
+    }
+
+    fn on_target_subscribed(&self, session_id: &str, target_id: &str) {
+        if !self.is_desktop_host() {
+            return;
+        }
+        let prev = self
+            .session_emulator_targets
+            .lock()
+            .ok()
+            .and_then(|mut m| {
+                if crate::emulator::is_emulator_target_id(target_id) {
+                    m.insert(session_id.to_owned(), target_id.to_owned())
+                } else {
+                    m.remove(session_id)
+                }
+            });
+        if let Some(prev_tid) = prev
+            && prev_tid != target_id
+        {
+            self.emulator_mgr.on_target_unsubscribed(&prev_tid);
+        }
+        if crate::emulator::is_emulator_target_id(target_id) {
+            self.emulator_mgr.on_target_subscribed(target_id);
+        }
+    }
+
+    fn on_target_unsubscribed(&self, session_id: &str, target_id: &str) {
+        if !self.is_desktop_host() {
+            return;
+        }
+        if let Ok(mut m) = self.session_emulator_targets.lock() {
+            m.remove(session_id);
+        }
+        if crate::emulator::is_emulator_target_id(target_id) {
+            self.emulator_mgr.on_target_unsubscribed(target_id);
+        }
+    }
+
     fn staging_dir(&self) -> PathBuf {
         self.staging_dir.clone()
     }
@@ -5539,7 +5693,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 caps.terminal = term_caps;
                 caps.mcp = mcp_caps;
                 caps.port_mapping = pm_caps;
-                return vec![RemoteTargetSummary {
+                let mut summaries = vec![RemoteTargetSummary {
                     id: "display-0".into(),
                     name: format!("{} · Display 1", self.current_host_name()),
                     status,
@@ -5549,6 +5703,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     capabilities: caps,
                     battery_percent: None,
                 }];
+                if !cfg!(test) {
+                    summaries.extend(self.emulator_mgr.list_targets());
+                }
+                return summaries;
             }
             let all_mon_opt = if monitors.len() >= 2 {
                 desktop_host::compute_virtual_desktop_bounds(&monitors)
@@ -5614,6 +5772,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     battery_percent: None,
                 });
             }
+            // Appended AFTER desktop monitor targets so `targets[0]` remains the primary display.
+            // `list_targets()` only reads the in-memory cache (starts empty under `cfg(test)` until
+            // `rescan_local_emulators()` is explicitly invoked).
+            summaries.extend(self.emulator_mgr.list_targets());
             return summaries;
         }
         if !cfg!(any(target_os = "android", target_os = "ios"))
@@ -5671,6 +5833,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return Err("agent_shield_paused".into());
         }
         if self.is_desktop_host() {
+            if crate::emulator::is_emulator_target_id(target_id) {
+                return self.emulator_mgr.start_target(target_id);
+            }
             if !target_id.starts_with("display-")
                 && target_id != "primary"
                 && target_id != desktop_host::ALL_MONITORS_TARGET_ID
@@ -5686,7 +5851,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn stop_target(&self, target_id: &str) -> Result<(), String> {
+        if self.is_shield_paused() {
+            return Err("agent_shield_paused".into());
+        }
         if self.is_desktop_host() {
+            if crate::emulator::is_emulator_target_id(target_id) {
+                return self.emulator_mgr.stop_target(target_id);
+            }
             if !target_id.starts_with("display-")
                 && target_id != "primary"
                 && target_id != desktop_host::ALL_MONITORS_TARGET_ID
@@ -5708,9 +5879,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Err("physical_device_clone_unsupported".into())
     }
 
-    fn list_apps(&self, _target_id: &str) -> Result<Vec<RemoteAppEntry>, String> {
+    fn list_apps(&self, target_id: &str) -> Result<Vec<RemoteAppEntry>, String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self.emulator_mgr.list_apps(target_id);
         }
         #[cfg(target_os = "android")]
         {
@@ -5768,13 +5942,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn launch_app(
         &self,
-        _target_id: &str,
+        target_id: &str,
         package_name: &str,
-        _auto_start: bool,
+        auto_start: bool,
         _orientation: Option<&str>,
     ) -> Result<String, String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self
+                .emulator_mgr
+                .launch_app(target_id, package_name, auto_start);
         }
         if let Ok(mut g) = self.launched_packages.lock() {
             g.push(package_name.to_owned());
@@ -5803,6 +5982,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     ) -> Result<(Option<String>, String), String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self
+                .emulator_mgr
+                .install_staged_package(target_id, package_path, auto_launch);
         }
         let meta = kuku_apk::inspect_package_file(package_path).map_err(|e| e.to_string())?;
         if let Ok(mut g) = self.installed_packages.lock() {
@@ -6027,13 +6211,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn push_staged_file_to(
         &self,
-        _target_id: &str,
+        target_id: &str,
         staged_path: &Path,
         original_name: &str,
         dest_dir: Option<&str>,
     ) -> Result<String, String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self
+                .emulator_mgr
+                .push_staged_file(target_id, staged_path, original_name);
         }
         let default_dest =
             if self.is_desktop_host() && self.current_filesystem_scope() != "sandbox_shared" {
@@ -6148,9 +6337,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Ok(self.clipboard.read().map(|g| g.clone()).unwrap_or_default())
     }
 
-    fn set_clipboard(&self, _target_id: &str, text: &str) -> Result<(), String> {
+    fn set_clipboard(&self, target_id: &str, text: &str) -> Result<(), String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self.emulator_mgr.set_clipboard(target_id, text);
         }
         if self.is_desktop_host() {
             desktop_host::set_clipboard(text)?;
@@ -6498,6 +6690,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_shield_paused() {
             return None;
         }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self.emulator_mgr.latest_rgba_seq(target_id);
+        }
         if self.is_desktop_host() {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
@@ -6556,6 +6751,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self
+                .emulator_mgr
+                .latest_rgba_frame(target_id)
+                .map(|f| (f.width, f.height, f.seq, f.rotation_deg, f.bytes));
         }
         if self.is_desktop_host() {
             let now = now_epoch_ms();
@@ -6684,6 +6885,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     ) -> Option<(kuku_proto::VideoFrameCodec, u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self
+                .emulator_mgr
+                .latest_video_frame(target_id, after_seq)
+                .map(|f| (f.codec, f.width, f.height, f.seq, f.rotation_deg, f.keyframe, f.bytes));
         }
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
@@ -6835,6 +7042,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn has_native_h264_ring(&self, target_id: &str) -> bool {
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self.emulator_mgr.has_native_video_ring(target_id);
+        }
         #[cfg(target_os = "macos")]
         {
             should_report_macos_native_h264_ring_ready(
@@ -6869,8 +7079,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
-    fn request_h264_keyframe(&self, _target_id: &str) {
+    fn request_h264_keyframe(&self, target_id: &str) {
         self.h264_keyframe_requests.fetch_add(1, Ordering::Relaxed);
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            self.emulator_mgr.request_keyframe(target_id);
+            return;
+        }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::request_h264_keyframe();
@@ -7032,6 +7246,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_desktop_host() {
             desktop_host::monitor_topology_epoch()
                 .saturating_add(self.targets_policy_epoch.load(Ordering::Relaxed))
+                .saturating_add(self.emulator_topology_epoch.load(Ordering::Relaxed))
         } else {
             0
         }
@@ -7070,9 +7285,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Some(desktop_host::current_cursor_shape())
     }
 
-    fn next_audio_frame(&self, _target_id: &str, after_seq: u32) -> Option<(u32, Arc<Vec<u8>>)> {
+    fn next_audio_frame(&self, target_id: &str, after_seq: u32) -> Option<(u32, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            return self.emulator_mgr.next_audio_frame(target_id, after_seq);
         }
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() && desktop_host::take_user_stopped_capture() {
@@ -7487,6 +7705,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        if self.is_desktop_host() && crate::emulator::is_emulator_target_id(target_id) {
+            self.emulator_mgr.dispatch_input(target_id, &packet)?;
+            self.input_events_received.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
         }
         if self.is_desktop_host() {
             if matches!(packet, KrpInputPacket::ReleaseAll) {
@@ -13087,5 +13310,239 @@ mod tests {
         assert!(crate::desktop_host::is_linux_close_portal_on_idle());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emulator_hosting_settings_default_true_persist_and_reload() {
+        let dir = temp_staging_dir("emu-settings");
+        let staging = dir.join("staging");
+        let _ = fs::create_dir_all(&staging);
+
+        let legacy: PersistedHostSecuritySettings =
+            serde_json::from_str("{}").expect("legacy host_security.json must deserialize cleanly");
+        assert!(legacy.enable_emulator_hosting);
+        assert!(!legacy.allow_guest_emulator_control);
+        assert!(legacy.hidden_emulator_ids.is_empty());
+
+        let backend = LocalAgentHostBackend::new(
+            "host-emu-cfg-1".into(),
+            "Emu Cfg Host".into(),
+            "windows".into(),
+            staging,
+            Some("owner-emu-1".into()),
+        );
+        let init_status = backend.emulator_hosting_status();
+        assert!(init_status.enabled);
+        assert!(!init_status.allow_guest_control);
+        assert!(backend.emulator_mgr.current_settings().hidden_target_ids.is_empty());
+
+        let updated = backend.set_emulator_hosting_settings(
+            Some(false),
+            Some(true),
+            Some(vec!["emu:ldplayer:2".into(), "invalid-id".into()]),
+        );
+        assert!(!updated.enabled);
+        assert!(updated.allow_guest_control);
+        assert_eq!(
+            backend.emulator_mgr.current_settings().hidden_target_ids,
+            vec!["emu:ldplayer:2".to_owned()]
+        );
+
+        // Reload from disk in a fresh backend pointing at the same host_data_dir.
+        let reloaded_backend = LocalAgentHostBackend::new(
+            "host-emu-cfg-1".into(),
+            "Emu Cfg Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            Some("owner-emu-1".into()),
+        );
+        let reloaded = reloaded_backend.emulator_hosting_status();
+        assert!(!reloaded.enabled);
+        assert!(reloaded.allow_guest_control);
+        assert_eq!(
+            reloaded_backend.emulator_mgr.current_settings().hidden_target_ids,
+            vec!["emu:ldplayer:2".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_krp_e2e_local_emulator_hosting_and_guest_isolation() {
+        let _lease_guard = TEST_CLOUD_LEASE_LOCK.lock().await;
+        let root_dir = temp_staging_dir("emu-krp-e2e");
+        let staging = root_dir.join("staging");
+        let _ = fs::create_dir_all(&staging);
+
+        let backend = Arc::new(LocalAgentHostBackend::new(
+            "desk-emu-e2e-1".into(),
+            "Live Emu Workstation".into(),
+            "windows".into(),
+            staging,
+            Some("owner-emu-live-1".into()),
+        ));
+        backend.set_security_options(Some(false), Some(false), Some(true));
+        let pin = "246810".to_owned();
+        backend.set_security_pin(Some(pin.clone()));
+
+        // Trigger explicit scan of local emulators on this Windows host.
+        let emu_status = backend.rescan_local_emulators();
+        let live_emu = emu_status
+            .instances
+            .iter()
+            .find(|i| i.status == "online")
+            .expect("expected at least one running local emulator for live KRP E2EE test")
+            .target_id
+            .clone();
+
+        let port = backend.start_lan_listener(0);
+        assert_ne!(port, 0);
+
+        // 1. Cross-account guest via Permanent PIN (default allow_guest_emulator_control = false):
+        //    - Desktop target is visible and first.
+        //    - Local emulator targets are completely hidden.
+        //    - Direct RPCs (SubscribeStream / ListApps) to emu:* return PERM_EMULATOR_GUEST_DENIED.
+        kuku_remote::set_active_cloud_lease(None);
+        let guest_client = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "guest-phone",
+            "android",
+            Some(pin),
+            None,
+            Some("guest-other-account".into()),
+        )
+        .await
+        .expect("guest should authenticate to desktop via permanent PIN");
+
+        let guest_targets = guest_client
+            .refresh_targets()
+            .await
+            .expect("guest ListTargets should succeed");
+        println!(
+            "[LIVE-KRP] Guest sees {} targets: {:?}",
+            guest_targets.len(),
+            guest_targets.iter().map(|t| &t.id).collect::<Vec<_>>()
+        );
+        assert!(
+            !guest_targets.is_empty() && !guest_targets[0].id.starts_with("emu:"),
+            "desktop target must remain targets[0] for guest"
+        );
+        assert!(
+            guest_targets.iter().all(|t| !t.id.starts_with("emu:")),
+            "guest must NOT see any emu:* targets when allow_guest_emulator_control=false"
+        );
+        let guest_sub_err = guest_client
+            .subscribe_stream(&live_emu, 30)
+            .await
+            .expect_err("guest SubscribeStream to emu:* must be rejected");
+        assert!(
+            guest_sub_err.contains("PERM_EMULATOR_GUEST_DENIED"),
+            "expected PERM_EMULATOR_GUEST_DENIED, got: {guest_sub_err}"
+        );
+        let guest_apps_err = guest_client
+            .list_apps(&live_emu)
+            .await
+            .expect_err("guest ListApps to emu:* must be rejected");
+        assert!(
+            guest_apps_err.contains("PERM_EMULATOR_GUEST_DENIED"),
+            "expected PERM_EMULATOR_GUEST_DENIED on ListApps, got: {guest_apps_err}"
+        );
+        drop(guest_client);
+
+        // 2. Same-account owner via signed Cloud DeviceMeshLease:
+        //    - targets[0] is STILL the desktop display (zero regression!).
+        //    - live_emu is present after desktop targets with emulator ext metadata.
+        //    - ListApps returns real Android packages.
+        //    - SubscribeStream streams a real live H.264 video frame over E2EE KRP!
+        #[cfg(feature = "cloud")]
+        {
+            use ed25519_dalek::SigningKey;
+            use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
+
+            let auth_secret = [77u8; 32];
+            let auth_secret_hex = hex_encode(&auth_secret);
+            let auth_pub_hex = hex_encode(
+                &SigningKey::from_bytes(&auth_secret)
+                    .verifying_key()
+                    .to_bytes(),
+            );
+            kuku_remote::set_trusted_cloud_authority_pubkey(Some(&auth_pub_hex));
+            let now_ms = now_epoch_ms();
+            let mut lease = DeviceMeshLease {
+                lease_id: "lease-emu-e2e-1".into(),
+                user_id: "owner-emu-live-1".into(),
+                email: "owner@kukuvm.com".into(),
+                device_id: "owner-phone-e2e".into(),
+                node_kind: RemoteNodeKind::AndroidDevice,
+                apk_flavor: None,
+                display_name: "Owner Phone".into(),
+                os_platform: "android".into(),
+                public_key_hex: "00".repeat(32),
+                policy: EntitlementPolicy::pioneer_free(),
+                issued_at_ms: now_ms.saturating_sub(1_000),
+                expires_at_ms: now_ms + CLOUD_LEASE_TTL_MS,
+                signature_hex: String::new(),
+            };
+            lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
+            kuku_remote::set_active_cloud_lease(Some(lease));
+
+            let owner_client = KrpRemoteClient::connect_with_account(
+                &format!("127.0.0.1:{port}"),
+                "owner-phone-e2e",
+                "android",
+                None,
+                None,
+                Some("owner-emu-live-1".into()),
+            )
+            .await
+            .expect("same-account owner should connect over E2EE KRP");
+
+            let owner_targets = owner_client
+                .refresh_targets()
+                .await
+                .expect("owner ListTargets should succeed");
+            println!(
+                "[LIVE-KRP] Owner sees {} targets (first={:?}, emus={})",
+                owner_targets.len(),
+                owner_targets.first().map(|t| &t.id),
+                owner_targets.iter().filter(|t| t.id.starts_with("emu:")).count()
+            );
+            assert!(
+                !owner_targets.is_empty() && !owner_targets[0].id.starts_with("emu:"),
+                "desktop target MUST stay targets[0] for owner too"
+            );
+            assert!(
+                owner_targets.iter().any(|t| t.id == live_emu),
+                "owner must see running local emulator {live_emu}"
+            );
+
+            let apps = owner_client
+                .list_apps(&live_emu)
+                .await
+                .expect("owner ListApps on emulator should succeed");
+            println!("[LIVE-KRP] Owner ListApps({live_emu}) returned {} apps", apps.len());
+
+            owner_client
+                .subscribe_stream_with_codecs(
+                    &live_emu,
+                    30,
+                    vec![kuku_proto::VideoFrameCodec::H264AnnexB],
+                )
+                .await
+                .expect("owner SubscribeStream to live emulator should succeed");
+            let got_video = owner_client
+                .wait_for_initial_video_frame(std::time::Duration::from_secs(12))
+                .await;
+            println!("[LIVE-KRP] Owner received live E2EE video frame from {live_emu}: {got_video}");
+            assert!(got_video, "owner must receive live H.264 video frame over E2EE KRP");
+
+            let _ = owner_client.unsubscribe_stream().await;
+            drop(owner_client);
+            kuku_remote::set_active_cloud_lease(None);
+        }
+
+        backend.emulator_mgr.shutdown_all_streams();
+        let _ = fs::remove_dir_all(&root_dir);
     }
 }
