@@ -397,6 +397,39 @@ fn select_resized_eis_region<'a>(
 }
 
 #[cfg(target_os = "linux")]
+fn select_previously_proven_eis_region<'a>(
+    devices: &'a [EiDeviceEntry],
+    stream: &PortalStreamInfo,
+    original: &PortalStreamInfo,
+    proven: Option<&(*mut c_void, EiRegionBox)>,
+) -> Option<(*mut c_void, &'a EiRegionBox)> {
+    let (device, old_region) = proven?;
+    // Mapping IDs must still be verified live; duplicate live rectangles
+    // must not fall through to historical identity.
+    if stream.mapping_id.is_some() || !original.position_reported || !original.size_reported {
+        return None;
+    }
+    let geometry = |r: &EiRegionBox, s: &PortalStreamInfo| {
+        i64::from(r.x) == i64::from(s.logical_x)
+            && i64::from(r.y) == i64::from(s.logical_y)
+            && (r.w, r.h) == (s.logical_w, s.logical_h)
+    };
+    if !geometry(old_region, original) {
+        return None;
+    }
+    let regions = || devices.iter().filter(|d| d.resumed && d.has_abs_ptr)
+        .flat_map(|d| d.regions.iter().map(move |r| (d.ptr, r)));
+    if regions().any(|(_, r)| geometry(r, stream)) {
+        return None;
+    }
+    let mut matches = regions().filter(|(_, r)| geometry(r, original));
+    let (matched_device, region) = matches.next()?;
+    (matches.next().is_none() && matched_device == *device
+        && region.mapping_id == old_region.mapping_id)
+        .then_some((matched_device, region))
+}
+
+#[cfg(target_os = "linux")]
 struct EisClientInner {
     lib: &'static EiLib,
     ei: *mut c_void,
@@ -405,6 +438,7 @@ struct EisClientInner {
     seats: Vec<*mut c_void>,
     devices: Vec<EiDeviceEntry>,
     emulate_seq: u32,
+    proven_abs_regions: std::collections::HashMap<u32, (*mut c_void, EiRegionBox)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -457,6 +491,7 @@ impl EisClientInner {
             seats: Vec::new(),
             devices: Vec::new(),
             emulate_seq: 1,
+            proven_abs_regions: std::collections::HashMap::new(),
         };
         // Pump initial handshake events briefly (up to 250ms) so devices are ready immediately.
         let deadline = Instant::now() + Duration::from_millis(250);
@@ -555,9 +590,11 @@ impl EisClientInner {
                         self.connected = true;
                     }
                     EI_EVENT_DISCONNECT => {
+                        self.proven_abs_regions.clear();
                         self.disconnected = true;
                     }
                     EI_EVENT_SEAT_ADDED => {
+                        self.proven_abs_regions.clear();
                         let seat = (self.lib.ei_event_get_seat)(ev);
                         if !seat.is_null() {
                             (self.lib.ei_seat_ref)(seat);
@@ -574,6 +611,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_SEAT_REMOVED => {
+                        self.proven_abs_regions.clear();
                         let seat = (self.lib.ei_event_get_seat)(ev);
                         if let Some(pos) = self.seats.iter().position(|&s| s == seat) {
                             let s = self.seats.remove(pos);
@@ -581,6 +619,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_ADDED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if !dev.is_null() {
                             (self.lib.ei_device_ref)(dev);
@@ -614,6 +653,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_REMOVED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if let Some(pos) = self.devices.iter().position(|d| d.ptr == dev) {
                             let d = self.devices.remove(pos);
@@ -621,6 +661,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_PAUSED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if let Some(d) = self.devices.iter_mut().find(|d| d.ptr == dev) {
                             d.resumed = false;
@@ -628,6 +669,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_RESUMED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if let Some(d) = self.devices.iter_mut().find(|d| d.ptr == dev) {
                             d.resumed = true;
@@ -658,7 +700,7 @@ impl EisClientInner {
     }
 
     fn find_abs_target(
-        &self,
+        &mut self,
         stream: &PortalStreamInfo,
         original: Option<&PortalStreamInfo>,
         (lx, ly): (f64, f64),
@@ -671,10 +713,25 @@ impl EisClientInner {
             (rx, ry)
         };
 
-        if original.is_some_and(|original| {
-            (original.logical_w, original.logical_h) != (stream.logical_w, stream.logical_h)
-        }) {
-            let (device, region) = select_resized_eis_region(&self.devices, stream)?;
+        if let Some(original) = original
+            && (original.logical_w, original.logical_h) != (stream.logical_w, stream.logical_h)
+        {
+            let (device, region) = select_resized_eis_region(&self.devices, stream).or_else(|| {
+                select_previously_proven_eis_region(
+                    &self.devices, stream, original, self.proven_abs_regions.get(&stream.node_id),
+                )
+            })?;
+            let (x, y) = scale_to_region(region);
+            return Some((device, x, y));
+        }
+
+        // Only verified matching counts as history, not the legacy
+        // first-region fallback used by unchanged sessions.
+        self.proven_abs_regions.remove(&stream.node_id);
+        if let Some((device, region)) = select_resized_eis_region(&self.devices, stream)
+            && stream.position_reported && stream.size_reported
+        {
+            self.proven_abs_regions.insert(stream.node_id, (device, region.clone()));
             let (x, y) = scale_to_region(region);
             return Some((device, x, y));
         }
@@ -1306,6 +1363,26 @@ mod tests {
             regions: vec![region(0, 1280, 720, Some("left")), region(1920, 1024, 600, None)],
         }];
         assert!(select_resized_eis_region(&devices, &stream).is_none());
+
+        let mut original = stream.clone();
+        original.logical_w = 1024;
+        original.logical_h = 600;
+        original.mapping_id = None;
+        let no_id = PortalStreamInfo { mapping_id: None, ..stream.clone() };
+        let evidence = (devices[0].ptr, devices[0].regions[1].clone());
+        let resolve = |devices: &[EiDeviceEntry]| {
+            select_previously_proven_eis_region(devices, &no_id, &original, Some(&evidence))
+                .map(|(_, r)| r.x)
+        };
+        assert_eq!(resolve(&devices), Some(1920));
+        assert!(select_previously_proven_eis_region(&devices, &no_id, &original, None).is_none());
+        devices[0].resumed = false;
+        assert_eq!(resolve(&devices), None);
+        devices[0].resumed = true;
+        devices[0].regions.push(evidence.1.clone());
+        assert_eq!(resolve(&devices), None);
+        devices[0].regions.pop();
+
 
         // A proven mapping remains usable while the EIS region is still old.
         devices[0].regions[1].mapping_id = Some("right".into());
