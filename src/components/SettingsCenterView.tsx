@@ -57,6 +57,7 @@ import {
   triggerHapticSafe,
 } from "../api/remote";
 import { MoonIcon, SunIcon } from "./Icons";
+import { EmulatorHostingSettingsCard } from "./EmulatorHostingSettingsCard";
 import { KrSelect } from "./KrSelect";
 import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
@@ -7596,6 +7597,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       )}
                         </Card>
                       )}
+
+                      <EmulatorHostingSettingsCard onShowToast={onShowToast} />
 
                       <Card
                         id="sec-sec-persistence"

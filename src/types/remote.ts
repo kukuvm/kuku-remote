@@ -839,6 +839,78 @@ export function supportsCaptureExcludedPrivacyBlackout(
   return Boolean(target?.capabilities?.desktop);
 }
 
+export interface EmulatorInstanceView {
+  target_id: string;
+  provider: string;
+  brand: string;
+  instance_id: string;
+  name: string;
+  status: string;
+  resolution: [number, number];
+  adb_serial: string | null;
+  adb_ready: boolean;
+  capture_mode: string;
+  hidden: boolean;
+  supports_lifecycle: boolean;
+}
+
+export interface EmulatorHostingStatusView {
+  supported: boolean;
+  enabled: boolean;
+  allow_guest_control: boolean;
+  detected_providers: string[];
+  adb_available: boolean;
+  instances: EmulatorInstanceView[];
+  last_scan_at_ms: number;
+  last_error: string | null;
+}
+
+function readTargetCapExt(
+  target: Pick<RemoteTargetSummary, "capabilities"> | null | undefined,
+  key: string
+): unknown {
+  const caps = target?.capabilities as unknown as Record<string, unknown> | undefined;
+  if (!caps) return undefined;
+  if (key in caps && caps[key] !== undefined) return caps[key];
+  const nested = caps.ext as Record<string, unknown> | undefined;
+  return nested?.[key];
+}
+
+export function isEmulatorTarget(
+  target: Pick<RemoteTargetSummary, "id" | "capabilities"> | null | undefined
+): boolean {
+  if (!target) return false;
+  if (typeof target.id === "string" && target.id.startsWith("emu:")) {
+    return true;
+  }
+  const prov = readTargetCapExt(target, "emulator_provider");
+  return typeof prov === "string" && prov.length > 0;
+}
+
+export function emulatorBrandOf(
+  target: Pick<RemoteTargetSummary, "id" | "capabilities"> | null | undefined
+): string {
+  const brand = readTargetCapExt(target, "emulator_brand");
+  if (typeof brand === "string" && brand.trim()) {
+    return brand.trim();
+  }
+  const id = target?.id ?? "";
+  if (id.startsWith("emu:mumu:")) return "MuMu 12";
+  if (id.startsWith("emu:ldplayer:")) return "LDPlayer 9";
+  if (id.startsWith("emu:avd:")) return "Android AVD";
+  return "ADB";
+}
+
+export function emulatorCaptureModeOf(
+  target: Pick<RemoteTargetSummary, "capabilities"> | null | undefined
+): "scrcpy" | "wgc_fallback" | "mumu_ipc" {
+  const mode = readTargetCapExt(target, "emulator_capture_mode");
+  if (mode === "wgc_fallback" || mode === "mumu_ipc") {
+    return mode;
+  }
+  return "scrcpy";
+}
+
 export function extractBookmarkPeerCode(
   bookmark: Pick<SavedHostBookmark, "peer_code" | "addr">
 ): string | null {

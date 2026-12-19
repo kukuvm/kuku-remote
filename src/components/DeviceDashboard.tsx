@@ -87,6 +87,12 @@ import {
 } from "../utils/bookmarkConnectRouting";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
+  collectHostedEmulators,
+  LocalEmulatorsSection,
+  PcEmulatorDrawer,
+} from "./LocalEmulatorsSection";
+import { isEmulatorTarget } from "../types/remote";
+import {
   GroupFolderIcon,
   KukuLogo,
   OfflineScreenArt,
@@ -153,6 +159,7 @@ interface DeviceDashboardProps {
     targetId: string,
     action: "start" | "stop" | "clone" | "blackout_on" | "blackout_off"
   ) => void;
+  onEnsureCloudConnected?: (node: MeshNodeSummary) => Promise<ConnectedHostView | null>;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
   outgoingConnectedCount?: number;
@@ -350,6 +357,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onConnectPeerId,
     onPromptPasswordConnect,
     onControlTarget,
+    onEnsureCloudConnected,
     onRefreshHostTargets,
     onDisconnectHost,
     outgoingConnectedCount,
@@ -1665,17 +1673,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
             if (!matchesGroupFilter(id)) return false;
             const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
-            return matchesQuery(lbl);
+            const hostTargets = entry.kind === "connected" ? entry.host.targets : entry.node.targets ?? [];
+            return matchesQuery(lbl) || hostTargets.some((tg) => isEmulatorTarget(tg) && matchesQuery(tg.name));
           });
           if (filteredDesktops.length === 0) return null;
           const { online: onlineDesktops, offline: offlineDesktops } = partitionOnlineOffline(
             filteredDesktops,
             unifiedHostSortMeta
           );
+          const trimmedSearch = searchQuery.trim();
           const renderDesktopCard = (entry: UnifiedHostGroup) => {
                 if (entry.kind === "connected") {
                   const targets = entry.host.targets;
-                  const primaryTarget = targets[0];
+                  const desktopDisplayTargets = targets.filter((tg) => !isEmulatorTarget(tg));
+                  const primaryTarget = desktopDisplayTargets[0] ?? targets[0];
+                  const hostEmus = collectHostedEmulators([entry.host], [], resolveDisplayName);
+                  const emuGroupId = `emu-host:${entry.host.host_id}`;
+                  const emuSearchHit =
+                    trimmedSearch.length > 0 &&
+                    hostEmus.some((item) => matchesQuery(item.target.name));
+                  const emuExpanded =
+                    emuSearchHit || !(collapsedGroups[emuGroupId] ?? true);
                   const isTerminalOnly = isTerminalOnlyConnected(
                     entry.host.host_id,
                     hostSessionScopes
@@ -1688,8 +1706,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   const connRowKey = `conn:${entry.host.host_id}`;
                   const displayHostName = resolveDisplayName(entry.host.host_id, entry.host.host_name);
                   return (
+                    <div key={entry.host.host_id} style={{ display: "flex", flexDirection: "column" }}>
                     <SwipeableDeviceRow
-                      key={entry.host.host_id}
                       rowKey={connRowKey}
                       openKey={swipedRowKey}
                       onOpenKeyChange={setSwipedRowKey}
@@ -1783,13 +1801,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>{t("hosts.tapToControl")} ›</span>
                         </div>
                         <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {targets.map((tg) => (
+                          {desktopDisplayTargets.map((tg) => (
                             <Button variant="default" size="sm"
                               key={tg.id}
                               className="kr-btn primary"
                               onClick={() => onEnterVmControl(entry.host.host_id, tg)}
                             >
-                              {targets.length > 1 ? tg.name : t("hosts.watchStream")}
+                              {desktopDisplayTargets.length > 1 ? tg.name : t("hosts.watchStream")}
                             </Button>
                           ))}
                           {primaryTarget && (
@@ -1841,6 +1859,22 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       </div>
                     </div>
                     </SwipeableDeviceRow>
+                    {hostEmus.length > 0 && (
+                      <PcEmulatorDrawer
+                        entries={hostEmus}
+                        expanded={emuExpanded}
+                        onToggleExpanded={() => toggleGroupCollapse(emuGroupId, true)}
+                        connecting={connecting}
+                        nestedUnderCard
+                        onEnterConnectedEmulator={(hostId, tg) => onEnterVmControl(hostId, tg)}
+                        onEnterCloudEmulator={(node, tgId) => onEnterCloudTarget(node, tgId, "window")}
+                        onControlTarget={onControlTarget}
+                        onEnsureCloudConnected={onEnsureCloudConnected}
+                        onRefreshHosts={() => onRefreshSync()}
+                        onShowToast={onShowToast}
+                      />
+                    )}
+                    </div>
                   );
                 }
 
@@ -1848,9 +1882,18 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 const canStreamDesktop = n.online && n.krp_port > 0;
                 const cloudRowKey = `cloud:${n.device_id}`;
                 const displayNodeName = resolveDisplayName(n.device_id, n.display_name);
+                const cloudHostEmus = n.online
+                  ? collectHostedEmulators([], [n], resolveDisplayName)
+                  : [];
+                const cloudEmuGroupId = `emu-host:${n.device_id}`;
+                const cloudEmuSearchHit =
+                  trimmedSearch.length > 0 &&
+                  cloudHostEmus.some((item) => matchesQuery(item.target.name));
+                const cloudEmuExpanded =
+                  cloudEmuSearchHit || !(collapsedGroups[cloudEmuGroupId] ?? true);
                 return (
+                  <div key={n.device_id} style={{ display: "flex", flexDirection: "column" }}>
                   <SwipeableDeviceRow
-                    key={n.device_id}
                     rowKey={cloudRowKey}
                     openKey={swipedRowKey}
                     onOpenKeyChange={setSwipedRowKey}
@@ -1975,6 +2018,22 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </div>
                   </div>
                   </SwipeableDeviceRow>
+                  {cloudHostEmus.length > 0 && (
+                    <PcEmulatorDrawer
+                      entries={cloudHostEmus}
+                      expanded={cloudEmuExpanded}
+                      onToggleExpanded={() => toggleGroupCollapse(cloudEmuGroupId, true)}
+                      connecting={connecting}
+                      nestedUnderCard
+                      onEnterConnectedEmulator={(hostId, tg) => onEnterVmControl(hostId, tg)}
+                      onEnterCloudEmulator={(node, tgId) => onEnterCloudTarget(node, tgId, "window")}
+                      onControlTarget={onControlTarget}
+                      onEnsureCloudConnected={onEnsureCloudConnected}
+                      onRefreshHosts={() => onRefreshSync()}
+                      onShowToast={onShowToast}
+                    />
+                  )}
+                  </div>
                 );
           };
           return (
@@ -2734,6 +2793,36 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
                         </Button>
                       )}
+                      {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && isOnline)) && (() => {
+                        const hostEmus = collectHostedEmulators(
+                          d.kind === "connected" ? [d.host] : liveConnectedForCloud ? [liveConnectedForCloud] : [],
+                          d.kind === "cloud" && !liveConnectedForCloud ? [liveNode ?? d.node] : [],
+                          resolveDisplayName
+                        );
+                        if (hostEmus.length === 0) return null;
+                        return (
+                          <div style={{ marginTop: 4 }}>
+                            <LocalEmulatorsSection
+                              entries={hostEmus}
+                              connecting={connecting}
+                              compact
+                              defaultOpen={false}
+                              onEnterConnectedEmulator={(hostId, tg) => {
+                                closeDetail();
+                                onEnterVmControl(hostId, tg);
+                              }}
+                              onEnterCloudEmulator={(node, tgId) => {
+                                closeDetail();
+                                onEnterCloudTarget(node, tgId, "window");
+                              }}
+                              onControlTarget={onControlTarget}
+                              onEnsureCloudConnected={onEnsureCloudConnected}
+                              onRefreshHosts={() => onRefreshSync()}
+                              onShowToast={onShowToast}
+                            />
+                          </div>
+                        );
+                      })()}
                       {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
                         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                           <Button variant="outline" size="default"

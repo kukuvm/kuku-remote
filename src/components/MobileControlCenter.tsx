@@ -11,7 +11,12 @@ import {
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { KrSelect } from "./KrSelect";
-import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
+import {
+  emulatorBrandOf,
+  emulatorCaptureModeOf,
+  isEmulatorTarget,
+  supportsCaptureExcludedPrivacyBlackout,
+} from "../types/remote";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -529,6 +534,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   } = props;
 
   const [page, setPage] = useState<ControlCenterPage>("main");
+  const [emuConfirmAction, setEmuConfirmAction] = useState<"stop" | "restart" | null>(null);
+  const emuConfirmTimerRef = useRef<number | null>(null);
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const [qualityTab, setQualityTab] = useState<"preset" | "custom">(
@@ -685,8 +692,23 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   useEffect(() => {
     if (!open) {
       setPage("main");
+      setEmuConfirmAction(null);
+      if (emuConfirmTimerRef.current !== null) {
+        window.clearTimeout(emuConfirmTimerRef.current);
+        emuConfirmTimerRef.current = null;
+      }
     }
   }, [open]);
+
+  useEffect(() => {
+    setEmuConfirmAction(null);
+    return () => {
+      if (emuConfirmTimerRef.current !== null) {
+        window.clearTimeout(emuConfirmTimerRef.current);
+        emuConfirmTimerRef.current = null;
+      }
+    };
+  }, [activeTarget.id]);
 
   useEffect(() => {
     if (!backHandlerRef) return;
@@ -821,6 +843,207 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     { mode: "force_relay", label: t("bento.routeModeForceRelay") },
   ];
 
+  const armOrRunEmuAction = (kind: "stop" | "restart", run: () => void) => {
+    if (emuConfirmAction === kind) {
+      if (emuConfirmTimerRef.current !== null) {
+        window.clearTimeout(emuConfirmTimerRef.current);
+        emuConfirmTimerRef.current = null;
+      }
+      setEmuConfirmAction(null);
+      run();
+      return;
+    }
+    if (emuConfirmTimerRef.current !== null) {
+      window.clearTimeout(emuConfirmTimerRef.current);
+    }
+    setEmuConfirmAction(kind);
+    emuConfirmTimerRef.current = window.setTimeout(() => {
+      setEmuConfirmAction(null);
+      emuConfirmTimerRef.current = null;
+    }, 3000);
+  };
+
+  const renderEmulatorQuickSwitcher = () => {
+    const hostEmus = activeHost.targets
+      .filter(isEmulatorTarget)
+      .sort((a, b) => {
+        const rank = (s: string) =>
+          s === "online" || s === "running" ? 0 : s === "starting" || s === "stopping" ? 1 : 2;
+        const diff = rank(a.status) - rank(b.status);
+        if (diff !== 0) return diff;
+        const na = Number(a.id.split(":").pop());
+        const nb = Number(b.id.split(":").pop());
+        if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+        return a.id.localeCompare(b.id);
+      });
+    if (hostEmus.length === 0) return null;
+    const primaryDesktop = activeHost.targets.find((tg) => !isEmulatorTarget(tg)) ?? null;
+    const currentlyEmu = isEmulatorTarget(activeTarget);
+    // Show strip when controlling an emulator (even 1, for 1-tap jump back to PC) or when >= 1 emulator is running on the PC.
+    if (!currentlyEmu && !hostEmus.some((e) => e.status === "online" || e.status === "running")) {
+      return null;
+    }
+    return (
+      <div className="kr-kuku-card-group" style={{ padding: "8px 10px", gap: 6 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            fontSize: 11.5,
+            fontWeight: 600,
+            color: "var(--muted-foreground)",
+          }}
+        >
+          <span>{t("emulator.stageSwitcherTitle")}</span>
+          <span>{hostEmus.length}</span>
+        </div>
+        <div
+          style={{
+            display: "flex",
+            gap: 6,
+            overflowX: "auto",
+            paddingBottom: 2,
+          }}
+        >
+          {currentlyEmu && primaryDesktop && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="kr-btn"
+              style={{ height: 28, minHeight: 28, fontSize: 11.5, flexShrink: 0, padding: "0 10px" }}
+              onClick={() => {
+                onSelectTarget(activeHost, primaryDesktop);
+                onClose();
+              }}
+            >
+              {t("emulator.stageSwitchToDesktop")}
+            </Button>
+          )}
+          {hostEmus.map((tg) => {
+            const isActive = tg.id === activeTarget.id;
+            const isLive = tg.status === "online" || tg.status === "running";
+            const isBooting = tg.status === "starting" || tg.status === "stopping";
+            return (
+              <Button
+                key={tg.id}
+                type="button"
+                variant={isActive ? "default" : "outline"}
+                size="sm"
+                className={`kr-btn ${isActive ? "primary" : ""}`}
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  fontSize: 11.5,
+                  flexShrink: 0,
+                  padding: "0 10px",
+                  gap: 5,
+                  opacity: isLive || isBooting || isActive ? 1 : 0.72,
+                }}
+                onClick={() => {
+                  if (!isActive) {
+                    onSelectTarget(activeHost, tg);
+                  }
+                  onClose();
+                }}
+              >
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    background: isLive
+                      ? "#10b981"
+                      : isBooting
+                        ? "#f59e0b"
+                        : "var(--muted-foreground)",
+                    flexShrink: 0,
+                  }}
+                />
+                <span>{tg.name}</span>
+                {isBooting && (
+                  <span style={{ fontSize: 10, opacity: 0.85 }}>
+                    {t("emulator.statusStartingShort")}
+                  </span>
+                )}
+              </Button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  const renderEmulatorLifecycleCard = () =>
+    isEmulatorTarget(activeTarget) ? (
+      <div className="kr-kuku-card-group" style={{ padding: 10, gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("emulator.lifecycleCardTitle")} · {emulatorBrandOf(activeTarget)}
+          </span>
+        </div>
+        {emulatorCaptureModeOf(activeTarget) === "wgc_fallback" && (
+          <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", lineHeight: 1.45 }}>
+            {t("emulator.wgcFallbackHint")}
+          </div>
+        )}
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+          <Button
+            type="button"
+            variant={emuConfirmAction === "restart" ? "destructive" : "outline"}
+            size="sm"
+            className={`kr-btn ${emuConfirmAction === "restart" ? "danger" : ""}`}
+            style={{ height: 34, fontSize: 12, gap: 6 }}
+            onClick={() =>
+              armOrRunEmuAction("restart", () => {
+                void remoteApi
+                  .hostPowerControl(activeHost.host_id, activeTarget.id, "reboot")
+                  .then(() => {
+                    onShowToast?.(t("emulator.restartingToast", { name: activeTarget.name }));
+                    void onRefreshHosts?.();
+                  })
+                  .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
+              })
+            }
+          >
+            <RotateCw className="size-3.5" aria-hidden="true" />
+            <span>
+              {emuConfirmAction === "restart"
+                ? t("emulator.confirmRestartTapAgain")
+                : t("emulator.restartBtn")}
+            </span>
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            className="kr-btn danger"
+            style={{ height: 34, fontSize: 12, gap: 6 }}
+            onClick={() =>
+              armOrRunEmuAction("stop", () => {
+                void remoteApi
+                  .controlRemoteTarget(activeHost.host_id, activeTarget.id, "stop")
+                  .then(() => {
+                    onShowToast?.(t("emulator.stoppingToast", { name: activeTarget.name }));
+                    void onRefreshHosts?.();
+                    onClose();
+                  })
+                  .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
+              })
+            }
+          >
+            <Power className="size-3.5" aria-hidden="true" />
+            <span>
+              {emuConfirmAction === "stop"
+                ? t("emulator.confirmStopTapAgain")
+                : t("emulator.stopBtn")}
+            </span>
+          </Button>
+        </div>
+      </div>
+    ) : null;
+
   const renderRouteModeCard = () =>
     activeHost?.host_id ? (
       <div className="kr-kuku-card-group" style={{ padding: "8px 10px", gap: 6 }}>
@@ -924,9 +1147,54 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             </div>
 
             {renderRouteModeCard()}
+            {renderEmulatorQuickSwitcher()}
 
             {!isDesktopTarget && (
               <div className="kr-android-mobile-quick-row">
+                {isEmulatorTarget(activeTarget) && (
+                  <>
+                    <Button variant="ghost" size="sm"
+                      type="button"
+                      className="kr-android-mobile-quick-btn"
+                      onClick={() => {
+                        onSendNav("back");
+                        onClose();
+                      }}
+                    >
+                      {t("stage.navBack")}
+                    </Button>
+                    <Button variant="ghost" size="sm"
+                      type="button"
+                      className="kr-android-mobile-quick-btn"
+                      onClick={() => {
+                        onSendNav("home");
+                        onClose();
+                      }}
+                    >
+                      {t("stage.navHome")}
+                    </Button>
+                    <Button variant="ghost" size="sm"
+                      type="button"
+                      className="kr-android-mobile-quick-btn"
+                      onClick={() => {
+                        onSendNav("recents");
+                        onClose();
+                      }}
+                    >
+                      {t("stage.navRecents")}
+                    </Button>
+                    <Button variant="ghost" size="sm"
+                      type="button"
+                      className="kr-android-mobile-quick-btn"
+                      onClick={() => {
+                        onSendNav("rotate");
+                        onClose();
+                      }}
+                    >
+                      {t("emulator.stageRotateBtn")}
+                    </Button>
+                  </>
+                )}
                 <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-android-mobile-quick-btn"
@@ -1115,6 +1383,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </div>
               )}
             </div>
+
+            {renderEmulatorLifecycleCard()}
 
             {isDesktopTarget && (
               <div className="kr-kuku-card-group" style={{ padding: 10, gap: 10 }}>
@@ -2387,11 +2657,13 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           }}
                         />
                         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {target.name}
+                          {isEmulatorTarget(target) ? `[${emulatorBrandOf(target)}] ${target.name}` : target.name}
                         </span>
                       </span>
                       <span className="kr-kuku-nav-right" style={{ flexShrink: 0 }}>
-                        {target.resolution[0]}×{target.resolution[1]} · {target.refresh_rate}Hz
+                        {isEmulatorTarget(target)
+                          ? `${target.status === "online" || target.status === "running" ? t("emulator.statusOnline") : t("emulator.statusStopped")} · ${target.resolution[0]}×${target.resolution[1]}`
+                          : `${target.resolution[0]}×${target.resolution[1]} · ${target.refresh_rate}Hz`}
                       </span>
                     </Button>
                     {isVirt && host.host_id === activeHost.host_id && (
@@ -2962,7 +3234,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 );
               })()}
 
-              {isDesktopTarget && (
+              {renderEmulatorLifecycleCard()}
+
+            {isDesktopTarget && (
                 <>
                   <div className="kr-kuku-row-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5 }}>

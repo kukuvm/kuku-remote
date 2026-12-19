@@ -87,6 +87,8 @@ import {
   shouldShowDesktopThumbnail,
   type HostSessionScopeMap,
 } from "../utils/hostSessionScope";
+import { isEmulatorTarget } from "../types/remote";
+import { collectHostedEmulators, LocalEmulatorsSection } from "./LocalEmulatorsSection";
 import {
   partitionOnlineOffline,
   sortDevicesByPriority,
@@ -750,9 +752,15 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
 
   const displays = useMemo<RemoteTargetSummary[]>(() => {
     if (selectedItem.kind === "connected") {
+      const nonEmus = selectedItem.host.targets.filter((tg) => !isEmulatorTarget(tg));
+      if (nonEmus.length > 0) return nonEmus;
       return selectedItem.host.targets.length > 0
         ? selectedItem.host.targets
         : [selectedItem.target];
+    }
+    const cloudNonEmus = selectedItem.node.targets.filter((tg) => !isEmulatorTarget(tg));
+    if (cloudNonEmus.length > 0) {
+      return cloudNonEmus;
     }
     if (selectedItem.node.targets.length > 0) {
       return selectedItem.node.targets;
@@ -1501,6 +1509,53 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </Button>}
         </div>
       </Card>
+      {isDesktop && selectedItem.online && (() => {
+        const workbenchEmus = collectHostedEmulators(
+          selectedItem.kind === "connected" ? [selectedItem.host] : [],
+          selectedItem.kind === "cloud" ? [selectedItem.node] : [],
+          (_id, fallback) => selectedItem.displayTitle || fallback
+        );
+        if (workbenchEmus.length === 0) return null;
+        return (
+          <LocalEmulatorsSection
+            key={`wb-emu:${selectedItem.deviceId}`}
+            entries={workbenchEmus}
+            connecting={connecting}
+            defaultOpen={false}
+            onEnterConnectedEmulator={(_hostId, tg) =>
+              onEnterDisplayTarget(selectedItem, tg, false)
+            }
+            onEnterCloudEmulator={(_node, tgId) => {
+              const found = workbenchEmus.find((e) => e.target.id === tgId);
+              if (found) {
+                onEnterDisplayTarget(selectedItem, found.target, false);
+              }
+            }}
+            onControlTarget={onControlTarget}
+            onEnsureCloudConnected={async (node) => {
+              try {
+                const savedBookmarks = await remoteApi.listSavedBookmarks().catch(() => []);
+                const savedPin =
+                  savedBookmarks.find((b) => b.host_id === node.device_id)?.security_pin ??
+                  null;
+                const conn = await remoteApi.smartConnectMeshNode(
+                  node,
+                  savedPin,
+                  effectiveSelfHostedRelayId ?? null,
+                  selectedOfficialNodeId || null
+                );
+                onRefreshDevice(selectedItem);
+                return conn;
+              } catch (err) {
+                onShowToast(localizeRemoteError(err, t));
+                return null;
+              }
+            }}
+            onRefreshHosts={() => onRefreshDevice(selectedItem)}
+            onShowToast={onShowToast}
+          />
+        );
+      })()}
       {isAndroidOrVm && (loadingApps || (selectedItem.kind==="connected" && remoteApps.length>0)) && <>
         <h3 className="font-medium">{t("desk.moreApps")}</h3>
         <div className="flex flex-wrap gap-3">

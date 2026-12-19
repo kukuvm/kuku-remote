@@ -21,6 +21,7 @@ import type {
   CreatedShortcutArtifact,
   DesktopPermissionStatus,
   DiscoveredPeer,
+  EmulatorHostingStatusView,
   EphemeralTunnelInfo,
   InputDomainEvent,
   KeymapProfile,
@@ -4193,6 +4194,38 @@ export const remoteApi = {
       allowPortMapping: opts.allowPortMapping ?? null,
       portMappingScope: opts.portMappingScope ?? null,
     });
+  },
+
+  getLocalEmulatorHostingStatus(): Promise<EmulatorHostingStatusView> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve({
+        supported: false,
+        enabled: false,
+        allow_guest_control: false,
+        detected_providers: [],
+        adb_available: false,
+        instances: [],
+        last_scan_at_ms: 0,
+        last_error: null,
+      });
+    }
+    return invoke<EmulatorHostingStatusView>("get_local_emulator_hosting_status");
+  },
+
+  setLocalEmulatorHostingSettings(opts: {
+    enabled?: boolean;
+    allowGuestControl?: boolean;
+    hiddenTargetIds?: string[];
+  }): Promise<EmulatorHostingStatusView> {
+    return invoke<EmulatorHostingStatusView>("set_local_emulator_hosting_settings", {
+      enabled: opts.enabled ?? null,
+      allowGuestControl: opts.allowGuestControl ?? null,
+      hiddenTargetIds: opts.hiddenTargetIds ?? null,
+    });
+  },
+
+  rescanLocalEmulators(): Promise<EmulatorHostingStatusView> {
+    return invoke<EmulatorHostingStatusView>("rescan_local_emulators");
   },
 };
 

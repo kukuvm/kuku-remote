@@ -329,6 +329,7 @@ import type {
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
+  isEmulatorTarget,
   isMeteredRelayTransportKind,
   isRelayTransportKind,
   OFFICIAL_RELAY_OVERRIDE_ID,
@@ -3725,9 +3726,16 @@ export default function App() {
       ) {
         return;
       }
+      // Hosted PC Android emulators (MuMu / LDPlayer / AVD) support concurrent multi-instance runs
+      // and should cold-start directly without prompting to shut down other running instances.
+      if (isEmulatorTarget(target)) {
+        startTargetDirect(host.host_id, target);
+        return;
+      }
       const runningOthers = host.targets.filter(
         (tg) =>
           tg.id !== target.id &&
+          !isEmulatorTarget(tg) &&
           tg.capabilities.android?.supports_vm_lifecycle &&
           (tg.status === "running" || tg.status === "starting" || tg.status === "online")
       );
@@ -3820,6 +3828,9 @@ export default function App() {
         if (chosen.capabilities.node_kind === "harmony_os_mobile" && dest !== "wall") {
           setViewOnlyMode(true);
           showToast(t("kuku.harmonyMobileAssistHint"));
+        }
+        if (dest === "window" && isEmulatorTarget(chosen) && (chosen.status === "stopped" || chosen.status === "failed")) {
+          startTargetIfNeeded(view, chosen);
         }
         const isHeadlessOnly = chosen.capabilities.node_kind === "linux_server";
         if (dest === "terminal" || (dest === "window" && isHeadlessOnly)) {
@@ -14779,6 +14790,17 @@ export default function App() {
       return;
     }
     markHostSessionChannel(hostId, isHeadlessTarget(target) ? "terminal" : "desktop");
+    if (isEmulatorTarget(target) && (target.status === "stopped" || target.status === "failed")) {
+      const matchedHost = hosts.find((h) => h.host_id === hostId);
+      if (matchedHost) {
+        startTargetIfNeeded(matchedHost, target);
+      } else {
+        void remoteApi
+          .controlRemoteTarget(hostId, target.id, "start")
+          .then(refreshHosts)
+          .catch((err) => showToast(localizeRemoteError(err, t)));
+      }
+    }
     setSelectedHostId(hostId);
     setSelectedTargetId(target.id);
     setMiniPipOpen(false);
@@ -15606,6 +15628,33 @@ export default function App() {
         }
       });
   };
+
+  const ensureCloudNodeConnectedSilent = useCallback(
+    async (node: MeshNodeSummary): Promise<ConnectedHostView | null> => {
+      const existing = hosts.find((h) => h.host_id === node.device_id);
+      if (existing) return existing;
+      try {
+        const savedBookmarks = await remoteApi.listSavedBookmarks().catch(() => []);
+        const savedPin =
+          savedBookmarks.find((b) => b.host_id === node.device_id)?.security_pin ?? "";
+        const view = await remoteApi.smartConnectMeshNode(
+          node,
+          savedPin,
+          effectiveSelfHostedRelayId,
+          selectedOfficialNodeId || null,
+          false,
+          false,
+          false
+        );
+        await refreshHosts();
+        return view;
+      } catch (e) {
+        showToast(formatConnectError(e));
+        return null;
+      }
+    },
+    [effectiveSelfHostedRelayId, formatConnectError, hosts, refreshHosts, selectedOfficialNodeId, showToast]
+  );
 
   const isMobileUi = isMobileClient() || isNarrowViewport;
   const isStageMobile = resolveIsStageMobile(
@@ -20374,6 +20423,7 @@ export default function App() {
                   void refreshHosts();
                 });
             }}
+            onEnsureCloudConnected={ensureCloudNodeConnectedSilent}
             onRefreshHostTargets={(hostId) => {
               void remoteApi
                 .refreshHostTargets(hostId)
