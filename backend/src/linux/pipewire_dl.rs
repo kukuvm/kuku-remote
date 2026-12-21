@@ -36,9 +36,15 @@ pub const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
 pub const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x20001;
 pub const SPA_FORMAT_VIDEO_MODIFIER: u32 = 0x20002;
 pub const SPA_FORMAT_VIDEO_SIZE: u32 = 0x20003;
+pub const SPA_FORMAT_AUDIO_FORMAT: u32 = 0x10001;
+pub const SPA_FORMAT_AUDIO_RATE: u32 = 0x10003;
+pub const SPA_FORMAT_AUDIO_CHANNELS: u32 = 0x10004;
 pub const SPA_FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
 
+pub const SPA_MEDIA_TYPE_AUDIO: u32 = 1;
 pub const SPA_MEDIA_TYPE_VIDEO: u32 = 2;
+pub const SPA_AUDIO_FORMAT_UNKNOWN: u32 = 0;
+pub const SPA_AUDIO_FORMAT_S16_LE: u32 = 0x103;
 pub const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
 
 pub const SPA_VIDEO_FORMAT_UNKNOWN: u32 = 0;
@@ -88,7 +94,11 @@ pub const PW_STREAM_STATE_ERROR: i32 = -1;
 #[cfg(target_os = "linux")]
 pub const PW_STREAM_STATE_UNCONNECTED: i32 = 0;
 #[cfg(target_os = "linux")]
+pub const PW_ID_ANY: u32 = 0xffff_ffff;
+#[cfg(target_os = "linux")]
 pub const PW_STREAM_STATE_PAUSED: i32 = 2;
+#[cfg(target_os = "linux")]
+pub const PW_STREAM_STATE_STREAMING: i32 = 3;
 
 // ============================================================================
 // C ABI Struct Layouts (`#[repr(C)]`)
@@ -803,6 +813,123 @@ pub unsafe fn parse_negotiated_video_format_ptr(pod: *const SpaPod) -> Option<Ne
     parse_negotiated_video_format_bytes(bytes)
 }
 
+/// Builds an 8-byte-aligned `SPA_PARAM_EnumFormat` pod requesting interleaved raw `S16_LE` audio.
+pub fn build_enum_audio_format_pod(sample_rate_hz: u32, channels: u32) -> SpaPodBuilder {
+    let mut b = SpaPodBuilder::new();
+    b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT, |obj| {
+        obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_AUDIO);
+        obj.add_prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+        obj.add_prop_id(SPA_FORMAT_AUDIO_FORMAT, SPA_AUDIO_FORMAT_S16_LE);
+        obj.add_prop_int(SPA_FORMAT_AUDIO_RATE, sample_rate_hz as i32);
+        obj.add_prop_int(SPA_FORMAT_AUDIO_CHANNELS, channels as i32);
+    });
+    b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedAudioFormat {
+    pub spa_format: u32,
+    pub rate: u32,
+    pub channels: u32,
+}
+
+/// Parses raw SPA POD bytes from `param_changed(SPA_PARAM_Format, param)` for raw audio streams.
+pub fn parse_negotiated_audio_format_bytes(raw: &[u8]) -> Option<NegotiatedAudioFormat> {
+    if raw.len() < 16 {
+        return None;
+    }
+    let obj_size = read_u32_ne(raw, 0)? as usize;
+    if read_u32_ne(raw, 4)? != SPA_TYPE_OBJECT {
+        return None;
+    }
+    let body_end = (8 + obj_size).min(raw.len());
+    if body_end < 16 || read_u32_ne(raw, 8)? != SPA_TYPE_OBJECT_FORMAT {
+        return None;
+    }
+
+    let mut media_type = 0u32;
+    let mut spa_format = SPA_AUDIO_FORMAT_UNKNOWN;
+    let mut rate = 0u32;
+    let mut channels = 0u32;
+
+    let mut pos = 16usize;
+    while pos + 16 <= body_end {
+        let prop_key = read_u32_ne(raw, pos)?;
+        let val_size = read_u32_ne(raw, pos + 8)? as usize;
+        let val_type = read_u32_ne(raw, pos + 12)?;
+        let val_start = pos + 16;
+        let val_end = val_start.saturating_add(val_size);
+        if val_end > body_end {
+            break;
+        }
+        let val = &raw[val_start..val_end];
+        match prop_key {
+            SPA_FORMAT_MEDIA_TYPE if val_type == SPA_TYPE_ID && val.len() >= 4 => {
+                media_type = read_u32_ne(val, 0)?;
+            }
+            SPA_FORMAT_AUDIO_FORMAT => {
+                if val_type == SPA_TYPE_ID && val.len() >= 4 {
+                    spa_format = read_u32_ne(val, 0)?;
+                } else if val_type == SPA_TYPE_CHOICE
+                    && val.len() >= 20
+                    && read_u32_ne(val, 12)? == SPA_TYPE_ID
+                {
+                    spa_format = read_u32_ne(val, 16)?;
+                }
+            }
+            SPA_FORMAT_AUDIO_RATE => {
+                if val_type == SPA_TYPE_INT && val.len() >= 4 {
+                    rate = read_u32_ne(val, 0)?;
+                } else if val_type == SPA_TYPE_CHOICE
+                    && val.len() >= 20
+                    && read_u32_ne(val, 12)? == SPA_TYPE_INT
+                {
+                    rate = read_u32_ne(val, 16)?;
+                }
+            }
+            SPA_FORMAT_AUDIO_CHANNELS => {
+                if val_type == SPA_TYPE_INT && val.len() >= 4 {
+                    channels = read_u32_ne(val, 0)?;
+                } else if val_type == SPA_TYPE_CHOICE
+                    && val.len() >= 20
+                    && read_u32_ne(val, 12)? == SPA_TYPE_INT
+                {
+                    channels = read_u32_ne(val, 16)?;
+                }
+            }
+            _ => {}
+        }
+        pos = align8(val_end);
+    }
+
+    if media_type != SPA_MEDIA_TYPE_AUDIO
+        || spa_format == SPA_AUDIO_FORMAT_UNKNOWN
+        || rate == 0
+        || channels == 0
+    {
+        return None;
+    }
+    Some(NegotiatedAudioFormat {
+        spa_format,
+        rate,
+        channels,
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn parse_negotiated_audio_format_ptr(pod: *const SpaPod) -> Option<NegotiatedAudioFormat> {
+    if pod.is_null() {
+        return None;
+    }
+    let header = unsafe { *pod };
+    let total_len = 8usize.checked_add(header.size as usize)?;
+    if total_len > 65_536 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pod.cast::<u8>(), total_len) };
+    parse_negotiated_audio_format_bytes(bytes)
+}
+
 // ============================================================================
 // Dynamic `libpipewire-0.3.so.0` Symbol Table (`#[cfg(target_os = "linux")]`)
 // ============================================================================
@@ -819,6 +946,8 @@ pub struct PipeWireLib {
     pub pw_thread_loop_get_loop: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub pw_context_new:
         unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
+    pub pw_context_connect:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void>,
     pub pw_context_connect_fd:
         unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize) -> *mut c_void,
     pub pw_context_destroy: unsafe extern "C" fn(*mut c_void),
@@ -882,6 +1011,7 @@ impl PipeWireLib {
                         c"pw_thread_loop_get_loop",
                     )?,
                     pw_context_new: super::sys_dl::load_sym(h, c"pw_context_new")?,
+                    pw_context_connect: super::sys_dl::load_sym(h, c"pw_context_connect"),
                     pw_context_connect_fd: super::sys_dl::load_sym(h, c"pw_context_connect_fd")?,
                     pw_context_destroy: super::sys_dl::load_sym(h, c"pw_context_destroy")?,
                     pw_core_disconnect: super::sys_dl::load_sym(h, c"pw_core_disconnect")?,
@@ -1120,5 +1250,19 @@ mod tests {
         assert!(parsed.candidate_modifiers.contains(&0x0100_0000_0000_0006));
         assert!(parsed.candidate_modifiers.contains(&0));
         assert!(parsed.candidate_modifiers.contains(&(u64::MAX)));
+    }
+
+    #[test]
+    fn enum_audio_format_pod_is_8_byte_aligned_and_roundtrips() {
+        let pod = build_enum_audio_format_pod(24_000, 2);
+        let bytes = pod.as_bytes();
+        assert_eq!(bytes.len() % 8, 0);
+        let parsed = parse_negotiated_audio_format_bytes(bytes).expect("roundtrip audio format");
+        assert_eq!(parsed.spa_format, SPA_AUDIO_FORMAT_S16_LE);
+        assert_eq!(parsed.rate, 24_000);
+        assert_eq!(parsed.channels, 2);
+
+        let video_pod = build_enum_video_format_pod(60);
+        assert!(parse_negotiated_audio_format_bytes(video_pod.as_bytes()).is_none());
     }
 }

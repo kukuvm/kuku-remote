@@ -1,6 +1,7 @@
 //! Modular Linux desktop capture, Wayland Portal + PipeWire + EIS input, DRM/KMS + EGL detile,
 //! and privileged Root Helper IPC stack (`docs/24`).
 
+pub mod audio_capture;
 pub mod drm_capture;
 pub mod drm_uapi;
 pub mod egl_detile;

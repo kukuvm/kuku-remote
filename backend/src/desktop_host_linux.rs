@@ -2938,6 +2938,11 @@ pub fn register_frame_notify(notify: &std::sync::Arc<tokio::sync::Notify>) {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn notify_audio_frame_waiters() {
+    notify_frame_waiters();
+}
+
+#[cfg(target_os = "linux")]
 fn notify_frame_waiters() {
     if let Some(cell) = LINUX_FRAME_NOTIFY.get()
         && let Ok(guard) = cell.read()
@@ -4199,6 +4204,7 @@ fn stop_capture_inner(defer_portal_close: bool) {
         p.clear();
     }
     LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
+    crate::linux::audio_capture::on_capture_stopped();
     cvar.notify_all();
 
     // 2. Now safely pause or close the portal session (serialized under PORTAL_OPEN_LOCK).
@@ -4314,8 +4320,16 @@ pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u
     None
 }
 
-pub fn take_captured_audio(_after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
-    None
+pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::audio_capture::take_captured_audio(after_seq)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = after_seq;
+        None
+    }
 }
 
 pub fn latest_capture_seq() -> u32 {
@@ -9228,6 +9242,7 @@ fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn shutdown_for_process_exit() {
+    crate::linux::audio_capture::shutdown_for_process_exit();
     teardown_linux_privacy_session(false);
     super::set_blackout_cursor_cloak(false);
 }
