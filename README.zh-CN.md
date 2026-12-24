@@ -5,7 +5,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-[English](./README.md) | **简体中文** | [国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
+[English](./README.md) | **简体中文** | [Русский](./README.ru.md) | [国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
 
 **KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
 
