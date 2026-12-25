@@ -1522,6 +1522,11 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn query_host_lock_state(&self, _target_id: &str) -> (bool, bool) {
         (true, false)
     }
+    /// No credential for the probe. A commit may only target a verified OS password control.
+    fn desktop_unlock(&self, _password: Option<&str>) -> bool {
+        false
+    }
+
     /// Verifies a terminal access credential while the host screen is locked (accepts either the host's
     /// OS user password via `dscl -authonly` / `LogonUserW` WITHOUT unlocking the physical screen, or
     /// the host's configured KuKu Security Code / dynamic token).
@@ -8662,6 +8667,7 @@ async fn serve_krp_ws_stream(
     let mut last_identity_epoch = backend.host_identity_epoch();
     let mut terminal_access_verified = false;
     let mut terminal_verify_attempts: u8 = 0;
+    let mut desktop_unlock = DesktopUnlock::default();
     let mut cached_term_lock_state: Option<(Instant, (bool, bool))> = None;
     let mut active_input_target: Option<String> = None;
     let mut explicit_input_target: Option<String> = None;
@@ -9501,6 +9507,7 @@ async fn serve_krp_ws_stream(
                         &ctrl_tx,
                         &mut terminal_access_verified,
                         &mut terminal_verify_attempts,
+                        &mut desktop_unlock,
                         &mut active_input_target,
                         &mut explicit_input_target,
                         &mut extra_stream_slots,
@@ -12897,8 +12904,21 @@ fn check_file_rpc_mcp_and_lock_gate(
     Ok(())
 }
 
+pub const DESKTOP_UNLOCK_SCHEMA: &str = "org.kukuvm.desktop-unlock.v1";
+
+#[derive(Default)]
+enum DesktopUnlock {
+    #[default]
+    Fresh,
+    Ready(String, Instant),
+    Spent,
+}
+
 fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
     match req {
+        KrpRpcRequest::KrpExtension { schema, .. } if schema == DESKTOP_UNLOCK_SCHEMA => {
+            Some("desktop_control")
+        }
         KrpRpcRequest::Hello { .. }
         | KrpRpcRequest::SubmitAuth { .. }
         | KrpRpcRequest::SetCursorCapture { .. }
@@ -13139,6 +13159,7 @@ async fn handle_rpc_text(
     ctrl_tx: &mpsc::UnboundedSender<ServerCtrlOutbound>,
     terminal_access_verified: &mut bool,
     terminal_verify_attempts: &mut u8,
+    desktop_unlock: &mut DesktopUnlock,
     active_input_target: &mut Option<String>,
     explicit_input_target: &mut Option<String>,
     extra_stream_slots: &mut HashMap<u16, ExtraStreamSlot>,
@@ -18148,6 +18169,61 @@ async fn handle_rpc_text(
                     }],
                 }
             }
+        }
+        KrpRpcRequest::KrpExtension {
+            schema,
+            must_understand: true,
+            target_id: Some(target_id),
+            payload,
+        } if schema == DESKTOP_UNLOCK_SCHEMA => {
+            // Consume the one-shot permit before doing any blocking work. Never authorize a
+            // terminal, queue keyboard text or echo the extension payload in an error.
+            let previous = std::mem::replace(desktop_unlock, DesktopUnlock::Spent);
+            let trusted = authenticated_ctrl_pubkey
+                .as_deref()
+                .and_then(|pk| backend.verify_trusted_controller(pk))
+                .is_some_and(|entry| entry.has_scope("desktop_control"));
+            let allowed = trusted
+                && frame_is_full_aead
+                && subscribed_target.as_deref() == Some(target_id.as_str());
+            let password = match (previous, payload.into_value()) {
+                (DesktopUnlock::Fresh, serde_json::Value::Null) if allowed => Some(None),
+                (DesktopUnlock::Ready(target, at), serde_json::Value::String(secret))
+                    if allowed
+                        && target == target_id
+                        && at.elapsed() < Duration::from_secs(4)
+                        && !secret.is_empty()
+                        && secret.len() <= 1024
+                        && !secret.chars().any(char::is_control) =>
+                {
+                    Some(Some(zeroize::Zeroizing::new(secret)))
+                }
+                _ => None,
+            };
+            let mut detail = "skipped";
+            if let Some(password) = password {
+                let probe = password.is_none();
+                let b = Arc::clone(backend);
+                let started = Instant::now();
+                let job = tokio::task::spawn_blocking(move || {
+                    started.elapsed() < Duration::from_secs(1)
+                        && b.desktop_unlock(password.as_ref().map(|s| s.as_str()))
+                });
+                let done = matches!(
+                    tokio::time::timeout(Duration::from_secs(4), job).await,
+                    Ok(Ok(true))
+                );
+                if done && probe {
+                    *desktop_unlock = DesktopUnlock::Ready(target_id, Instant::now());
+                    detail = "ready";
+                } else if done {
+                    detail = "submitted";
+                }
+            }
+            vec![KrpRpcMessage::ActionOk {
+                action: schema,
+                detail: detail.into(),
+            }]
         }
         KrpRpcRequest::KrpExtension {
             schema,
@@ -32385,6 +32461,7 @@ mod tests {
             &ctrl_tx,
             &mut term_verified,
             &mut term_attempts,
+            &mut DesktopUnlock::default(),
             &mut active_input_target,
             &mut explicit_input_target,
             &mut extra_stream_slots,
@@ -32745,6 +32822,7 @@ mod tests {
                 &ctrl_tx,
                 &mut term_verified,
                 &mut term_attempts,
+                &mut DesktopUnlock::default(),
                 &mut active_input_target,
                 &mut explicit_input_target,
                 &mut extra_stream_slots,
@@ -34700,6 +34778,7 @@ mod tests {
             &ctrl_tx,
             &mut terminal_access_verified,
             &mut terminal_verify_attempts,
+            &mut DesktopUnlock::default(),
             &mut active_input_target,
             &mut explicit_input_target,
             &mut extra_stream_slots,
@@ -34812,6 +34891,7 @@ mod tests {
             &ctrl_tx,
             &mut terminal_access_verified,
             &mut terminal_verify_attempts,
+            &mut DesktopUnlock::default(),
             &mut active_input_target,
             &mut explicit_input_target,
             &mut extra_stream_slots,
