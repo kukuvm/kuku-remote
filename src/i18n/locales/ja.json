@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "修復 / 再インストール",
     "winServiceBridgeRunning": "実行中",
     "winServiceBridgeStopped": "停止中",
-    "winServiceBridgeNotInstalled": "未インストール"
+    "winServiceBridgeNotInstalled": "未インストール",
+    "headlessCtrlResTitle": "コントローラー別ヘッドレス解像度プリセット",
+    "headlessCtrlResDesc": "既存のヘッドレス仮想ディスプレイをそのまま再利用します（追加作成しません）。接続中の端末に一致した解像度を自動適用または変更します。",
+    "headlessCtrlResActiveBadge": "プリセット: {name} · {res}",
+    "headlessCtrlResImportBtn": "最近の端末を取込",
+    "headlessCtrlResAddBtn": "ルール追加",
+    "headlessCtrlResSaveBtn": "保存",
+    "headlessCtrlResSavedToast": "ルールを保存しました",
+    "headlessCtrlResImportedToast": "取り込みました（計 {count} 件）",
+    "headlessCtrlResEmptyHint": "ルールなし。未設定や 0×0 の端末はデフォルト解像度を使用します。",
+    "headlessCtrlResNamePlaceholder": "コントローラー端末名",
+    "headlessCtrlResConfirmTitle": "仮想ディスプレイの解像度を切り替えますか？",
+    "headlessCtrlResConfirmDesc": "{name} の解像度を {from} から {to} に変更します。切替中に画面が数秒ほど停止・点滅する場合があります。",
+    "headlessCtrlResConfirmBtn": "切り替える",
+    "headlessCtrlResCancelBtn": "キャンセル",
+    "headlessCtrlResSwitchingToast": "ルールを保存し、解像度を切り替えています…"
   },
   "proHome": {
     "toolbarBack": "戻る",

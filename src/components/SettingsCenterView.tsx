@@ -100,6 +100,7 @@ import {
   type DiscoveredPeer,
   type DynamicNetworkProfile,
   type EntitlementPolicy,
+  type HeadlessControllerResolutionStatus,
   type HostTotpStatusView,
   type HostVideoAdapterInfo,
   type HostVideoEncoderBackendPref,
@@ -134,6 +135,7 @@ import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { WebLocalStateCard } from "./WebLocalStateCard";
 import { HostWolConfigCard } from "./HostWolConfigCard";
 import { RemotePowerWebhookSettings } from "./RemotePowerWebhookSettings";
+import { HeadlessControllerResolutionSection } from "./settings/HeadlessControllerResolutionSection";
 import {
   countActiveDevicePowerWebhooks,
   DEVICE_POWER_WEBHOOK_EVENT,
@@ -1743,6 +1745,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [vddMsg, setVddMsg] = useState<string | null>(null);
   const [vddPresetKey, setVddPresetKey] = useState<"1080p" | "1440p" | "2160p">("1080p");
   const [vddHiDpi, setVddHiDpi] = useState(false);
+  const [headlessCtrlStatus, setHeadlessCtrlStatus] =
+    useState<HeadlessControllerResolutionStatus | null>(null);
   const [keepAwakeStatus, setKeepAwakeStatus] = useState<KeepAwakeStatus | null>(null);
   const [keepAwakeBusy, setKeepAwakeBusy] = useState(false);
   const [keepAwakeMsg, setKeepAwakeMsg] = useState<string | null>(null);
@@ -1954,6 +1958,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       void remoteApi
         .getVirtualDisplayHostStatus()
         .then((st) => setVddStatus(st))
+        .catch(() => {});
+      void remoteApi
+        .getHeadlessControllerResolutions()
+        .then((st) => setHeadlessCtrlStatus(st))
         .catch(() => {});
     }
   }, [activeMenu, isNativeMobilePlatform, isMacDesktop, isWinDesktop, isLinuxDesktop, Boolean(agentHostStatus), refreshHostTotpStatus]);
@@ -11269,6 +11277,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {vddMsg}
                                   </div>
                                 )}
+                                <HeadlessControllerResolutionSection
+                                  t={t}
+                                  status={headlessCtrlStatus}
+                                  onStatusChange={setHeadlessCtrlStatus}
+                                  vddStatus={vddStatus}
+                                  isMacDesktop={isMacDesktop}
+                                />
                             </div>
                     </>
                   )}

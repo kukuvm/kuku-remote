@@ -5419,6 +5419,51 @@ pub async fn set_local_virtual_display_active_with_preset(
     .map_err(|e| e.to_string())?
 }
 
+pub async fn get_headless_controller_resolutions(
+    state: &RemoteAppState,
+) -> Result<crate::headless_vd_policy::HeadlessControllerResolutionStatus, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        Ok(state.agent_backend.headless_controller_resolution_status())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        Ok(crate::headless_vd_policy::HeadlessControllerResolutionStatus::default())
+    }
+}
+
+pub async fn set_headless_controller_resolutions(
+    rules: Vec<crate::headless_vd_policy::HeadlessControllerResolutionRule>,
+    state: &RemoteAppState,
+) -> Result<crate::headless_vd_policy::HeadlessControllerResolutionStatus, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        Ok(state
+            .agent_backend
+            .set_headless_controller_resolutions(rules))
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (rules, state);
+        Ok(crate::headless_vd_policy::HeadlessControllerResolutionStatus::default())
+    }
+}
+
+pub async fn import_recent_headless_controllers(
+    state: &RemoteAppState,
+) -> Result<crate::headless_vd_policy::HeadlessControllerResolutionStatus, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        Ok(state.agent_backend.import_recent_headless_controllers())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        Ok(crate::headless_vd_policy::HeadlessControllerResolutionStatus::default())
+    }
+}
+
 pub async fn request_desktop_permission(
     kind: String,
     state: &RemoteAppState,

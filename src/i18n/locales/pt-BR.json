@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "Reparar / Reinstalar",
     "winServiceBridgeRunning": "Em execução",
     "winServiceBridgeStopped": "Parado",
-    "winServiceBridgeNotInstalled": "Não instalado"
+    "winServiceBridgeNotInstalled": "Não instalado",
+    "headlessCtrlResTitle": "Resolução headless padrão por controlador",
+    "headlessCtrlResDesc": "Reutiliza a tela virtual headless existente (sem criar telas extras) e aplica a resolução do controlador conectado.",
+    "headlessCtrlResActiveBadge": "Perfil: {name} · {res}",
+    "headlessCtrlResImportBtn": "Importar recentes",
+    "headlessCtrlResAddBtn": "Adicionar regra",
+    "headlessCtrlResSaveBtn": "Salvar",
+    "headlessCtrlResSavedToast": "Regras salvas",
+    "headlessCtrlResImportedToast": "Importado ({count} regras)",
+    "headlessCtrlResEmptyHint": "Sem regras. Dispositivos não configurados ou 0×0 usam o padrão.",
+    "headlessCtrlResNamePlaceholder": "Nome do controlador",
+    "headlessCtrlResConfirmTitle": "Alterar resolução da tela virtual?",
+    "headlessCtrlResConfirmDesc": "{name} será alterado de {from} para {to}. A tela pode congelar ou piscar por alguns segundos.",
+    "headlessCtrlResConfirmBtn": "Alterar agora",
+    "headlessCtrlResCancelBtn": "Cancelar",
+    "headlessCtrlResSwitchingToast": "Regras salvas, alternando resolução…"
   },
   "proHome": {
     "toolbarBack": "Voltar",

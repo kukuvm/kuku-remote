@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "복구 / 재설치",
     "winServiceBridgeRunning": "실행 중",
     "winServiceBridgeStopped": "중지됨",
-    "winServiceBridgeNotInstalled": "미설치"
+    "winServiceBridgeNotInstalled": "미설치",
+    "headlessCtrlResTitle": "컨트롤러별 헤드리스 가상 화면 해상도",
+    "headlessCtrlResDesc": "기존 헤드리스 가상 디스플레이 단일 인스턴스를 재사용합니다(추가 생성 없음). 일치하는 컨트롤러 연결 시 해상도를 자동 적용합니다.",
+    "headlessCtrlResActiveBadge": "프리셋: {name} · {res}",
+    "headlessCtrlResImportBtn": "최근 기기 가져오기",
+    "headlessCtrlResAddBtn": "규칙 추가",
+    "headlessCtrlResSaveBtn": "저장",
+    "headlessCtrlResSavedToast": "규칙이 저장되었습니다",
+    "headlessCtrlResImportedToast": "가져오기 완료 (총 {count}개)",
+    "headlessCtrlResEmptyHint": "규칙 없음. 미설정 또는 0×0 기기는 기본 해상도를 사용합니다.",
+    "headlessCtrlResNamePlaceholder": "컨트롤러 기기 이름",
+    "headlessCtrlResConfirmTitle": "가상 디스플레이 해상도를 전환하시겠습니까?",
+    "headlessCtrlResConfirmDesc": "{name}의 해상도를 {from}에서 {to}(으)로 변경합니다. 전환 중 화면이 몇 초간 멈추거나 깜빡일 수 있습니다.",
+    "headlessCtrlResConfirmBtn": "전환",
+    "headlessCtrlResCancelBtn": "취소",
+    "headlessCtrlResSwitchingToast": "규칙이 저장되었으며 해상도를 전환 중입니다…"
   },
   "proHome": {
     "toolbarBack": "뒤로",

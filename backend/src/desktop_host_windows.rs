@@ -6011,11 +6011,13 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
     }
     WIN_AUTO_VIRTUAL_DISPLAY_LAST_ATTEMPT_MS.store(now_ms, Ordering::Release);
 
-    let (w, h, hz, prev_primary_dev) = WIN_LAST_LIVE_PHYSICAL_MONITOR
+    let (fallback_w, fallback_h, hz, prev_primary_dev) = WIN_LAST_LIVE_PHYSICAL_MONITOR
         .get()
         .and_then(|lk| lk.lock().ok())
         .map(|g| (g.0, g.1, g.2, g.3.clone()))
         .unwrap_or((1920, 1080, 60, None));
+    let (w, h, hi_dpi) = super::preferred_headless_virtual_display_preset()
+        .unwrap_or((fallback_w, fallback_h, false));
 
     // Allow unattended zero-prompt offline driver provisioning whenever we already hold
     // administrator rights OR `KuKuRemoteService` SYSTEM worker is reachable, so a headless PC
@@ -6027,7 +6029,7 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
         w,
         h,
         hz,
-        false,
+        hi_dpi,
         Some("KuKu-VirtualDisplay"),
         None,
         can_silent_install,
@@ -6112,6 +6114,56 @@ pub fn ensure_headless_virtual_display_if_needed() -> bool {
         "startup_headless_no_monitor"
     };
     ensure_auto_virtual_display_for_screen_off(reason)
+}
+
+/// Resizes the active Windows auto headless virtual display singleton in-place without spawning
+/// additional virtual monitors.
+pub fn apply_headless_virtual_display_preset_if_active(
+    width: u32,
+    height: u32,
+    hi_dpi: bool,
+) -> Result<super::HeadlessPresetApplyOutcome, String> {
+    if cfg!(test) || !WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    }
+    let op_lock = WIN_AUTO_VD_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(_guard) = op_lock.lock() else {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    };
+    if !WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    }
+    let virt_dev_opt = WIN_AUTO_VIRTUAL_DISPLAY_STATE
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .and_then(|g| g.0.clone());
+    let mons = enumerate_sorted_monitors_win32();
+    let target_mon = virt_dev_opt
+        .as_deref()
+        .and_then(|dev| {
+            mons.iter().find(|m| {
+                m.is_virtual
+                    && resolve_win_monitor_device(m).is_some_and(|(_, k)| k == dev)
+            })
+        })
+        .or_else(|| mons.iter().find(|m| m.is_virtual));
+    let Some(mon) = target_mon else {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    };
+    let (cur_w, cur_h) = mon.effective_pixel_resolution();
+    let cur_hi = resolve_win_monitor_device(mon)
+        .and_then(|(_, key)| query_windows_monitor_dpi_scale(&key))
+        .map(|d| d.cur_percent > 100)
+        .or_else(|| {
+            query_windows_monitor_effective_dpi_hi(mon.native_id as usize as *mut c_void)
+        })
+        .unwrap_or(false);
+    if cur_w.abs_diff(width) <= 2 && cur_h.abs_diff(height) <= 2 && cur_hi == hi_dpi {
+        return Ok(super::HeadlessPresetApplyOutcome::Unchanged);
+    }
+    let _ = set_monitor_display_resolution(mon, width, height, Some(hi_dpi), false, None)?;
+    reset_win_capture_caches();
+    Ok(super::HeadlessPresetApplyOutcome::Applied)
 }
 
 pub fn on_headless_virtual_display_pref_changed(enabled: bool) {

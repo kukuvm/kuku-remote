@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "修復 / 重裝",
     "winServiceBridgeRunning": "執行中",
     "winServiceBridgeStopped": "已停止",
-    "winServiceBridgeNotInstalled": "未安裝"
+    "winServiceBridgeNotInstalled": "未安裝",
+    "headlessCtrlResTitle": "依控制端預設無頭虛擬螢幕解析度",
+    "headlessCtrlResDesc": "嚴格複用現有的無頭/熄屏預設虛擬螢幕單例（不會多建螢幕）。連入裝置命中規則時直接套用或原地調整（後連者優先）。",
+    "headlessCtrlResActiveBadge": "目前預設：{name} · {res}",
+    "headlessCtrlResImportBtn": "匯入最近控制端",
+    "headlessCtrlResAddBtn": "新增規則",
+    "headlessCtrlResSaveBtn": "儲存規則",
+    "headlessCtrlResSavedToast": "已儲存無頭虛擬螢幕規則",
+    "headlessCtrlResImportedToast": "已匯入最近控制端（共 {count} 條）",
+    "headlessCtrlResEmptyHint": "尚無規則；未設定或 0×0 的裝置沿用預設解析度。",
+    "headlessCtrlResNamePlaceholder": "控制端裝置名稱",
+    "headlessCtrlResConfirmTitle": "確認切換虛擬螢幕解析度？",
+    "headlessCtrlResConfirmDesc": "即將把 {name} 的目前虛擬螢幕從 {from} 切換至 {to}，期間畫面可能短暫卡頓或閃黑幾秒，是否繼續？",
+    "headlessCtrlResConfirmBtn": "確認切換",
+    "headlessCtrlResCancelBtn": "取消",
+    "headlessCtrlResSwitchingToast": "規則已儲存，正在切換虛擬螢幕解析度…"
   },
   "proHome": {
     "toolbarBack": "後退",

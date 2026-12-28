@@ -241,6 +241,19 @@ pub struct PersistedHostSecuritySettings {
     /// Preferred Windows host video encoder backend & stable GPU adapter fingerprint (`docs/37` §4.2).
     #[serde(default)]
     pub video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference,
+    /// Per-controller default resolution presets for the auto-enabled headless virtual display.
+    #[serde(default)]
+    pub headless_controller_resolutions:
+        Vec<crate::headless_vd_policy::HeadlessControllerResolutionRule>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HeadlessPresetRuntimeState {
+    active_rule_name: Option<String>,
+    active_width: u32,
+    active_height: u32,
+    active_hi_dpi: bool,
+    last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -373,6 +386,7 @@ impl Default for PersistedHostSecuritySettings {
             require_totp_for_same_account: false,
             allow_host_hybrid_gfx: true,
             video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference::default(),
+            headless_controller_resolutions: Vec::new(),
         }
     }
 }
@@ -665,6 +679,10 @@ pub struct LocalAgentHostBackend {
     #[allow(clippy::type_complexity)]
     active_outbound_client_checker: RwLock<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     session_virtual_displays: RwLock<HashMap<String, Vec<String>>>,
+    headless_controller_resolutions:
+        RwLock<Vec<crate::headless_vd_policy::HeadlessControllerResolutionRule>>,
+    headless_preset_state: RwLock<HeadlessPresetRuntimeState>,
+    headless_preset_apply_gen: AtomicU64,
     session_lock_on_disconnect: Mutex<HashSet<String>>,
     #[cfg(test)]
     test_disconnect_lock_count: AtomicU64,
@@ -1084,6 +1102,13 @@ impl LocalAgentHostBackend {
             close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
             silent_autostart: AtomicBool::new(saved_sec.silent_autostart),
             headless_virtual_display: AtomicBool::new(saved_sec.headless_virtual_display),
+            headless_controller_resolutions: RwLock::new(
+                crate::headless_vd_policy::sanitize_rules(
+                    saved_sec.headless_controller_resolutions.clone(),
+                ),
+            ),
+            headless_preset_state: RwLock::new(HeadlessPresetRuntimeState::default()),
+            headless_preset_apply_gen: AtomicU64::new(0),
             linux_prefer_drm_capture: AtomicBool::new(saved_sec.linux_prefer_drm_capture),
             linux_close_portal_on_idle: AtomicBool::new(saved_sec.linux_close_portal_on_idle),
             allow_remote_terminal: AtomicBool::new(saved_sec.allow_remote_terminal),
@@ -1786,6 +1811,11 @@ impl LocalAgentHostBackend {
             allow_mic_uplink: self.is_mic_uplink_allowed(),
             allow_host_hybrid_gfx: self.allow_host_hybrid_gfx(),
             video_encoder_preference: self.video_encoder_preference(),
+            headless_controller_resolutions: self
+                .headless_controller_resolutions
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
             host_totp_mode: self.current_host_totp_mode(),
             require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
             require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
@@ -1949,6 +1979,11 @@ impl LocalAgentHostBackend {
             crate::desktop_host::set_headless_virtual_display_enabled(
                 saved_sec.headless_virtual_display,
             );
+            if let Ok(mut g) = self.headless_controller_resolutions.write() {
+                *g = crate::headless_vd_policy::sanitize_rules(
+                    saved_sec.headless_controller_resolutions.clone(),
+                );
+            }
             self.linux_prefer_drm_capture
                 .store(saved_sec.linux_prefer_drm_capture, Ordering::SeqCst);
             crate::desktop_host::set_linux_prefer_drm_capture(saved_sec.linux_prefer_drm_capture);
@@ -2666,6 +2701,9 @@ impl LocalAgentHostBackend {
             *g = Some(reason.to_owned());
         }
         self.kick_notify.notify_waiters();
+        if self.is_desktop_host() {
+            self.reconcile_headless_controller_preset();
+        }
 
         if became_empty {
             self.blackout_enabled.store(false, Ordering::SeqCst);
@@ -2725,6 +2763,206 @@ impl LocalAgentHostBackend {
         self.persist_security_settings();
         self.invalidate_desktop_caps_cache();
         self.notify_guard_ui_changed();
+    }
+
+    pub fn headless_controller_resolution_status(
+        &self,
+    ) -> crate::headless_vd_policy::HeadlessControllerResolutionStatus {
+        let rules = self
+            .headless_controller_resolutions
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let rt = self
+            .headless_preset_state
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let discovered_controllers = self.collect_discovered_headless_controllers();
+        crate::headless_vd_policy::HeadlessControllerResolutionStatus {
+            supported: self.is_desktop_host()
+                && matches!(self.os_platform.as_str(), "macos" | "windows"),
+            rules,
+            active_rule_name: rt.active_rule_name,
+            active_width: rt.active_width,
+            active_height: rt.active_height,
+            active_hi_dpi: rt.active_hi_dpi,
+            last_error: rt.last_error,
+            discovered_controllers,
+        }
+    }
+
+    pub fn set_headless_controller_resolutions(
+        &self,
+        rules: Vec<crate::headless_vd_policy::HeadlessControllerResolutionRule>,
+    ) -> crate::headless_vd_policy::HeadlessControllerResolutionStatus {
+        let sanitized = crate::headless_vd_policy::sanitize_rules(rules);
+        if let Ok(mut g) = self.headless_controller_resolutions.write() {
+            *g = sanitized;
+        }
+        self.persist_security_settings();
+        self.reconcile_headless_controller_preset();
+        self.notify_guard_ui_changed();
+        self.headless_controller_resolution_status()
+    }
+
+    pub fn import_recent_headless_controllers(
+        &self,
+    ) -> crate::headless_vd_policy::HeadlessControllerResolutionStatus {
+        let discovered = self.collect_discovered_headless_controllers();
+        let existing = self
+            .headless_controller_resolutions
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (merged, added) =
+            crate::headless_vd_policy::merge_discovered_controllers(&existing, &discovered);
+        if added > 0 {
+            if let Ok(mut g) = self.headless_controller_resolutions.write() {
+                *g = merged;
+            }
+            self.persist_security_settings();
+            self.notify_guard_ui_changed();
+        }
+        self.headless_controller_resolution_status()
+    }
+
+    fn collect_discovered_headless_controllers(
+        &self,
+    ) -> Vec<crate::headless_vd_policy::DiscoveredHeadlessController> {
+        let mut out: Vec<crate::headless_vd_policy::DiscoveredHeadlessController> = Vec::new();
+        let push_unique = |list: &mut Vec<crate::headless_vd_policy::DiscoveredHeadlessController>,
+                           raw_name: &str,
+                           platform: &str| {
+            let name = crate::headless_vd_policy::normalize_controller_name(raw_name);
+            if name.is_empty() {
+                return;
+            }
+            if list
+                .iter()
+                .any(|e| crate::headless_vd_policy::controller_names_match(&e.name, &name))
+            {
+                return;
+            }
+            list.push(crate::headless_vd_policy::DiscoveredHeadlessController {
+                name,
+                platform: platform.trim().to_owned(),
+            });
+        };
+        if let Ok(list) = self.active_controllers.read() {
+            for s in list.iter().rev() {
+                push_unique(&mut out, &s.client_name, &s.client_platform);
+            }
+        }
+        for rec in kuku_remote::read_recent_security_audit_records(&self.host_data_dir, 300) {
+            if rec.event != "session_connected" {
+                continue;
+            }
+            if let Some(detail) = rec.detail.as_deref()
+                && let Some(info) =
+                    crate::headless_vd_policy::parse_controller_from_audit_detail(detail)
+            {
+                push_unique(&mut out, &info.name, &info.platform);
+            }
+        }
+        out
+    }
+
+    fn reconcile_headless_controller_preset(&self) {
+        if !self.is_desktop_host() {
+            return;
+        }
+        let apply_gen = self.headless_preset_apply_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let rules = self
+            .headless_controller_resolutions
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let matched = self.active_controllers.read().ok().and_then(|list| {
+            crate::headless_vd_policy::resolve_preset_from_sessions(
+                list.iter()
+                    .map(|s| (s.session_id.as_str(), s.client_name.as_str())),
+                &rules,
+            )
+        });
+        let preset_opt = matched.as_ref().map(|m| (m.width, m.height, m.hi_dpi));
+        desktop_host::set_preferred_headless_virtual_display_preset(preset_opt);
+
+        if let Ok(mut rt) = self.headless_preset_state.write() {
+            match &matched {
+                Some(m) => {
+                    rt.active_rule_name = Some(m.rule_name.clone());
+                    rt.active_width = m.width;
+                    rt.active_height = m.height;
+                    rt.active_hi_dpi = m.hi_dpi;
+                    rt.last_error = None;
+                }
+                None => {
+                    rt.active_rule_name = None;
+                    rt.active_width = 0;
+                    rt.active_height = 0;
+                    rt.active_hi_dpi = false;
+                    rt.last_error = None;
+                }
+            }
+        }
+        if cfg!(test) || preset_opt.is_none() {
+            return;
+        }
+        let Some(self_arc) = self
+            .self_weak
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(std::sync::Weak::upgrade))
+        else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("kuku-headless-preset-apply".into())
+            .spawn(move || {
+                // Retry briefly when reconnecting so the preset still applies if the headless
+                // virtual display comes online slightly after `on_controller_connected` fires.
+                for delay_ms in [0u64, 300, 800, 1600] {
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    if self_arc.headless_preset_apply_gen.load(Ordering::Acquire) != apply_gen {
+                        return;
+                    }
+                    match desktop_host::apply_headless_virtual_display_preset_if_active(preset_opt) {
+                        Ok(desktop_host::HeadlessPresetApplyOutcome::Applied) => {
+                            // `set_monitor_display_resolution` already invokes
+                            // `kuku_macos_capture_notify_display_resized(did)` to update SCStream
+                            // dimensions in-place without tearing down VideoToolbox mid-connect.
+                            self_arc.clear_cached_desktop_frame();
+                            self_arc.invalidate_desktop_caps_cache();
+                            desktop_host::wake_capture(
+                                self_arc.target_capture_fps.load(Ordering::Relaxed),
+                            );
+                            self_arc.notify_guard_ui_changed();
+                            return;
+                        }
+                        Ok(desktop_host::HeadlessPresetApplyOutcome::Unchanged) => {
+                            // Virtual display already matches the requested resolution/HiDPI;
+                            // skip capture restart so saving rules causes zero stutter.
+                            return;
+                        }
+                        Ok(desktop_host::HeadlessPresetApplyOutcome::Inactive) => continue,
+                        Err(e) => {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.virtual_display",
+                                &format!("headless preset apply failed: {e}"),
+                            );
+                            if let Ok(mut rt) = self_arc.headless_preset_state.write() {
+                                rt.last_error = Some(e);
+                            }
+                            self_arc.notify_guard_ui_changed();
+                            return;
+                        }
+                    }
+                }
+            });
     }
 
     pub fn set_linux_prefer_drm_capture(&self, enabled: bool) {
@@ -3778,6 +4016,9 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        if self.is_desktop_host() {
+            self.reconcile_headless_controller_preset();
+        }
         self.safety_notice_session_max_rank
             .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
@@ -3846,6 +4087,9 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        if self.is_desktop_host() {
+            self.reconcile_headless_controller_preset();
+        }
         self.safety_notice_session_max_rank
             .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
@@ -3910,6 +4154,9 @@ impl LocalAgentHostBackend {
         self.pty_mgr.close_all_terminals(true);
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
+        }
+        if self.is_desktop_host() {
+            self.reconcile_headless_controller_preset();
         }
         self.safety_notice_session_max_rank
             .store(0, Ordering::Release);
@@ -6097,6 +6344,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let mon = self
             .resolve_desktop_monitor(target_id)
             .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.virtual_display",
+            &format!(
+                "set_display_resolution requested (target={target_id}, did={}, is_virtual={}, req={width}x{height}, hi_dpi={hi_dpi:?}, permanent={permanent}, scale={scale_percent:?})",
+                mon.native_id, mon.is_virtual
+            ),
+        );
         let is_pure_hidpi_toggle = scale_percent.is_none()
             && (width == 0 || height == 0 || (width == mon.width && height == mon.height));
         let applied = desktop_host::set_monitor_display_resolution(
@@ -6157,6 +6412,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if !self.is_desktop_host() {
             return Err("VIRTUAL_DISPLAY_DESKTOP_ONLY: virtual extended displays require a desktop host".into());
         }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.virtual_display",
+            &format!(
+                "create_virtual_display requested ({width}x{height}@{refresh_rate}, hi_dpi={hi_dpi}, name={name:?}, scale={scale_percent:?})"
+            ),
+        );
         let is_landscape = width >= height;
         let (mut long_e, mut short_e) = if is_landscape {
             (width, height)
@@ -6328,6 +6590,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             list.retain(|s| s.session_id != session_id);
             list.push(entry.clone());
         }
+        if self.is_desktop_host() {
+            self.reconcile_headless_controller_preset();
+        }
         self.sync_desktop_power_keepawake();
         kuku_remote::append_security_audit_record(
             &self.host_data_dir,
@@ -6415,6 +6680,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             false
         };
         self.sync_desktop_power_keepawake();
+        if self.is_desktop_host() {
+            self.reconcile_headless_controller_preset();
+        }
         let owned_vds: Vec<String> = if let Ok(mut vd_map) = self.session_virtual_displays.write() {
             let removed = vd_map.remove(session_id).unwrap_or_default();
             if became_empty {
@@ -9473,6 +9741,9 @@ impl LocalAgentHostBackend {
         }
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
+        }
+        if self.is_desktop_host() {
+            self.reconcile_headless_controller_preset();
         }
         self.safety_notice_session_max_rank
             .store(0, Ordering::Release);
@@ -15578,5 +15849,93 @@ mod tests {
         let wol_mismatch = HostWolConfigState::from_persisted(&custom);
         assert!(!wol_mismatch.enabled);
         assert_eq!(wol_mismatch.registration_tuple(), (false, Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn headless_controller_resolution_persists_imports_and_tracks_stack() {
+        let dir = temp_staging_dir("headless-ctrl-res");
+        let staging = dir.join("staging");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&staging).unwrap();
+
+        let backend = LocalAgentHostBackend::new(
+            "host-hdl-1".into(),
+            "Host Mac".into(),
+            "macos".into(),
+            staging.clone(),
+            None,
+        );
+        let rules = vec![
+            crate::headless_vd_policy::HeadlessControllerResolutionRule {
+                name: "iPad Air".into(),
+                width: 2360,
+                height: 1640,
+                hi_dpi: true,
+                enabled: true,
+            },
+            crate::headless_vd_policy::HeadlessControllerResolutionRule {
+                name: "mbp14".into(),
+                width: 3130,
+                height: 1964,
+                hi_dpi: true,
+                enabled: true,
+            },
+        ];
+        let saved = backend.set_headless_controller_resolutions(rules);
+        assert_eq!(saved.rules.len(), 2);
+
+        kuku_remote::append_security_audit_record(
+            &backend.host_data_dir,
+            "session_connected",
+            "sess-old-1",
+            Some("client=Pixel 9 (Android) platform=android peer=192.168.1.9:5000 relay=false"),
+        );
+        kuku_remote::append_security_audit_record(
+            &backend.host_data_dir,
+            "session_connected",
+            "sess-old-2",
+            Some("client=iPad Air (iPadOS) platform=ios peer=192.168.1.10:5001 relay=false"),
+        );
+        let imported = backend.import_recent_headless_controllers();
+        assert_eq!(imported.rules.len(), 3);
+        assert_eq!(imported.rules[0].width, 2360);
+        assert_eq!(imported.rules[2].name, "Pixel 9");
+        assert_eq!(imported.rules[2].width, 0);
+
+        let reloaded = LocalAgentHostBackend::new(
+            "host-hdl-1".into(),
+            "Host Mac".into(),
+            "macos".into(),
+            staging,
+            None,
+        );
+        let st = reloaded.headless_controller_resolution_status();
+        assert_eq!(st.rules.len(), 3);
+        assert_eq!(st.rules[1].name, "mbp14");
+
+        if reloaded.is_desktop_host() {
+            reloaded.on_controller_connected("s1", "iPad Air (iPadOS)", "ios", "127.0.0.1:5001", false);
+            assert_eq!(
+                desktop_host::preferred_headless_virtual_display_preset(),
+                Some((2360, 1640, true))
+            );
+            reloaded.on_controller_connected("s2", "mbp14 (macOS)", "macos", "127.0.0.1:5002", false);
+            assert_eq!(
+                desktop_host::preferred_headless_virtual_display_preset(),
+                Some((3130, 1964, true))
+            );
+            reloaded.on_controller_disconnected("s2");
+            assert_eq!(
+                desktop_host::preferred_headless_virtual_display_preset(),
+                Some((2360, 1640, true))
+            );
+            reloaded.on_controller_disconnected("s1");
+            assert_eq!(
+                desktop_host::preferred_headless_virtual_display_preset(),
+                None
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

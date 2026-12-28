@@ -12006,6 +12006,31 @@ pub async fn set_local_virtual_display_active(
 }
 
 #[tauri::command]
+pub async fn get_headless_controller_resolutions(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::headless_vd_policy::HeadlessControllerResolutionStatus, String> {
+    Box::pin(kuku_remote_backend::ops::get_headless_controller_resolutions(&state)).await
+}
+
+#[tauri::command]
+pub async fn set_headless_controller_resolutions(
+    rules: Vec<kuku_remote_backend::headless_vd_policy::HeadlessControllerResolutionRule>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::headless_vd_policy::HeadlessControllerResolutionStatus, String> {
+    Box::pin(kuku_remote_backend::ops::set_headless_controller_resolutions(
+        rules, &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn import_recent_headless_controllers(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::headless_vd_policy::HeadlessControllerResolutionStatus, String> {
+    Box::pin(kuku_remote_backend::ops::import_recent_headless_controllers(&state)).await
+}
+
+#[tauri::command]
 pub async fn request_desktop_permission(
     kind: String,
     state: State<'_, RemoteAppState>,

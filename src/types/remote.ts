@@ -2186,3 +2186,27 @@ export interface HostVideoAdapterInfo {
   mft_codecs: string[];
   active_now: boolean;
 }
+
+export interface HeadlessControllerResolutionRule {
+  name: string;
+  width: number;
+  height: number;
+  hi_dpi: boolean;
+  enabled: boolean;
+}
+
+export interface DiscoveredHeadlessController {
+  name: string;
+  platform: string;
+}
+
+export interface HeadlessControllerResolutionStatus {
+  supported: boolean;
+  rules: HeadlessControllerResolutionRule[];
+  active_rule_name: string | null;
+  active_width: number;
+  active_height: number;
+  active_hi_dpi: boolean;
+  last_error: string | null;
+  discovered_controllers: DiscoveredHeadlessController[];
+}

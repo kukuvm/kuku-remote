@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "Восстановить / Переустановить",
     "winServiceBridgeRunning": "Запущена",
     "winServiceBridgeStopped": "Остановлена",
-    "winServiceBridgeNotInstalled": "Не установлена"
+    "winServiceBridgeNotInstalled": "Не установлена",
+    "headlessCtrlResTitle": "Разрешение headless-экрана по имени контроллера",
+    "headlessCtrlResDesc": "Переиспользует существующий виртуальный headless-экран (не создаёт лишних) и применяет разрешение подключённого контроллера.",
+    "headlessCtrlResActiveBadge": "Профиль: {name} · {res}",
+    "headlessCtrlResImportBtn": "Импортировать",
+    "headlessCtrlResAddBtn": "Добавить",
+    "headlessCtrlResSaveBtn": "Сохранить",
+    "headlessCtrlResSavedToast": "Правила сохранены",
+    "headlessCtrlResImportedToast": "Импортировано ({count} правил)",
+    "headlessCtrlResEmptyHint": "Правил нет. Ненастроенные или 0×0 устройства используют значение по умолчанию.",
+    "headlessCtrlResNamePlaceholder": "Имя устройства контроллера",
+    "headlessCtrlResConfirmTitle": "Переключить разрешение виртуального экрана?",
+    "headlessCtrlResConfirmDesc": "{name} будет изменён с {from} на {to}. Во время переключения экран может зависнуть или мигнуть на несколько секунд.",
+    "headlessCtrlResConfirmBtn": "Переключить",
+    "headlessCtrlResCancelBtn": "Отмена",
+    "headlessCtrlResSwitchingToast": "Правила сохранены, переключение разрешения…"
   },
   "proHome": {
     "toolbarBack": "Назад",

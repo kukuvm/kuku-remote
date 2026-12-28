@@ -2300,7 +2300,22 @@
     "winServiceBridgeRepairBtn": "Repair / Reinstall",
     "winServiceBridgeRunning": "Running",
     "winServiceBridgeStopped": "Stopped",
-    "winServiceBridgeNotInstalled": "Not Installed"
+    "winServiceBridgeNotInstalled": "Not Installed",
+    "headlessCtrlResTitle": "Default headless resolution by controller",
+    "headlessCtrlResDesc": "Reuses the existing headless virtual display singleton (never creates extra displays). Applies the matched controller's resolution on creation or resizes it in-place when active (last connected wins).",
+    "headlessCtrlResActiveBadge": "Preset: {name} · {res}",
+    "headlessCtrlResImportBtn": "Import Recent",
+    "headlessCtrlResAddBtn": "Add Rule",
+    "headlessCtrlResSaveBtn": "Save Rules",
+    "headlessCtrlResSavedToast": "Headless controller resolution rules saved",
+    "headlessCtrlResImportedToast": "Imported recent controllers ({count} rules)",
+    "headlessCtrlResEmptyHint": "No rules yet. Unconfigured or 0×0 controllers keep the default resolution.",
+    "headlessCtrlResNamePlaceholder": "Controller device name",
+    "headlessCtrlResConfirmTitle": "Switch virtual display resolution?",
+    "headlessCtrlResConfirmDesc": "Changing {name} from {from} to {to} will reconfigure the active virtual display and may briefly freeze or flash the remote screen for a few seconds.",
+    "headlessCtrlResConfirmBtn": "Switch Now",
+    "headlessCtrlResCancelBtn": "Cancel",
+    "headlessCtrlResSwitchingToast": "Rules saved. Switching virtual display resolution..."
   },
   "proHome": {
     "toolbarBack": "Back",

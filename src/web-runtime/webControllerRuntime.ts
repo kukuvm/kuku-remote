@@ -4536,6 +4536,20 @@ export async function webInvoke<T>(
         detail: "",
       } as unknown as T;
 
+    case "get_headless_controller_resolutions":
+    case "set_headless_controller_resolutions":
+    case "import_recent_headless_controllers":
+      return {
+        supported: false,
+        rules: [],
+        active_rule_name: null,
+        active_width: 0,
+        active_height: 0,
+        active_hi_dpi: false,
+        last_error: null,
+        discovered_controllers: [],
+      } as unknown as T;
+
     case "force_official_update_check":
     case "check_app_update":
       return {

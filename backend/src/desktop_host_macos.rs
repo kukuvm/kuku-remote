@@ -465,6 +465,31 @@ unsafe extern "C" {
 
 static MAC_AUTO_HEADLESS_DISPLAY_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
+static MAC_AUTO_HEADLESS_CREATED_AT: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::time::Instant>>,
+> = std::sync::OnceLock::new();
+static MAC_MANUAL_VD_CREATED_AT: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+fn mark_mac_monotonic_timestamp(
+    slot: &std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>>,
+) {
+    let lock = slot.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(std::time::Instant::now());
+    }
+}
+
+fn within_mac_grace_period(
+    slot: &std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>>,
+    grace: std::time::Duration,
+) -> bool {
+    slot.get()
+        .and_then(|l| l.lock().ok())
+        .and_then(|g| *g)
+        .is_some_and(|t| t.elapsed() < grace)
+}
 static MAC_AUTO_HEADLESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 static MAC_HAS_REMOTE_CONTROLLER: std::sync::atomic::AtomicBool =
@@ -476,6 +501,7 @@ static MAC_RECLAIM_DEBOUNCE_PENDING: std::sync::atomic::AtomicBool =
 
 const K_MAC_VENDOR_UNKNOWN: u32 = 0x756e_6b6e; // 'unkn'
 const K_MAC_VENDOR_APPLE: u32 = 0x0610;
+const K_MAC_VENDOR_KUKU_VIRTUAL: u32 = 0x4b55; // 'KU'
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MacDisplayHealthProbe {
@@ -509,7 +535,9 @@ fn is_macos_synthetic_headless_fallback(p: MacDisplayHealthProbe) -> bool {
 }
 
 fn is_macos_real_physical_display(p: MacDisplayHealthProbe) -> bool {
-    !p.is_kuku_virtual && !is_macos_synthetic_headless_fallback(p)
+    !p.is_kuku_virtual
+        && p.vendor_id != K_MAC_VENDOR_KUKU_VIRTUAL
+        && !is_macos_synthetic_headless_fallback(p)
 }
 
 fn should_reclaim_macos_auto_headless_display(
@@ -738,6 +766,16 @@ fn reclaim_auto_headless_virtual_display_if_physical_online(reason: &str) -> boo
     if cfg!(test) || MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return false;
     }
+    // Brief grace period after creating `KuKu Headless Display` or a manual virtual display:
+    // WindowServer emits display reconfiguration notifications during virtual-display bring-up
+    // (or `kuku_macos_wake_display()`) that briefly look like a physical screen returning.
+    if within_mac_grace_period(
+        &MAC_AUTO_HEADLESS_CREATED_AT,
+        std::time::Duration::from_secs(3),
+    ) || within_mac_grace_period(&MAC_MANUAL_VD_CREATED_AT, std::time::Duration::from_secs(5))
+    {
+        return false;
+    }
     let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let Ok(guard) = lock.try_lock() else {
         return false;
@@ -767,6 +805,25 @@ fn reclaim_auto_headless_virtual_display_if_physical_online(reason: &str) -> boo
     if !should_reclaim_macos_auto_headless_display(&probes, auto_did) {
         return false;
     }
+    let trigger_desc = probes
+        .iter()
+        .filter(|&&p| is_macos_real_physical_display(p) && !p.is_asleep)
+        .map(|p| {
+            format!(
+                "did={} vendor=0x{:x} mm={}x{} res={}x{} hidpi={} uniq={} builtin={}",
+                p.display_id,
+                p.vendor_id,
+                p.screen_mm_w,
+                p.screen_mm_h,
+                p.cur_width,
+                p.cur_height,
+                p.cur_is_hidpi,
+                p.usable_unique_res_count,
+                p.is_builtin
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     MAC_AUTO_HEADLESS_DISPLAY_ID.store(0, std::sync::atomic::Ordering::Release);
     if let Some(vbase_lock) = MAC_VIRTUAL_BASE_SIZES.get()
         && let Ok(mut g) = vbase_lock.lock()
@@ -781,7 +838,7 @@ fn reclaim_auto_headless_virtual_display_if_physical_online(reason: &str) -> boo
         kuku_proto::DiagLevel::Info,
         "video.virtual_display",
         &format!(
-            "macOS auto virtual display reclaimed after physical display returned (CGDirectDisplayID={auto_did}, reason={reason})"
+            "macOS auto virtual display reclaimed after physical display returned (CGDirectDisplayID={auto_did}, reason={reason}, triggers=[{trigger_desc}])"
         ),
     );
     true
@@ -913,31 +970,141 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     if auto_did_recheck != 0 && unsafe { kuku_macos_is_virtual_display(auto_did_recheck) != 0 } {
         return false;
     }
+    // Check `CGGetOnlineDisplayList` as well so we never spawn a second virtual display while a
+    // first `CGVirtualDisplay` is still online / initializing / tearing down in WindowServer.
+    let mut online_check_ids = [0u32; 16];
+    let mut online_check_count = 0u32;
+    if unsafe {
+        CGGetOnlineDisplayList(
+            online_check_ids.len() as u32,
+            online_check_ids.as_mut_ptr(),
+            &mut online_check_count,
+        )
+    } == 0
+        && let Some(&existing_vdid) = online_check_ids
+            .iter()
+            .take(online_check_count as usize)
+            .find(|&&d| unsafe { kuku_macos_is_virtual_display(d) != 0 })
+    {
+        MAC_AUTO_HEADLESS_DISPLAY_ID.store(existing_vdid, std::sync::atomic::Ordering::Release);
+        return false;
+    }
     if !check_needs_spawn() {
         return false;
     }
+    let (req_w, req_h, req_hi_dpi) = super::preferred_headless_virtual_display_preset()
+        .unwrap_or((1920, 1080, false));
+    let (base_w, base_h, init_w, init_h, eff_hi_dpi) =
+        compute_virtual_display_initial_dims(req_w, req_h, req_hi_dpi, None);
     let cname = std::ffi::CString::new("KuKu Headless Display").ok();
     let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
     let mut out_did = 0u32;
-    let rc = unsafe { kuku_macos_create_virtual_display(1920, 1080, 60, 0, name_ptr, &mut out_did) };
+    let rc = unsafe {
+        kuku_macos_create_virtual_display(
+            init_w,
+            init_h,
+            60,
+            if eff_hi_dpi { 1 } else { 0 },
+            name_ptr,
+            &mut out_did,
+        )
+    };
     if rc == 0 && out_did != 0 {
+        mark_mac_monotonic_timestamp(&MAC_AUTO_HEADLESS_CREATED_AT);
         MAC_AUTO_HEADLESS_DISPLAY_ID.store(out_did, std::sync::atomic::Ordering::Release);
         let vbase_lock = MAC_VIRTUAL_BASE_SIZES
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         if let Ok(mut g) = vbase_lock.lock() {
-            g.insert(out_did, (1920, 1080));
+            g.insert(out_did, (base_w, base_h));
+        }
+        invalidate_monitor_topology_cache();
+        if eff_hi_dpi
+            && let Some(created_mon) = list_monitors()
+                .into_iter()
+                .find(|m| m.native_id == u64::from(out_did))
+        {
+            let _ = set_monitor_display_resolution(
+                &created_mon,
+                init_w,
+                init_h,
+                Some(true),
+                false,
+                None,
+            );
+            invalidate_monitor_topology_cache();
         }
         drop(guard);
-        invalidate_monitor_topology_cache();
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
             "video.virtual_display",
-            &format!("macOS headless auto virtual display created (CGDirectDisplayID={out_did})"),
+            &format!(
+                "macOS headless auto virtual display created (CGDirectDisplayID={out_did}, req={base_w}x{base_h}, init={init_w}x{init_h}, hi_dpi={eff_hi_dpi})"
+            ),
         );
         true
     } else {
         false
     }
+}
+
+/// Resizes the active `KuKu Headless Display` singleton (or sole active virtual display) in-place
+/// without creating extra displays. Returns `Unchanged` when the current mode already matches
+/// within 2px even-pixel rounding tolerance so callers skip expensive capture restarts.
+pub fn apply_headless_virtual_display_preset_if_active(
+    width: u32,
+    height: u32,
+    hi_dpi: bool,
+) -> Result<super::HeadlessPresetApplyOutcome, String> {
+    if cfg!(test) {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    }
+    // Wait (via retry in caller) while `ensure_headless_virtual_display_inner` or reclaim is in
+    // progress so we never resize a half-initialized virtual display or fire a redundant
+    // `stop_capture()` during bring-up.
+    let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(_guard) = lock.try_lock() else {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    };
+    let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+    if auto_did == 0 {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    }
+    let mons = list_monitors();
+    let Some(mon) = mons
+        .into_iter()
+        .find(|m| m.is_virtual && m.native_id == u64::from(auto_did))
+    else {
+        return Ok(super::HeadlessPresetApplyOutcome::Inactive);
+    };
+    let did = mon.native_id as u32;
+    let (base_w, base_h, init_w, init_h, eff_hi_dpi) =
+        compute_virtual_display_initial_dims(width, height, hi_dpi, None);
+    let (cur_w, cur_h) = mon.effective_pixel_resolution();
+    let cur_hi = mon.pixel_width > mon.width && mon.pixel_height > mon.height;
+    let approx_eq = |a: u32, b: u32| a.abs_diff(b) <= 2;
+    let exp_px_w = if eff_hi_dpi { init_w * 2 } else { init_w };
+    let exp_px_h = if eff_hi_dpi { init_h * 2 } else { init_h };
+    let px_matches = (approx_eq(cur_w, exp_px_w) && approx_eq(cur_h, exp_px_h))
+        || (approx_eq(cur_w, base_w) && approx_eq(cur_h, base_h));
+    let logical_matches = approx_eq(mon.width, init_w) && approx_eq(mon.height, init_h);
+    if px_matches && logical_matches && cur_hi == eff_hi_dpi {
+        return Ok(super::HeadlessPresetApplyOutcome::Unchanged);
+    }
+    let vbase_lock = MAC_VIRTUAL_BASE_SIZES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = vbase_lock.lock() {
+        g.insert(did, (base_w, base_h));
+    }
+    let _ = set_monitor_display_resolution(&mon, init_w, init_h, Some(eff_hi_dpi), false, None)?;
+    invalidate_monitor_topology_cache();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "video.virtual_display",
+        &format!(
+            "macOS headless preset applied in-place (CGDirectDisplayID={did}, req={base_w}x{base_h}, init={init_w}x{init_h}, hi_dpi={eff_hi_dpi})"
+        ),
+    );
+    Ok(super::HeadlessPresetApplyOutcome::Applied)
 }
 
 pub fn ensure_headless_virtual_display_if_needed() -> bool {
@@ -1172,6 +1339,9 @@ pub fn create_virtual_display(
     let (base_w, base_h, init_w, init_h, eff_hi_dpi) =
         compute_virtual_display_initial_dims(width, height, hi_dpi, scale_percent);
     let mut out_did = 0u32;
+    // Protect an active `KuKu Headless Display` from being reclaimed by transient display-wake
+    // notifications caused by `kuku_macos_create_virtual_display` calling `kuku_macos_wake_display`.
+    mark_mac_monotonic_timestamp(&MAC_MANUAL_VD_CREATED_AT);
     let rc = unsafe {
         kuku_macos_create_virtual_display(
             init_w,
@@ -1182,6 +1352,7 @@ pub fn create_virtual_display(
             &mut out_did,
         )
     };
+    mark_mac_monotonic_timestamp(&MAC_MANUAL_VD_CREATED_AT);
     match rc {
         0 if out_did != 0 => {
             let vbase_lock = MAC_VIRTUAL_BASE_SIZES

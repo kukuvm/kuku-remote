@@ -2206,6 +2206,45 @@ pub fn init_headless_virtual_display_enabled(enabled: bool) {
     crate::win_vdd::write_headless_vdd_flag(enabled);
 }
 
+static PREFERRED_HEADLESS_VD_PRESET: std::sync::Mutex<Option<(u32, u32, bool)>> =
+    std::sync::Mutex::new(None);
+
+/// Returns the active controller-matched default preset `(width, height, hi_dpi)` for the
+/// singleton headless virtual display, if any.
+pub fn preferred_headless_virtual_display_preset() -> Option<(u32, u32, bool)> {
+    PREFERRED_HEADLESS_VD_PRESET.lock().ok().and_then(|g| *g)
+}
+
+/// Updates the default preset `(width, height, hi_dpi)` used when the singleton headless virtual
+/// display is created or resized. Does not create or remove any display by itself.
+pub fn set_preferred_headless_virtual_display_preset(preset: Option<(u32, u32, bool)>) {
+    if let Ok(mut g) = PREFERRED_HEADLESS_VD_PRESET.lock() {
+        *g = preset;
+    }
+}
+
+/// Outcome of applying a controller-matched preset to the active headless virtual display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessPresetApplyOutcome {
+    /// No headless/managed virtual display is currently active.
+    Inactive,
+    /// Active virtual display already matches the requested resolution and HiDPI mode (no-op).
+    Unchanged,
+    /// Display mode was actively updated and capture should re-sync.
+    Applied,
+}
+
+/// Resizes the *already active* singleton headless virtual display in-place when one exists.
+/// Does not mutate `PREFERRED_HEADLESS_VD_PRESET` so stale retry workers cannot overwrite it.
+pub fn apply_headless_virtual_display_preset_if_active(
+    preset: Option<(u32, u32, bool)>,
+) -> Result<HeadlessPresetApplyOutcome, String> {
+    let Some((width, height, hi_dpi)) = preset else {
+        return Ok(HeadlessPresetApplyOutcome::Inactive);
+    };
+    platform::apply_headless_virtual_display_preset_if_active(width, height, hi_dpi)
+}
+
 static LINUX_PREFER_DRM_CAPTURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

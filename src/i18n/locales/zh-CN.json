@@ -2300,7 +2300,22 @@
     "winServiceBridgeRepairBtn": "修复 / 重装",
     "winServiceBridgeRunning": "运行中",
     "winServiceBridgeStopped": "已停止",
-    "winServiceBridgeNotInstalled": "未安装"
+    "winServiceBridgeNotInstalled": "未安装",
+    "headlessCtrlResTitle": "按控制端预设无头虚拟屏分辨率",
+    "headlessCtrlResDesc": "严格复用现有的无头/息屏默认虚拟屏单例（不会多建屏）。连入设备命中规则时，创建时直接使用该分辨率，或对已启用的无头虚拟屏原地调整（后连者优先）。",
+    "headlessCtrlResActiveBadge": "当前预设：{name} · {res}",
+    "headlessCtrlResImportBtn": "导入最近控制端",
+    "headlessCtrlResAddBtn": "新增规则",
+    "headlessCtrlResSaveBtn": "保存规则",
+    "headlessCtrlResSavedToast": "已保存无头虚拟屏分辨率规则",
+    "headlessCtrlResImportedToast": "已导入最近控制端（当前共 {count} 条规则）",
+    "headlessCtrlResEmptyHint": "暂无规则；未配置或 0×0 的设备沿用默认分辨率。",
+    "headlessCtrlResNamePlaceholder": "控制端设备名称",
+    "headlessCtrlResConfirmTitle": "确认切换虚拟屏分辨率？",
+    "headlessCtrlResConfirmDesc": "即将把 {name} 的当前虚拟屏从 {from} 切换至 {to}，切换过程中远端画面可能会短暂卡顿或闪黑几秒，是否继续？",
+    "headlessCtrlResConfirmBtn": "确认切换",
+    "headlessCtrlResCancelBtn": "取消",
+    "headlessCtrlResSwitchingToast": "规则已保存，正在切换虚拟屏分辨率…"
   },
   "proHome": {
     "toolbarBack": "后退",

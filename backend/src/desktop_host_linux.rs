@@ -9835,6 +9835,14 @@ pub fn ensure_headless_virtual_display_if_needed() -> bool {
     false
 }
 
+pub fn apply_headless_virtual_display_preset_if_active(
+    _width: u32,
+    _height: u32,
+    _hi_dpi: bool,
+) -> Result<super::HeadlessPresetApplyOutcome, String> {
+    Ok(super::HeadlessPresetApplyOutcome::Inactive)
+}
+
 pub fn on_headless_virtual_display_pref_changed(_enabled: bool) {}
 
 pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {

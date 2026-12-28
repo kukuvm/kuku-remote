@@ -1566,6 +1566,20 @@ export async function demoInvoke<T>(
     case "set_local_virtual_display_active":
       return { ...vddStatusState } as unknown as T;
 
+    case "get_headless_controller_resolutions":
+    case "set_headless_controller_resolutions":
+    case "import_recent_headless_controllers":
+      return {
+        supported: true,
+        rules: [],
+        active_rule_name: null,
+        active_width: 0,
+        active_height: 0,
+        active_hi_dpi: false,
+        last_error: null,
+        discovered_controllers: [],
+      } as unknown as T;
+
     case "get_mcp_gateway_status":
       return { ...mcpGatewayState } as unknown as T;
 

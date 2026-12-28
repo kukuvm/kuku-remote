@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "Reparar / Reinstalar",
     "winServiceBridgeRunning": "En ejecución",
     "winServiceBridgeStopped": "Detenido",
-    "winServiceBridgeNotInstalled": "No instalado"
+    "winServiceBridgeNotInstalled": "No instalado",
+    "headlessCtrlResTitle": "Resolución headless por defecto según controlador",
+    "headlessCtrlResDesc": "Reutiliza la pantalla virtual headless existente (sin crear pantallas extra) y aplica la resolución del controlador conectado.",
+    "headlessCtrlResActiveBadge": "Perfil: {name} · {res}",
+    "headlessCtrlResImportBtn": "Importar recientes",
+    "headlessCtrlResAddBtn": "Añadir regla",
+    "headlessCtrlResSaveBtn": "Guardar",
+    "headlessCtrlResSavedToast": "Reglas guardadas",
+    "headlessCtrlResImportedToast": "Importado ({count} reglas)",
+    "headlessCtrlResEmptyHint": "Sin reglas. Los dispositivos sin configurar o 0×0 usan el valor por defecto.",
+    "headlessCtrlResNamePlaceholder": "Nombre del controlador",
+    "headlessCtrlResConfirmTitle": "¿Cambiar la resolución de la pantalla virtual?",
+    "headlessCtrlResConfirmDesc": "{name} cambiará de {from} a {to}. La pantalla puede congelarse o parpadear brevemente durante unos segundos.",
+    "headlessCtrlResConfirmBtn": "Cambiar ahora",
+    "headlessCtrlResCancelBtn": "Cancelar",
+    "headlessCtrlResSwitchingToast": "Reglas guardadas, cambiando resolución…"
   },
   "proHome": {
     "toolbarBack": "Atrás",

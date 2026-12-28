@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "Reparieren / Neu installieren",
     "winServiceBridgeRunning": "Läuft",
     "winServiceBridgeStopped": "Gestoppt",
-    "winServiceBridgeNotInstalled": "Nicht installiert"
+    "winServiceBridgeNotInstalled": "Nicht installiert",
+    "headlessCtrlResTitle": "Standard-Headless-Auflösung je Controller",
+    "headlessCtrlResDesc": "Nutzt das vorhandene Headless-Display wieder (keine zusätzlichen Bildschirme) und wendet die Auflösung des zuletzt verbundenen Controllers an.",
+    "headlessCtrlResActiveBadge": "Profil: {name} · {res}",
+    "headlessCtrlResImportBtn": "Letzte importieren",
+    "headlessCtrlResAddBtn": "Regel hinzufügen",
+    "headlessCtrlResSaveBtn": "Speichern",
+    "headlessCtrlResSavedToast": "Regeln gespeichert",
+    "headlessCtrlResImportedToast": "Importiert ({count} Regeln)",
+    "headlessCtrlResEmptyHint": "Keine Regeln. Nicht konfigurierte oder 0×0-Geräte nutzen den Standard.",
+    "headlessCtrlResNamePlaceholder": "Controller-Gerätename",
+    "headlessCtrlResConfirmTitle": "Auflösung des virtuellen Displays wechseln?",
+    "headlessCtrlResConfirmDesc": "{name} wird von {from} auf {to} umgestellt. Der Bildschirm kann dabei einige Sekunden kurz einfrieren oder flackern.",
+    "headlessCtrlResConfirmBtn": "Jetzt wechseln",
+    "headlessCtrlResCancelBtn": "Abbrechen",
+    "headlessCtrlResSwitchingToast": "Regeln gespeichert, Auflösung wird gewechselt…"
   },
   "proHome": {
     "toolbarBack": "Zurück",

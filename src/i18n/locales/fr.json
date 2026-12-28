@@ -2301,7 +2301,22 @@
     "winServiceBridgeRepairBtn": "Réparer / Réinstaller",
     "winServiceBridgeRunning": "En cours",
     "winServiceBridgeStopped": "Arrêté",
-    "winServiceBridgeNotInstalled": "Non installé"
+    "winServiceBridgeNotInstalled": "Non installé",
+    "headlessCtrlResTitle": "Résolution headless par défaut selon le contrôleur",
+    "headlessCtrlResDesc": "Réutilise l'écran virtuel headless existant (sans créer d'écran supplémentaire) et applique la résolution du contrôleur connecté.",
+    "headlessCtrlResActiveBadge": "Préréglage : {name} · {res}",
+    "headlessCtrlResImportBtn": "Importer récents",
+    "headlessCtrlResAddBtn": "Ajouter",
+    "headlessCtrlResSaveBtn": "Enregistrer",
+    "headlessCtrlResSavedToast": "Règles enregistrées",
+    "headlessCtrlResImportedToast": "Importé ({count} règles)",
+    "headlessCtrlResEmptyHint": "Aucune règle. Les appareils non configurés gardent la résolution par défaut.",
+    "headlessCtrlResNamePlaceholder": "Nom du contrôleur",
+    "headlessCtrlResConfirmTitle": "Changer la résolution de l'écran virtuel ?",
+    "headlessCtrlResConfirmDesc": "{name} va passer de {from} à {to}. L'écran distant peut se figer ou clignoter brièvement pendant quelques secondes.",
+    "headlessCtrlResConfirmBtn": "Changer",
+    "headlessCtrlResCancelBtn": "Annuler",
+    "headlessCtrlResSwitchingToast": "Règles enregistrées, changement de résolution…"
   },
   "proHome": {
     "toolbarBack": "Préc.",

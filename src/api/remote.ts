@@ -4541,6 +4541,91 @@ export const remoteApi = {
     );
   },
 
+  async getHeadlessControllerResolutions(): Promise<
+    import("../types/remote").HeadlessControllerResolutionStatus
+  > {
+    try {
+      return await invoke<import("../types/remote").HeadlessControllerResolutionStatus>(
+        "get_headless_controller_resolutions"
+      );
+    } catch (err) {
+      if (
+        !/get_headless_controller_resolutions|not found|unknown command|unsupported/i.test(
+          String(err)
+        )
+      ) {
+        throw err;
+      }
+      return {
+        supported: false,
+        rules: [],
+        active_rule_name: null,
+        active_width: 0,
+        active_height: 0,
+        active_hi_dpi: false,
+        last_error: null,
+        discovered_controllers: [],
+      };
+    }
+  },
+
+  async setHeadlessControllerResolutions(
+    rules: import("../types/remote").HeadlessControllerResolutionRule[]
+  ): Promise<import("../types/remote").HeadlessControllerResolutionStatus> {
+    try {
+      return await invoke<import("../types/remote").HeadlessControllerResolutionStatus>(
+        "set_headless_controller_resolutions",
+        { rules }
+      );
+    } catch (err) {
+      if (
+        !/set_headless_controller_resolutions|not found|unknown command|unsupported/i.test(
+          String(err)
+        )
+      ) {
+        throw err;
+      }
+      return {
+        supported: false,
+        rules: [],
+        active_rule_name: null,
+        active_width: 0,
+        active_height: 0,
+        active_hi_dpi: false,
+        last_error: null,
+        discovered_controllers: [],
+      };
+    }
+  },
+
+  async importRecentHeadlessControllers(): Promise<
+    import("../types/remote").HeadlessControllerResolutionStatus
+  > {
+    try {
+      return await invoke<import("../types/remote").HeadlessControllerResolutionStatus>(
+        "import_recent_headless_controllers"
+      );
+    } catch (err) {
+      if (
+        !/import_recent_headless_controllers|not found|unknown command|unsupported/i.test(
+          String(err)
+        )
+      ) {
+        throw err;
+      }
+      return {
+        supported: false,
+        rules: [],
+        active_rule_name: null,
+        active_width: 0,
+        active_height: 0,
+        active_hi_dpi: false,
+        last_error: null,
+        discovered_controllers: [],
+      };
+    }
+  },
+
   startWindowDragging(): Promise<void> {
     if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
       window.__KUKU_OHOS__.startWindowDragging?.();
