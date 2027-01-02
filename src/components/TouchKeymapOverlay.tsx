@@ -67,6 +67,7 @@ export interface TouchKeymapOverlayProps {
     phase: "down" | "move" | "up",
     e: ReactPointerEvent<HTMLDivElement>
   ) => void;
+  onCanvasTap?: (clientX: number, clientY: number, pointerId: number, pointerType: string) => void;
   onRelativePointer?: (buttonsMask: number, dx: number, dy: number) => void;
   onWheel?: (dx: number, dy: number) => void;
   onGamepad?: (
@@ -247,6 +248,7 @@ export function TouchKeymapOverlay({
   onOpenPlans,
   onHidKey,
   onCanvasPointer,
+  onCanvasTap,
   onRelativePointer,
   onWheel,
   onGamepad,
@@ -278,6 +280,7 @@ export function TouchKeymapOverlay({
   const callbacksRef = useRef({
     onHidKey,
     onCanvasPointer,
+    onCanvasTap,
     onRelativePointer,
     onWheel,
     onGamepad,
@@ -291,6 +294,7 @@ export function TouchKeymapOverlay({
   callbacksRef.current = {
     onHidKey,
     onCanvasPointer,
+    onCanvasTap,
     onRelativePointer,
     onWheel,
     onGamepad,
@@ -345,8 +349,12 @@ export function TouchKeymapOverlay({
       {
         lastX: number;
         lastY: number;
+        startX: number;
+        startY: number;
         allowCameraDrag: boolean;
         forwardDirectTouch: boolean;
+        forwardDirectTap: boolean;
+        dragged: boolean;
       }
     >
   >(new Map());
@@ -859,12 +867,42 @@ export function TouchKeymapOverlay({
     viewportPointersRef.current.set(e.pointerId, {
       lastX: e.clientX,
       lastY: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
       allowCameraDrag,
-      forwardDirectTouch,
+      forwardDirectTouch: forwardDirectTouch && !allowCameraDrag,
+      forwardDirectTap: forwardDirectTouch && allowCameraDrag,
+      dragged: false,
     });
-    if (forwardDirectTouch) {
+    if (forwardDirectTouch && !allowCameraDrag) {
       callbacksRef.current.onCanvasPointer?.("down", e);
     }
+  };
+
+  const updateViewportPointer = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    vp: {
+      lastX: number;
+      lastY: number;
+      startX: number;
+      startY: number;
+      allowCameraDrag: boolean;
+      dragged: boolean;
+    }
+  ) => {
+    if (!vp.allowCameraDrag) return;
+    const rawDx = e.clientX - vp.lastX;
+    const rawDy = e.clientY - vp.lastY;
+    if (!vp.dragged && Math.hypot(e.clientX - vp.startX, e.clientY - vp.startY) <= 6) {
+      return;
+    }
+    vp.dragged = true;
+    vp.lastX = e.clientX;
+    vp.lastY = e.clientY;
+    const { dx, dy } = computeToggleMoveDelta(rawDx, rawDy, cssRotRef.current);
+    const vc = planRef.current.viewportControl;
+    const cam = callbacksRef.current.cameraSens;
+    arbitratorRef.current?.emitRelativeMouseDrag(dx * vc.sensX * cam, dy * vc.sensY * cam);
   };
 
   const handleViewportZonePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -878,15 +916,7 @@ export function TouchKeymapOverlay({
     if (vp.forwardDirectTouch) {
       callbacksRef.current.onCanvasPointer?.("move", e);
     }
-    if (!vp.allowCameraDrag) return;
-    const rawDx = e.clientX - vp.lastX;
-    const rawDy = e.clientY - vp.lastY;
-    vp.lastX = e.clientX;
-    vp.lastY = e.clientY;
-    const { dx, dy } = computeToggleMoveDelta(rawDx, rawDy, cssRotRef.current);
-    const vc = planRef.current.viewportControl;
-    const cam = callbacksRef.current.cameraSens;
-    arbitratorRef.current?.emitRelativeMouseDrag(dx * vc.sensX * cam, dy * vc.sensY * cam);
+    updateViewportPointer(e, vp);
   };
 
   const handleViewportZonePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -896,9 +926,17 @@ export function TouchKeymapOverlay({
       return;
     }
     const vp = viewportPointersRef.current.get(e.pointerId);
+    if (vp) updateViewportPointer(e, vp);
     viewportPointersRef.current.delete(e.pointerId);
     if (vp?.forwardDirectTouch) {
       callbacksRef.current.onCanvasPointer?.("up", e);
+    } else if (
+      vp?.forwardDirectTap &&
+      !vp.dragged &&
+      e.type !== "pointercancel" &&
+      e.type !== "lostpointercapture"
+    ) {
+      callbacksRef.current.onCanvasTap?.(vp.startX, vp.startY, e.pointerId, e.pointerType);
     }
   };
 

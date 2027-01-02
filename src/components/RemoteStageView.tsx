@@ -7968,6 +7968,26 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             onHoldVirtualHidKey?.(usage, pressed, modifiers)
                           }
                           onCanvasPointer={onCanvasPointer}
+                          onCanvasTap={(clientX, clientY, pointerId, pointerType) => {
+                            const canvas = canvasRef.current;
+                            if (!canvas) return;
+                            const pointerEventInit: PointerEventInit = {
+                              bubbles: true,
+                              cancelable: true,
+                              composed: true,
+                              pointerId,
+                              pointerType,
+                              isPrimary: true,
+                              button: 0,
+                              buttons: 1,
+                              clientX,
+                              clientY,
+                            };
+                            canvas.dispatchEvent(new PointerEvent("pointerdown", pointerEventInit));
+                            canvas.dispatchEvent(
+                              new PointerEvent("pointerup", { ...pointerEventInit, buttons: 0 })
+                            );
+                          }}
                           onRelativePointer={(buttonsMask, dx, dy) =>
                             onKeymapRelativePointer?.(buttonsMask, dx, dy)
                           }
